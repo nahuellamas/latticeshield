@@ -375,7 +375,7 @@ Los fallos de heartbeat no son fatales — el bridge sigue sirviendo tráfico si
 | `max_bytes_per_key` | `10737418240` | ≥ 1 MiB | Bytes cifrados antes de rotar (10 GiB por defecto) |
 | `max_seconds_per_key` | `86400` | ≥ 60 | Segundos antes de forzar rotación (24 h por defecto) |
 
-La rotación de clave usa ratcheting HKDF-SHA256: la nueva clave se deriva de la actual más un nonce aleatorio de 32 bytes. La clave anterior se zeroiza de inmediato. La rotación también puede dispararse manualmente via el canal admin (comando `Rotate`).
+Cada sentido (cliente → bridge, bridge → cliente) tiene su propia clave AES-256-GCM, derivada de la clave de sesión con HKDF-SHA256 (`latticeshield-v1-traffic-c2s` / `latticeshield-v1-traffic-s2c`). La rotación de clave usa ratcheting HKDF-SHA256, por separado en cada sentido: cada clave nueva se deriva de la clave actual de ese sentido más un nonce aleatorio de 32 bytes. Las claves anteriores se zeroizan de inmediato. La rotación también puede dispararse manualmente via el canal admin (comando `Rotate`).
 
 ### [logging]
 
@@ -602,6 +602,7 @@ Servidor                                   Cliente
   │  HKDF → misma SessionKey ─────────────────┤
   │                                           │
   │◀════ relay cifrado con AES-256-GCM ══════▶│
+  │      (una clave HKDF-SHA256 por sentido)  │
 ```
 
 ### Constantes del protocolo de wire
@@ -621,7 +622,7 @@ Servidor                                   Cliente
 [0x01][4B len][8B seq u64-BE][12B nonce AES-GCM][ciphertext][16B GCM tag]
 ```
 
-El campo `seq` se incluye como AAD de AES-GCM — manipular el número de secuencia se detecta como fallo de autenticación. Los frames fuera de orden o repetidos se rechazan inmediatamente (`FrameError::Replay`).
+El nonce es `seq` (8 bytes, big-endian) seguido de la época de clave (4 bytes, big-endian); el receptor lo recalcula y rechaza un frame cuyo nonce no coincide. Cada sentido cifra con su propia clave. El AAD de AES-GCM es el byte de tipo de frame seguido de `seq`, así que el tipo de frame queda autenticado y manipular el número de secuencia se detecta como fallo de autenticación. Los frames fuera de orden o repetidos se rechazan inmediatamente (`FrameError::Replay`).
 
 ### Restricciones de seguridad
 

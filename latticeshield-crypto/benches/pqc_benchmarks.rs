@@ -3,8 +3,8 @@ use criterion::{
 };
 use latticeshield_crypto::{
     client_respond, generate_keypair, parse_server_hello, parse_server_hello_signed,
-    serialize_client_response, serialize_client_response_signed, EncryptedChannel, ServerHandshake,
-    SERVER_HELLO_LEN, SERVER_HELLO_SIGNED_LEN,
+    serialize_client_response, serialize_client_response_signed, ChannelRole, EncryptedChannel,
+    ServerHandshake, SERVER_HELLO_LEN, SERVER_HELLO_SIGNED_LEN,
 };
 use rand_core::OsRng;
 use std::io::Cursor;
@@ -121,8 +121,10 @@ fn bench_frame_throughput(c: &mut Criterion) {
             b.to_async(&runtime).iter_batched(
                 // Setup (untimed): fresh channel pair + payload buffer
                 || {
-                    let writer_ch = EncryptedChannel::new(&SESSION_KEY, MAX_FRAME);
-                    let reader_ch = EncryptedChannel::new(&SESSION_KEY, MAX_FRAME);
+                    let writer_ch =
+                        EncryptedChannel::new(&SESSION_KEY, ChannelRole::Client, MAX_FRAME);
+                    let reader_ch =
+                        EncryptedChannel::new(&SESSION_KEY, ChannelRole::Server, MAX_FRAME);
                     let payload = vec![0u8; size];
                     let buf: Vec<u8> = Vec::with_capacity(size + 64);
                     (writer_ch, reader_ch, payload, buf)

@@ -375,7 +375,7 @@ Heartbeat failures are non-fatal — the bridge continues serving traffic if the
 | `max_bytes_per_key` | `10737418240` | ≥ 1 MiB | Bytes encrypted before rotating (10 GiB default) |
 | `max_seconds_per_key` | `86400` | ≥ 60 | Seconds before forcing rotation (24 h default) |
 
-Key rotation uses HKDF-SHA256 ratcheting: the new key is derived from the current key + a random 32-byte nonce. The old key is zeroized immediately. Rotation can also be triggered manually via the admin channel (`Rotate` command).
+Each direction (client → bridge, bridge → client) has its own AES-256-GCM key, derived from the session key with HKDF-SHA256 (`latticeshield-v1-traffic-c2s` / `latticeshield-v1-traffic-s2c`). Key rotation uses HKDF-SHA256 ratcheting, separately for each direction: each new key is derived from that direction's current key + a random 32-byte nonce. The old keys are zeroized immediately. Rotation can also be triggered manually via the admin channel (`Rotate` command).
 
 ### [logging]
 
@@ -602,6 +602,7 @@ Server                                     Client
   │  HKDF → same SessionKey ──────────────────┤
   │                                           │
   │◀════ AES-256-GCM encrypted relay ════════▶│
+  │      (one HKDF-SHA256 key per direction)  │
 ```
 
 ### Wire format constants
@@ -621,7 +622,7 @@ Server                                     Client
 [0x01][4B len][8B seq u64-BE][12B AES-GCM nonce][ciphertext][16B GCM tag]
 ```
 
-The `seq` field is included as AES-GCM AAD — tampering with the sequence number is detected as an authentication failure. Out-of-order or replayed frames are rejected immediately (`FrameError::Replay`).
+The nonce is `seq` (8 bytes, big-endian) followed by the key epoch (4 bytes, big-endian); the receiver recomputes it and rejects a frame whose nonce differs. Each direction encrypts with its own key. The AES-GCM AAD is the frame type byte followed by `seq`, so the frame type is authenticated and tampering with the sequence number is detected as an authentication failure. Out-of-order or replayed frames are rejected immediately (`FrameError::Replay`).
 
 ### Security constraints
 

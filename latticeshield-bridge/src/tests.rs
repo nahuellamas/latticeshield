@@ -23,7 +23,7 @@ use tokio::sync::watch;
 use crate::config::ValidConfig;
 use crate::identity::{ClientVerifyingIdentity, ServerIdentity};
 use crate::metrics::MetricsState;
-use latticeshield_crypto::channel::{EncryptedChannel, FrameResult};
+use latticeshield_crypto::channel::{ChannelRole, EncryptedChannel, FrameResult};
 
 const MAX_FRAME: usize = 64 * 1024;
 
@@ -185,7 +185,7 @@ async fn full_pqc_handshake_and_relay() {
         .unwrap();
 
     // 4. Canal cifrado activo — enviar request
-    let mut channel = EncryptedChannel::new(client_key.as_bytes(), MAX_FRAME);
+    let mut channel = EncryptedChannel::new(client_key.as_bytes(), ChannelRole::Client, MAX_FRAME);
     let payload = b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n";
     channel.write_frame(&mut client, payload).await.unwrap();
 
@@ -523,8 +523,11 @@ async fn full_session_records_connections_and_bytes() {
         .await
         .unwrap();
 
-    let mut channel =
-        latticeshield_crypto::channel::EncryptedChannel::new(client_key.as_bytes(), MAX_FRAME);
+    let mut channel = latticeshield_crypto::channel::EncryptedChannel::new(
+        client_key.as_bytes(),
+        ChannelRole::Client,
+        MAX_FRAME,
+    );
     let payload = b"GET / HTTP/1.0\r\n\r\n";
     channel.write_frame(&mut client, payload).await.unwrap();
     let _ = channel.read_frame(&mut client).await.unwrap();
@@ -623,7 +626,7 @@ async fn full_relay_survives_key_rotation() {
         .await
         .unwrap();
 
-    let mut channel = EncryptedChannel::new(client_key.as_bytes(), MAX_FRAME);
+    let mut channel = EncryptedChannel::new(client_key.as_bytes(), ChannelRole::Client, MAX_FRAME);
 
     // El timer del bridge dispara a los 200ms — el cliente espera KEY_ROTATE.
     // read_frame() bloquea hasta recibir el frame (el bridge lo manda cuando el timer dispara).
@@ -712,7 +715,7 @@ async fn byte_threshold_triggers_rotation() {
         .await
         .unwrap();
 
-    let mut channel = EncryptedChannel::new(client_key.as_bytes(), MAX_FRAME);
+    let mut channel = EncryptedChannel::new(client_key.as_bytes(), ChannelRole::Client, MAX_FRAME);
 
     // Disparar al backend — el bridge va a reenviar los bytes al cliente
     channel.write_frame(&mut client, b"trigger").await.unwrap();
@@ -848,7 +851,7 @@ async fn test_session_with_client_auth() {
     client.write_all(&signed_cr).await.unwrap();
 
     // Canal cifrado activo — enviar y recibir
-    let mut channel = EncryptedChannel::new(client_key.as_bytes(), MAX_FRAME);
+    let mut channel = EncryptedChannel::new(client_key.as_bytes(), ChannelRole::Client, MAX_FRAME);
     let payload = b"mutual auth test payload";
     channel.write_frame(&mut client, payload).await.unwrap();
 
@@ -913,7 +916,7 @@ async fn test_session_without_client_auth() {
         .await
         .unwrap();
 
-    let mut channel = EncryptedChannel::new(client_key.as_bytes(), MAX_FRAME);
+    let mut channel = EncryptedChannel::new(client_key.as_bytes(), ChannelRole::Client, MAX_FRAME);
     let payload = b"unauthenticated path still works";
     channel.write_frame(&mut client, payload).await.unwrap();
 
@@ -1095,7 +1098,7 @@ async fn admin_channel_get_metrics_full_handshake() {
     client.write_all(&signed_cr).await.unwrap();
 
     // 4. Canal cifrado activo — enviar GetMetrics
-    let mut channel = EncCh::new(client_key.as_bytes(), 64 * 1024);
+    let mut channel = EncCh::new(client_key.as_bytes(), ChannelRole::Client, 64 * 1024);
     let cmd = CommandFrame {
         seq: 1,
         cmd: AdminCommand::GetMetrics,
@@ -1263,7 +1266,7 @@ async fn admin_channel_rotate_full_handshake() {
     client.write_all(&signed_cr).await.unwrap();
 
     // 3. Enviar Rotate
-    let mut channel = EncCh::new(client_key.as_bytes(), 64 * 1024);
+    let mut channel = EncCh::new(client_key.as_bytes(), ChannelRole::Client, 64 * 1024);
     let cmd = CommandFrame {
         seq: 2,
         cmd: AdminCommand::Rotate,
@@ -1347,7 +1350,7 @@ async fn admin_channel_get_vk_token_full_handshake() {
     client.write_all(&signed_cr).await.unwrap();
 
     // 3. Enviar GetVkToken
-    let mut channel = EncCh::new(client_key.as_bytes(), 64 * 1024);
+    let mut channel = EncCh::new(client_key.as_bytes(), ChannelRole::Client, 64 * 1024);
     let cmd = CommandFrame {
         seq: 3,
         cmd: AdminCommand::GetVkToken,

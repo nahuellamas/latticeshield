@@ -19,10 +19,12 @@ import { describe, it, expect, beforeAll } from 'vitest';
 import {
   seqToNonce,
   seqToAad,
+  frameAad,
   encodeFrame,
   decodeFrame,
   parseKeyRotateFrame,
   processKeyRotate,
+  rotateSessionKey,
   importSessionKey,
   MAX_U64,
 } from '../src/framing.js';
@@ -42,6 +44,18 @@ async function makeTestSessionKey(): Promise<SessionKey> {
 }
 
 /**
+ * Client (browser) and bridge key schedules from the same random session key.
+ * Each side decrypts only the other side's frames.
+ */
+async function makeTestPair(): Promise<{ client: SessionKey; bridge: SessionKey }> {
+  const raw = crypto.getRandomValues(new Uint8Array(32));
+  return {
+    client: await importSessionKey(raw.slice()),
+    bridge: await importSessionKey(raw.slice(), 'server'),
+  };
+}
+
+/**
  * Build a SessionKey from known raw bytes (for deterministic test vectors).
  * Uses a copy so the original buffer is not zeroized.
  */
@@ -54,18 +68,18 @@ async function sessionKeyFromBytes(raw: Uint8Array): Promise<SessionKey> {
 
 describe('seqToNonce', () => {
   it('returns a 12-byte Uint8Array', () => {
-    const nonce = seqToNonce(0n);
+    const nonce = seqToNonce(0n, 0);
     expect(nonce).toBeInstanceOf(Uint8Array);
     expect(nonce.length).toBe(12);
   });
 
   it('seq=0 produces all-zero nonce', () => {
-    const nonce = seqToNonce(0n);
+    const nonce = seqToNonce(0n, 0);
     expect(Array.from(nonce)).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
   });
 
   it('seq=1 is at offset 0..8 in big-endian (matches Rust layout)', () => {
-    const nonce = seqToNonce(1n);
+    const nonce = seqToNonce(1n, 0);
     // Bytes 0-7: seq big-endian → 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x01
     expect(nonce[0]).toBe(0);
     expect(nonce[6]).toBe(0);
@@ -76,7 +90,7 @@ describe('seqToNonce', () => {
   });
 
   it('seq=0x0102030405060708n encodes correctly', () => {
-    const nonce = seqToNonce(0x0102030405060708n);
+    const nonce = seqToNonce(0x0102030405060708n, 0);
     // Bytes 0-7: seq big-endian → 01 02 03 04 05 06 07 08
     expect(nonce[0]).toBe(0x01);
     expect(nonce[1]).toBe(0x02);
@@ -93,16 +107,27 @@ describe('seqToNonce', () => {
 
   it('seq=Number.MAX_SAFE_INTEGER as BigInt encodes without precision loss', () => {
     const maxSafe = BigInt(Number.MAX_SAFE_INTEGER); // 2^53 - 1
-    const nonce = seqToNonce(maxSafe);
+    const nonce = seqToNonce(maxSafe, 0);
     // 2^53 - 1 = 0x001FFFFFFFFFFFFF — seq at bytes 0-7
     const view = new DataView(nonce.buffer);
     const readBack = view.getBigUint64(0, false);
     expect(readBack).toBe(maxSafe);
   });
 
+  it('epoch is encoded big-endian in bytes 8..12', () => {
+    const nonce = seqToNonce(1n, 0x01020304);
+    expect(Array.from(nonce.slice(8, 12))).toEqual([1, 2, 3, 4]);
+    expect(nonce[7]).toBe(1);
+  });
+
+  it('epoch out of u32 range throws RangeError', () => {
+    expect(() => seqToNonce(0n, -1)).toThrow(RangeError);
+    expect(() => seqToNonce(0n, 0x100000000)).toThrow(RangeError);
+  });
+
   it('produces different nonces for different seq values', () => {
-    const n1 = seqToNonce(42n);
-    const n2 = seqToNonce(43n);
+    const n1 = seqToNonce(42n, 0);
+    const n2 = seqToNonce(43n, 0);
     expect(n1).not.toEqual(n2);
   });
 });
@@ -125,18 +150,27 @@ describe('seqToAad', () => {
   });
 });
 
+// ── frameAad ─────────────────────────────────────────────────────────────────
+
+describe('frameAad', () => {
+  it('is the frame type byte followed by the counter as 8B BE', () => {
+    expect(Array.from(frameAad(FRAME_DATA, 0x0102n))).toEqual([0x01, 0, 0, 0, 0, 0, 0, 0x01, 0x02]);
+    expect(Array.from(frameAad(FRAME_KEY_ROTATE, 1n))).toEqual([0x02, 0, 0, 0, 0, 0, 0, 0, 1]);
+  });
+});
+
 // ── seqToNonce / seqToAad overflow guards (SEC-H14-1) ────────────────────────
 
 describe('seqToNonce overflow guard', () => {
   it('seq=0n is accepted (lower boundary)', () => {
-    expect(() => seqToNonce(0n)).not.toThrow();
-    expect(seqToNonce(0n).length).toBe(12);
+    expect(() => seqToNonce(0n, 0)).not.toThrow();
+    expect(seqToNonce(0n, 0).length).toBe(12);
   });
 
   it('seq=MAX_U64 is accepted (upper boundary)', () => {
-    expect(() => seqToNonce(MAX_U64)).not.toThrow();
+    expect(() => seqToNonce(MAX_U64, 0)).not.toThrow();
     // MAX_U64 = 0xFFFFFFFFFFFFFFFF — bytes 0-7 all 0xFF, bytes 8-11 (epoch) all 0x00
-    const nonce = seqToNonce(MAX_U64);
+    const nonce = seqToNonce(MAX_U64, 0);
     for (let i = 0; i < 8; i++) {
       expect(nonce[i]).toBe(0xff);
     }
@@ -146,11 +180,11 @@ describe('seqToNonce overflow guard', () => {
   });
 
   it('seq=MAX_U64 + 1n throws RangeError', () => {
-    expect(() => seqToNonce(MAX_U64 + 1n)).toThrow(RangeError);
+    expect(() => seqToNonce(MAX_U64 + 1n, 0)).toThrow(RangeError);
   });
 
   it('seq=-1n throws RangeError', () => {
-    expect(() => seqToNonce(-1n)).toThrow(RangeError);
+    expect(() => seqToNonce(-1n, 0)).toThrow(RangeError);
   });
 });
 
@@ -192,23 +226,30 @@ describe('encodeFrame propagates RangeError from seqToNonce', () => {
 // ── importSessionKey ──────────────────────────────────────────────────────────
 
 describe('importSessionKey', () => {
-  it('returns a SessionKey with aes and hkdf CryptoKey fields', async () => {
+  it('returns a client SessionKey with send/recv direction keys at epoch 0', async () => {
     const raw = new Uint8Array(32).fill(0xab);
     const key = await importSessionKey(raw.slice()); // slice to preserve test ref
-    expect(key.aes).toBeInstanceOf(CryptoKey);
-    expect(key.hkdf).toBeInstanceOf(CryptoKey);
+    expect(key.role).toBe('client');
+    expect(key.epoch).toBe(0);
+    for (const dir of [key.send, key.recv]) {
+      expect(dir.aes).toBeInstanceOf(CryptoKey);
+      expect(dir.hkdf).toBeInstanceOf(CryptoKey);
+    }
+    expect(key.send.aes).not.toBe(key.recv.aes);
   });
 
   it('aes key has algorithm AES-GCM', async () => {
     const raw = new Uint8Array(32).fill(0x11);
     const key = await importSessionKey(raw.slice());
-    expect(key.aes.algorithm.name).toBe('AES-GCM');
+    expect(key.send.aes.algorithm.name).toBe('AES-GCM');
+    expect(key.recv.aes.algorithm.name).toBe('AES-GCM');
   });
 
   it('hkdf key has algorithm HKDF', async () => {
     const raw = new Uint8Array(32).fill(0x22);
     const key = await importSessionKey(raw.slice());
-    expect(key.hkdf.algorithm.name).toBe('HKDF');
+    expect(key.send.hkdf.algorithm.name).toBe('HKDF');
+    expect(key.recv.hkdf.algorithm.name).toBe('HKDF');
   });
 
   it('zeroizes the input buffer after import (EC-2, EC-3)', async () => {
@@ -226,41 +267,44 @@ describe('importSessionKey', () => {
   it('aes key is non-extractable (EC-2)', async () => {
     const raw = new Uint8Array(32).fill(0x77);
     const key = await importSessionKey(raw.slice());
-    await expect(crypto.subtle.exportKey('raw', key.aes)).rejects.toThrow();
+    await expect(crypto.subtle.exportKey('raw', key.send.aes)).rejects.toThrow();
+    await expect(crypto.subtle.exportKey('raw', key.recv.aes)).rejects.toThrow();
   });
 
   it('hkdf key is non-extractable (EC-2)', async () => {
     const raw = new Uint8Array(32).fill(0x88);
     const key = await importSessionKey(raw.slice());
-    await expect(crypto.subtle.exportKey('raw', key.hkdf)).rejects.toThrow();
+    await expect(crypto.subtle.exportKey('raw', key.send.hkdf)).rejects.toThrow();
+    await expect(crypto.subtle.exportKey('raw', key.recv.hkdf)).rejects.toThrow();
   });
 });
 
 // ── encodeFrame / decodeFrame round-trip ─────────────────────────────────────
 
 describe('encodeFrame / decodeFrame round-trip', () => {
-  let key: SessionKey;
+  let client: SessionKey;
+  let bridge: SessionKey;
 
   beforeAll(async () => {
-    key = await makeTestSessionKey();
+    ({ client, bridge } = await makeTestPair());
   });
 
   it('round-trip: short plaintext at seq=0', async () => {
     const plaintext = new TextEncoder().encode('hello latticeshield');
-    const frame = await encodeFrame(key, 0n, plaintext);
-    const { plaintext: decoded, seq } = await decodeFrame(key, frame, 0n, false);
+    const frame = await encodeFrame(client, 0n, plaintext);
+    const { plaintext: decoded, seq } = await decodeFrame(bridge, frame, 0n, false);
     expect(decoded).toEqual(plaintext);
     expect(seq).toBe(0n);
   });
 
   it('frame starts with 0x01 tag', async () => {
-    const frame = await encodeFrame(key, 0n, new Uint8Array([1, 2, 3]));
+    const frame = await encodeFrame(client, 0n, new Uint8Array([1, 2, 3]));
     expect(frame[0]).toBe(FRAME_DATA);
   });
 
   it('len field (bytes 1-4) matches ciphertext+tag length', async () => {
     const plaintext = new Uint8Array(10).fill(0xaa);
-    const frame = await encodeFrame(key, 0n, plaintext);
+    const frame = await encodeFrame(client, 0n, plaintext);
     const view = new DataView(frame.buffer);
     const len = view.getUint32(1, false); // big-endian u32 at offset 1
     // AES-GCM appends 16B tag, so len = plaintext.length + 16
@@ -268,29 +312,29 @@ describe('encodeFrame / decodeFrame round-trip', () => {
   });
 
   it('seq field (bytes 5-12) encodes correctly', async () => {
-    const frame = await encodeFrame(key, 7n, new Uint8Array([0xff]));
+    const frame = await encodeFrame(client, 7n, new Uint8Array([0xff]));
     const view = new DataView(frame.buffer);
     const seq = view.getBigUint64(5, false);
     expect(seq).toBe(7n);
   });
 
-  it('nonce bytes 13-24 match seqToNonce(seq)', async () => {
-    const frame = await encodeFrame(key, 3n, new Uint8Array([0x42]));
+  it('nonce bytes 13-24 match seqToNonce(seq, 0)', async () => {
+    const frame = await encodeFrame(client, 3n, new Uint8Array([0x42]));
     const nonce = frame.slice(13, 25);
-    expect(nonce).toEqual(seqToNonce(3n));
+    expect(nonce).toEqual(seqToNonce(3n, 0));
   });
 
   it('round-trip: seq=100', async () => {
     const plaintext = new Uint8Array(64).fill(0x55);
-    const frame = await encodeFrame(key, 100n, plaintext);
-    const { plaintext: decoded, seq } = await decodeFrame(key, frame, 99n, true);
+    const frame = await encodeFrame(client, 100n, plaintext);
+    const { plaintext: decoded, seq } = await decodeFrame(bridge, frame, 99n, true);
     expect(decoded).toEqual(plaintext);
     expect(seq).toBe(100n);
   });
 
   it('round-trip: empty plaintext', async () => {
-    const frame = await encodeFrame(key, 0n, new Uint8Array(0));
-    const { plaintext: decoded } = await decodeFrame(key, frame, 0n, false);
+    const frame = await encodeFrame(client, 0n, new Uint8Array(0));
+    const { plaintext: decoded } = await decodeFrame(bridge, frame, 0n, false);
     expect(decoded.length).toBe(0);
   });
 
@@ -298,17 +342,17 @@ describe('encodeFrame / decodeFrame round-trip', () => {
     // crypto.getRandomValues is capped at 65536B in Node.js — use fill instead
     const plaintext = new Uint8Array(64 * 1024);
     for (let i = 0; i < plaintext.length; i++) plaintext[i] = i & 0xff;
-    const frame = await encodeFrame(key, 0n, plaintext);
-    const { plaintext: decoded } = await decodeFrame(key, frame, 0n, false);
+    const frame = await encodeFrame(client, 0n, plaintext);
+    const { plaintext: decoded } = await decodeFrame(bridge, frame, 0n, false);
     expect(decoded).toEqual(plaintext);
   });
 
   it('seq increments correctly across multiple calls', async () => {
     for (let i = 0; i < 5; i++) {
       const pt = new Uint8Array([i]);
-      const frame = await encodeFrame(key, BigInt(i), pt);
+      const frame = await encodeFrame(client, BigInt(i), pt);
       const { seq } = await decodeFrame(
-        key,
+        bridge,
         frame,
         i === 0 ? 0n : BigInt(i - 1),
         i !== 0,
@@ -320,33 +364,55 @@ describe('encodeFrame / decodeFrame round-trip', () => {
   it('BigInt seq at Number.MAX_SAFE_INTEGER does not lose precision', async () => {
     const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
     const pt = new Uint8Array([0xde, 0xad]);
-    const frame = await encodeFrame(key, maxSafe, pt);
-    const { seq } = await decodeFrame(key, frame, maxSafe - 1n, true);
+    const frame = await encodeFrame(client, maxSafe, pt);
+    const { seq } = await decodeFrame(bridge, frame, maxSafe - 1n, true);
     expect(seq).toBe(maxSafe);
   });
 
   it('decodeFrame: wrong tag byte throws', async () => {
-    const frame = await encodeFrame(key, 0n, new Uint8Array([1]));
+    const frame = await encodeFrame(client, 0n, new Uint8Array([1]));
     // Corrupt the tag byte
     const corrupted = new Uint8Array(frame);
     corrupted[0] = 0xff;
     await expect(
-      decodeFrame(key, corrupted, 0n, false),
+      decodeFrame(bridge, corrupted, 0n, false),
     ).rejects.toThrow('unexpected frame tag');
   });
 
   it('decodeFrame: truncated frame throws', async () => {
     await expect(
-      decodeFrame(key, new Uint8Array(5), 0n, false),
+      decodeFrame(bridge, new Uint8Array(5), 0n, false),
     ).rejects.toThrow('frame too short');
   });
 
+  it('decodeFrame: a reflected frame (own send direction) fails GCM auth', async () => {
+    const frame = await encodeFrame(client, 0n, new Uint8Array([1, 2, 3]));
+    await expect(decodeFrame(client, frame, 0n, false)).rejects.toThrow();
+  });
+
+  it('decodeFrame: first frame of each side differs for the same plaintext and seq', async () => {
+    const pt = new Uint8Array([9, 9, 9]);
+    const c = await encodeFrame(client, 0n, pt);
+    const b = await encodeFrame(bridge, 0n, pt);
+    expect(c.slice(0, 25)).toEqual(b.slice(0, 25));
+    expect(c.slice(25)).not.toEqual(b.slice(25));
+    expect((await decodeFrame(client, b, 0n, false)).plaintext).toEqual(pt);
+    expect((await decodeFrame(bridge, c, 0n, false)).plaintext).toEqual(pt);
+  });
+
+  it('decodeFrame: nonce not matching seq and epoch throws before decryption', async () => {
+    const frame = await encodeFrame(client, 0n, new Uint8Array([1]));
+    const forged = new Uint8Array(frame);
+    forged[13 + 11] = 1; // epoch 1 while the receiver is at epoch 0
+    await expect(decodeFrame(bridge, forged, 0n, false)).rejects.toThrow('nonce mismatch');
+  });
+
   it('decodeFrame: tampered ciphertext fails GCM auth', async () => {
-    const frame = await encodeFrame(key, 0n, new Uint8Array([1, 2, 3]));
+    const frame = await encodeFrame(client, 0n, new Uint8Array([1, 2, 3]));
     const tampered = new Uint8Array(frame);
     tampered[tampered.length - 1] ^= 0xff; // flip last byte of GCM tag
     await expect(
-      decodeFrame(key, tampered, 0n, false),
+      decodeFrame(bridge, tampered, 0n, false),
     ).rejects.toThrow();
   });
 });
@@ -354,39 +420,40 @@ describe('encodeFrame / decodeFrame round-trip', () => {
 // ── Replay detection ──────────────────────────────────────────────────────────
 
 describe('replay detection', () => {
-  let key: SessionKey;
+  let client: SessionKey;
+  let bridge: SessionKey;
 
   beforeAll(async () => {
-    key = await makeTestSessionKey();
+    ({ client, bridge } = await makeTestPair());
   });
 
   it('throws "replay detected" when seq <= recv_seq', async () => {
     const plaintext = new Uint8Array([0xab]);
     // Encode seq=5
-    const frame = await encodeFrame(key, 5n, plaintext);
+    const frame = await encodeFrame(client, 5n, plaintext);
     // Try to decode with recv_seq=5 (already seen)
     await expect(
-      decodeFrame(key, frame, 5n, true),
+      decodeFrame(bridge, frame, 5n, true),
     ).rejects.toThrow('replay detected');
   });
 
   it('throws when seq < recv_seq', async () => {
-    const frame = await encodeFrame(key, 3n, new Uint8Array([1]));
+    const frame = await encodeFrame(client, 3n, new Uint8Array([1]));
     // recv_seq=10 — frame seq=3 is old
     await expect(
-      decodeFrame(key, frame, 10n, true),
+      decodeFrame(bridge, frame, 10n, true),
     ).rejects.toThrow('replay detected');
   });
 
   it('accepts seq = recv_seq + 1 (sequential)', async () => {
-    const frame = await encodeFrame(key, 6n, new Uint8Array([1]));
-    const { seq } = await decodeFrame(key, frame, 5n, true);
+    const frame = await encodeFrame(client, 6n, new Uint8Array([1]));
+    const { seq } = await decodeFrame(bridge, frame, 5n, true);
     expect(seq).toBe(6n);
   });
 
   it('accepts seq=0 when recv_initialized=false (bootstrap)', async () => {
-    const frame = await encodeFrame(key, 0n, new Uint8Array([1]));
-    const { seq } = await decodeFrame(key, frame, 0n, false);
+    const frame = await encodeFrame(client, 0n, new Uint8Array([1]));
+    const { seq } = await decodeFrame(bridge, frame, 0n, false);
     expect(seq).toBe(0n);
   });
 });
@@ -447,8 +514,8 @@ describe('parseKeyRotateFrame', () => {
 
 describe('processKeyRotate', () => {
   /**
-   * Builds a valid KEY_ROTATE frame encrypted under `key.aes` with `rotationNonce`
-   * as the plaintext and `keyRotateRecvSeq` as AAD.
+   * Builds a valid KEY_ROTATE frame as `key` sends it (sealed under its send key)
+   * with `rotationNonce` as the plaintext and `keyRotateRecvSeq` as AAD.
    */
   async function buildKeyRotateFrame(
     key: SessionKey,
@@ -456,11 +523,11 @@ describe('processKeyRotate', () => {
     keyRotateRecvSeq: bigint,
     gcmNonce: Uint8Array,
   ): Promise<Uint8Array> {
-    const aad = seqToAad(keyRotateRecvSeq);
+    const aad = frameAad(FRAME_KEY_ROTATE, keyRotateRecvSeq);
     const ctWithTag = new Uint8Array(
       await crypto.subtle.encrypt(
         { name: 'AES-GCM', iv: gcmNonce, additionalData: aad, tagLength: 128 },
-        key.aes,
+        key.send.aes,
         rotationNonce,
       ),
     );
@@ -472,83 +539,103 @@ describe('processKeyRotate', () => {
     return frame;
   }
 
-  it('returns a new SessionKey', async () => {
-    const currentKey = await makeTestSessionKey();
+  it('returns a new SessionKey at the next epoch', async () => {
+    const { client: currentKey, bridge } = await makeTestPair();
     const rotationNonce = crypto.getRandomValues(new Uint8Array(32));
     const gcmNonce = crypto.getRandomValues(new Uint8Array(12));
 
-    const frame = await buildKeyRotateFrame(currentKey, rotationNonce, 0n, gcmNonce);
+    const frame = await buildKeyRotateFrame(bridge, rotationNonce, 0n, gcmNonce);
     const newKey = await processKeyRotate(currentKey, frame, 0n);
 
-    expect(newKey.aes).toBeInstanceOf(CryptoKey);
-    expect(newKey.hkdf).toBeInstanceOf(CryptoKey);
-    expect(newKey.aes).not.toBe(currentKey.aes);
-    expect(newKey.hkdf).not.toBe(currentKey.hkdf);
+    expect(newKey.role).toBe('client');
+    expect(newKey.epoch).toBe(1);
+    expect(currentKey.epoch).toBe(0);
+    for (const [n, o] of [
+      [newKey.send, currentKey.send],
+      [newKey.recv, currentKey.recv],
+    ] as const) {
+      expect(n.aes).toBeInstanceOf(CryptoKey);
+      expect(n.hkdf).toBeInstanceOf(CryptoKey);
+      expect(n.aes).not.toBe(o.aes);
+      expect(n.hkdf).not.toBe(o.hkdf);
+    }
   });
 
   it('new aes key is non-extractable (EC-2)', async () => {
-    const currentKey = await makeTestSessionKey();
+    const { client: currentKey, bridge } = await makeTestPair();
     const rotationNonce = crypto.getRandomValues(new Uint8Array(32));
     const gcmNonce = crypto.getRandomValues(new Uint8Array(12));
 
-    const frame = await buildKeyRotateFrame(currentKey, rotationNonce, 0n, gcmNonce);
+    const frame = await buildKeyRotateFrame(bridge, rotationNonce, 0n, gcmNonce);
     const newKey = await processKeyRotate(currentKey, frame, 0n);
 
-    await expect(crypto.subtle.exportKey('raw', newKey.aes)).rejects.toThrow();
+    await expect(crypto.subtle.exportKey('raw', newKey.send.aes)).rejects.toThrow();
   });
 
   it('new hkdf key is non-extractable (EC-2)', async () => {
-    const currentKey = await makeTestSessionKey();
+    const { client: currentKey, bridge } = await makeTestPair();
     const rotationNonce = crypto.getRandomValues(new Uint8Array(32));
     const gcmNonce = crypto.getRandomValues(new Uint8Array(12));
 
-    const frame = await buildKeyRotateFrame(currentKey, rotationNonce, 0n, gcmNonce);
+    const frame = await buildKeyRotateFrame(bridge, rotationNonce, 0n, gcmNonce);
     const newKey = await processKeyRotate(currentKey, frame, 0n);
 
-    await expect(crypto.subtle.exportKey('raw', newKey.hkdf)).rejects.toThrow();
+    await expect(crypto.subtle.exportKey('raw', newKey.send.hkdf)).rejects.toThrow();
   });
 
   it('new key can encrypt/decrypt', async () => {
-    const currentKey = await makeTestSessionKey();
+    const { client: currentKey, bridge } = await makeTestPair();
     const rotationNonce = crypto.getRandomValues(new Uint8Array(32));
     const gcmNonce = crypto.getRandomValues(new Uint8Array(12));
 
-    const frame = await buildKeyRotateFrame(currentKey, rotationNonce, 0n, gcmNonce);
+    const frame = await buildKeyRotateFrame(bridge, rotationNonce, 0n, gcmNonce);
     const newKey = await processKeyRotate(currentKey, frame, 0n);
+
+    const newBridge = await rotateSessionKey(bridge, rotationNonce);
 
     const pt = new TextEncoder().encode('after rotation');
     const encFrame = await encodeFrame(newKey, 0n, pt);
-    const { plaintext } = await decodeFrame(newKey, encFrame, 0n, false);
+    const { plaintext } = await decodeFrame(newBridge, encFrame, 0n, false);
     expect(new TextDecoder().decode(plaintext)).toBe('after rotation');
+    const back = await encodeFrame(newBridge, 0n, pt);
+    expect((await decodeFrame(newKey, back, 0n, false)).plaintext).toEqual(pt);
   });
 
   it('new key can be rotated again (chained rotation)', async () => {
-    const key0 = await makeTestSessionKey();
+    const { client: key0, bridge: bridge0 } = await makeTestPair();
     const rot1 = crypto.getRandomValues(new Uint8Array(32));
     const gcm1 = crypto.getRandomValues(new Uint8Array(12));
 
-    const frame1 = await buildKeyRotateFrame(key0, rot1, 0n, gcm1);
+    const frame1 = await buildKeyRotateFrame(bridge0, rot1, 0n, gcm1);
     const key1 = await processKeyRotate(key0, frame1, 0n);
+    const bridge1 = await rotateSessionKey(bridge0, rot1);
 
     const rot2 = crypto.getRandomValues(new Uint8Array(32));
     const gcm2 = crypto.getRandomValues(new Uint8Array(12));
-    const frame2 = await buildKeyRotateFrame(key1, rot2, 1n, gcm2);
+    const frame2 = await buildKeyRotateFrame(bridge1, rot2, 1n, gcm2);
     const key2 = await processKeyRotate(key1, frame2, 1n);
+    const bridge2 = await rotateSessionKey(bridge1, rot2);
+    expect(key2.epoch).toBe(2);
 
-    // key2 must work for encrypt/decrypt
+    // key2 must interoperate with the bridge in both directions
     const pt = new TextEncoder().encode('after second rotation');
     const encFrame = await encodeFrame(key2, 0n, pt);
-    const { plaintext } = await decodeFrame(key2, encFrame, 0n, false);
+    const { plaintext } = await decodeFrame(bridge2, encFrame, 0n, false);
     expect(new TextDecoder().decode(plaintext)).toBe('after second rotation');
+    const back = await encodeFrame(bridge2, 0n, pt);
+    expect((await decodeFrame(key2, back, 0n, false)).plaintext).toEqual(pt);
+    // A frame of the previous epoch is rejected
+    const old = await encodeFrame(bridge1, 0n, pt);
+    await expect(decodeFrame(key2, old, 0n, false)).rejects.toThrow('nonce mismatch');
   });
 
   it('replay: wrong keyRotateRecvSeq causes AAD mismatch → decrypt fails', async () => {
-    const currentKey = await makeTestSessionKey();
+    const { client: currentKey, bridge } = await makeTestPair();
     const rotationNonce = crypto.getRandomValues(new Uint8Array(32));
     const gcmNonce = crypto.getRandomValues(new Uint8Array(12));
 
     // Frame built with seq=0 as AAD
-    const frame = await buildKeyRotateFrame(currentKey, rotationNonce, 0n, gcmNonce);
+    const frame = await buildKeyRotateFrame(bridge, rotationNonce, 0n, gcmNonce);
 
     // Process with seq=1 — AAD mismatch → GCM auth fails
     await expect(
@@ -573,8 +660,9 @@ describe('processKeyRotate', () => {
 
     const key1 = await sessionKeyFromBytes(rawKeyBytes);
     const key2 = await sessionKeyFromBytes(rawKeyBytes);
+    const bridge = await importSessionKey(rawKeyBytes.slice(), 'server');
 
-    const frame1 = await buildKeyRotateFrame(key1, rotationNonce, 0n, gcmNonce);
+    const frame1 = await buildKeyRotateFrame(bridge, rotationNonce, 0n, gcmNonce);
     // frame2 must use same gcmNonce so ciphertext is identical
     const frame2 = new Uint8Array(frame1); // identical frame
 
@@ -590,14 +678,14 @@ describe('processKeyRotate', () => {
     const ct1 = new Uint8Array(
       await crypto.subtle.encrypt(
         { name: 'AES-GCM', iv: fixedNonce, additionalData: aad, tagLength: 128 },
-        newKey1.aes,
+        newKey1.send.aes,
         pt,
       ),
     );
     const ct2 = new Uint8Array(
       await crypto.subtle.encrypt(
         { name: 'AES-GCM', iv: fixedNonce, additionalData: aad, tagLength: 128 },
-        newKey2.aes,
+        newKey2.send.aes,
         pt,
       ),
     );

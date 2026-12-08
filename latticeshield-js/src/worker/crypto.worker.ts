@@ -10,6 +10,10 @@
  *   - sessionKey: non-extractable CryptoKey
  *   - send_seq, recv_seq, key_rotate_recv_seq: BigInt counters
  *
+ * Messages are handled one at a time, in arrival order (see `serial`): a send
+ * reserves its sequence number before any await and frames are posted back in
+ * strictly increasing sequence order, as the bridge requires.
+ *
  * Message protocol:
  *   Main → Worker: WorkerInMessage
  *   Worker → Main: WorkerOutMessage
@@ -89,24 +93,33 @@ function post(msg: WorkerOutMessage): void {
   self.postMessage(msg, transferable);
 }
 
+// Every handler awaits Web Crypto, so concurrent messages would otherwise
+// interleave: two ENCRYPTs could read the same sendSeq, or post their frames out
+// of order, and a KEY_ROTATE could swap the key under an in-flight operation.
+// Handlers never reject (they report errors via post), so the chain never breaks.
+let serial: Promise<void> = Promise.resolve();
+function enqueue(task: () => Promise<void>): void {
+  serial = serial.then(task);
+}
+
 self.addEventListener('message', (event: MessageEvent<WorkerInMessage>) => {
   const msg = event.data;
 
   switch (msg.type) {
     case 'INIT':
-      handleInit(msg.serverHelloSigned, msg.serverVkBytes);
+      enqueue(() => handleInit(msg.serverHelloSigned, msg.serverVkBytes));
       break;
 
     case 'ENCRYPT':
-      handleEncrypt(msg.id, msg.plaintext);
+      enqueue(() => handleEncrypt(msg.id, msg.plaintext));
       break;
 
     case 'DECRYPT':
-      handleDecrypt(msg.id, msg.ciphertext);
+      enqueue(() => handleDecrypt(msg.id, msg.ciphertext));
       break;
 
     case 'KEY_ROTATE':
-      handleKeyRotate(msg.frame);
+      enqueue(() => handleKeyRotate(msg.frame));
       break;
 
     default:
@@ -167,8 +180,11 @@ async function handleEncrypt(id: string, plaintext: Uint8Array): Promise<void> {
   }
 
   try {
-    const frame = await encodeFrame(sessionKey, sendSeq, plaintext);
+    // Reserve the seq before awaiting: it is never handed out twice, even if
+    // encryption fails or another call runs in between.
+    const seq = sendSeq;
     sendSeq += 1n;
+    const frame = await encodeFrame(sessionKey, seq, plaintext);
     post({ type: 'ENCRYPTED', id, frame });
   } catch (e) {
     post({

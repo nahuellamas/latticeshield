@@ -27,10 +27,12 @@ listen_addr = "0.0.0.0:8444"
 level = "info"
 
 [key_rotation]
-# Automatic AES-256-GCM session key rotation via HKDF-SHA256 ratchet.
-# The server initiates rotation; the client receives a KEY_ROTATE frame and
-# derives the same new key via HKDF(current_key, nonce, "latticeshield-v1-key-rotation").
-# The old key is zeroized from memory immediately after rotation.
+# Automatic AES-256-GCM key rotation via HKDF-SHA256 ratchet.
+# Each direction (client->bridge, bridge->client) has its own key. The server
+# initiates rotation; the client receives a KEY_ROTATE frame and both sides
+# ratchet each direction key separately via HKDF(direction_key, nonce,
+# "latticeshield-v1-key-rotation-c2s" / "latticeshield-v1-key-rotation-s2c").
+# The old keys are zeroized from memory immediately after rotation.
 
 # Enable automatic key rotation (default: false)
 # enabled = false

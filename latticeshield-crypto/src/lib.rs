@@ -2,7 +2,7 @@ pub mod channel;
 pub mod handshake;
 pub mod signing;
 
-pub use channel::{EncryptedChannel, FrameError, FrameResult};
+pub use channel::{traffic_keys, ChannelRole, EncryptedChannel, FrameError, FrameResult};
 pub use handshake::{
     client_respond, parse_server_hello, parse_server_hello_signed, serialize_client_response,
     serialize_client_response_signed, ClientHello, ClientResponse, HandshakeError, ServerHandshake,

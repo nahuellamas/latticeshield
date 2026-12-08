@@ -13,7 +13,7 @@ use tracing::{info, warn};
 
 use latticeshield_crypto::{
     client_respond, parse_server_hello_signed, serialize_client_response,
-    serialize_client_response_signed, EncryptedChannel, FrameResult, VerifyingKey,
+    serialize_client_response_signed, ChannelRole, EncryptedChannel, FrameResult, VerifyingKey,
     SERVER_HELLO_LEN, SERVER_HELLO_SIGNED_LEN,
 };
 
@@ -122,7 +122,11 @@ async fn do_handshake(
     }
 
     // ── Build encrypted channel — only call site ─────────────────────────────
-    let channel = EncryptedChannel::new(session_key.as_bytes(), config.max_frame_size);
+    let channel = EncryptedChannel::new(
+        session_key.as_bytes(),
+        ChannelRole::Client,
+        config.max_frame_size,
+    );
     Ok((channel, bridge_r, bridge_w))
 }
 

@@ -13,8 +13,8 @@ use colored::Colorize;
 use std::path::{Path, PathBuf};
 
 use latticeshield_crypto::{
-    client_respond, parse_server_hello_signed, serialize_client_response_signed, EncryptedChannel,
-    FrameResult, SERVER_HELLO_LEN, SERVER_HELLO_SIGNED_LEN,
+    client_respond, parse_server_hello_signed, serialize_client_response_signed, ChannelRole,
+    EncryptedChannel, FrameResult, SERVER_HELLO_LEN, SERVER_HELLO_SIGNED_LEN,
 };
 use rand_core::OsRng;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -181,7 +181,7 @@ async fn run_admin_command(
         .context("writing client response")?;
 
     // Encrypted channel
-    let mut channel = EncryptedChannel::new(session_key.as_bytes(), 64 * 1024);
+    let mut channel = EncryptedChannel::new(session_key.as_bytes(), ChannelRole::Client, 64 * 1024);
 
     // Microsecond timestamp as seq — monotonically increasing, collision-safe within a session
     let seq = std::time::SystemTime::now()
