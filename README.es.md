@@ -127,6 +127,26 @@ curl -fsSL https://raw.githubusercontent.com/nahuellamas/latticeshield/main/inst
 
 Descarga el binario pre-compilado para tu plataforma (Linux x86_64/arm64 o macOS Intel/Apple Silicon).
 
+#### Verificar un release
+
+Antes de instalar nada, el instalador compara el SHA-256 de cada binario con el `checksums.txt` del release. Para releases desde v0.4.0 (incluidos sus pre-releases), además corre `gh attestation verify` para chequear la attestation de artefacto de GitHub (procedencia de build SLSA): prueba que el binario se compiló desde este repositorio con `.github/workflows/release.yml` para ese tag. `gh` tiene que ser lo bastante nuevo para soportar `--source-ref` y estar autenticado (`gh auth login`). Si falla un chequeo, no se instala nada. Si no tenés `gh`, el instalador avisa e instala verificando solo los checksums. Los releases anteriores a v0.4.0 no tienen attestation: el instalador los rechaza cuando vienen de "latest" y solo los instala si los fijás con `LATTICESHIELD_VERSION`, salteando ese chequeo con un aviso. Las variables booleanas aceptan solo `0` o `1`; cualquier otro valor aborta. El chequeo de downgrade considera un pre-release más viejo que su release final, pero no ordena dos pre-releases de la misma versión (por ejemplo rc.1 frente a rc.2). Para verificar a mano un binario descargado:
+
+```sh
+gh attestation verify latticeshield-x86_64-unknown-linux-gnu \
+  --repo nahuellamas/latticeshield \
+  --signer-workflow nahuellamas/latticeshield/.github/workflows/release.yml \
+  --source-ref refs/tags/v0.4.0
+```
+
+| Variable | Efecto |
+|----------|--------|
+| `LATTICESHIELD_VERSION=<tag>` | Instala ese release exacto (por ejemplo `v0.4.0`; si falta la `v` inicial se agrega) en lugar del último; es obligatorio para instalar un release anterior a v0.4.0 |
+| `LATTICESHIELD_REQUIRE_ATTESTATION=1` | Aborta en lugar de avisar cuando `gh` no está instalado, y rechaza releases anteriores a v0.4.0 aunque estén fijados (no tienen attestation) |
+| `LATTICESHIELD_ALLOW_DOWNGRADE=1` | Permite reemplazar un binario instalado por una versión más vieja, o por una cuya versión no se puede leer (se rechaza por defecto) |
+| `LATTICESHIELD_INSTALL_DIR=<dir>` | Directorio de instalación (por defecto `/usr/local/bin`) |
+
+Una attestation prueba dónde se compiló un binario, no que el código sea confiable: cualquiera con permiso de escritura en el repositorio puede igual publicar un release con attestation.
+
 ### 2. Generar el par de claves
 
 ```sh

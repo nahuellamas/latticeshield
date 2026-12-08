@@ -1,19 +1,26 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 
 REPO="nahuellamas/latticeshield"
-INSTALL_DIR="/usr/local/bin"
-BINS=("latticeshield-bridge" "latticeshield-client" "latticeshield")
+INSTALL_DIR="${LATTICESHIELD_INSTALL_DIR:-/usr/local/bin}"
+BINS="latticeshield-bridge latticeshield-client latticeshield"
+
+# Workflow whose GitHub artifact attestations (SLSA build provenance) are accepted.
+SIGNER_WORKFLOW="${REPO}/.github/workflows/release.yml"
+# Must equal the first release built by the attesting release.yml workflow.
+# Releases below it carry no attestation; pre-releases of it (v0.4.0-rc.N) do.
+MIN_ATTESTED_VERSION="0.4.0"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
 NC='\033[0m'
 
-info()  { echo -e "${GREEN}[INFO]${NC}  $*"; }
-error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+info()  { printf '%b\n' "${GREEN}[INFO]${NC}  $*"; }
+warn()  { printf '%b\n' "${YELLOW}[WARN]${NC}  $*" >&2; }
+error() { printf '%b\n' "${RED}[ERROR]${NC} $*" >&2; }
 
 detect_target() {
-    local os arch
     os=$(uname -s)
     arch=$(uname -m)
     case "${os}-${arch}" in
@@ -35,25 +42,87 @@ get_latest_tag() {
         | sed 's/.*"tag_name": *"\([^"]*\)".*/\1/'
 }
 
+# check_bool <name> <set-marker> <value>: the variable must be unset, 0 or 1.
+check_bool() {
+    if [ -n "$2" ] && [ "$3" != "0" ] && [ "$3" != "1" ]; then
+        error "$1 must be unset, 0 or 1 (got '$3')."
+        exit 1
+    fi
+}
+
+# is_version <v>: v<major>.<minor>.<patch>[-<prerelease of [0-9A-Za-z.-]>].
+is_version() {
+    # Reject any other character first, in the shell: awk -v would unescape
+    # backslashes and print errors for newlines.
+    case "${1#v}" in
+        "" | *[!0-9A-Za-z.-]*) return 1 ;;
+    esac
+    awk -v v="$1" 'BEGIN { exit !(v ~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/) }'
+}
+
+# normalize_tag <tag>: prints the tag with a leading "v", or fails if invalid.
+normalize_tag() {
+    case "$1" in v*) t="$1" ;; *) t="v$1" ;; esac
+    is_version "${t}" || return 1
+    printf '%s\n' "${t}"
+}
+
+# version_cmp <a> <b>: prints -1, 0 or 1 comparing two validated versions.
+# Cores compare numerically; a pre-release sorts below its final release.
+version_cmp() {
+    awk -v a="$1" -v b="$2" '
+        BEGIN {
+            sub(/^v/, "", a); sub(/^v/, "", b)
+            pa = index(a, "-") > 0; pb = index(b, "-") > 0
+            sub(/-.*/, "", a); sub(/-.*/, "", b)
+            split(a, x, "."); split(b, y, ".")
+            for (i = 1; i <= 3; i++) {
+                if (x[i] + 0 < y[i] + 0) { print -1; exit }
+                if (x[i] + 0 > y[i] + 0) { print 1; exit }
+            }
+            if (pa && !pb) { print -1; exit }
+            if (!pa && pb) { print 1; exit }
+            print 0
+        }'
+}
+
+# Refuses to replace an installed newer (or unidentifiable) version unless
+# LATTICESHIELD_ALLOW_DOWNGRADE=1.
+check_downgrade() {
+    tag="$1"
+    [ -e "${INSTALL_DIR}/latticeshield" ] || return 0
+    [ "${LATTICESHIELD_ALLOW_DOWNGRADE:-0}" = "1" ] && return 0
+    installed=$("${INSTALL_DIR}/latticeshield" --version 2>/dev/null) || installed=""
+    installed=$(printf '%s\n' "${installed}" | awk 'NR == 1 { print $2 }' 2>/dev/null) || installed=""
+    if ! installed=$(normalize_tag "${installed}"); then
+        error "Cannot determine the installed version of ${INSTALL_DIR}/latticeshield; refusing to replace it."
+        error "Set LATTICESHIELD_ALLOW_DOWNGRADE=1 to install ${tag} anyway."
+        exit 1
+    fi
+    if [ "$(version_cmp "${tag}" "${installed}")" = "-1" ]; then
+        error "Refusing to downgrade: ${INSTALL_DIR}/latticeshield is ${installed}, requested ${tag}."
+        error "Set LATTICESHIELD_ALLOW_DOWNGRADE=1 to install an older version anyway."
+        exit 1
+    fi
+}
+
 sha256_of() {
-    local file="$1"
-    if command -v sha256sum &>/dev/null; then
-        sha256sum "${file}" | awk '{print $1}'
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
     else
-        shasum -a 256 "${file}" | awk '{print $1}'
+        shasum -a 256 "$1" | awk '{print $1}'
     fi
 }
 
 verify_checksum() {
-    local file="$1"
-    local expected actual
+    file="$1"
     expected=$(grep "  ${file}$" checksums.txt | awk '{print $1}')
-    if [[ -z "${expected}" ]]; then
+    if [ -z "${expected}" ]; then
         error "No checksum entry found for ${file} in checksums.txt"
         exit 1
     fi
     actual=$(sha256_of "${file}")
-    if [[ "${expected}" != "${actual}" ]]; then
+    if [ "${expected}" != "${actual}" ]; then
         error "Checksum mismatch for ${file}"
         error "  Expected: ${expected}"
         error "  Actual:   ${actual}"
@@ -61,26 +130,103 @@ verify_checksum() {
     fi
 }
 
-install_bin() {
-    local src="$1" dst="$2"
-    if install -m 755 "${src}" "${dst}" 2>/dev/null; then
+# Decides, before any download, whether attestations are verified: sets
+# ATTEST to "verify" or "skip", or aborts.
+attestation_precheck() {
+    tag="$1"
+    ATTEST=skip
+    if [ "$(version_cmp "${tag%%-*}" "v${MIN_ATTESTED_VERSION}")" = "-1" ]; then
+        if [ "${LATTICESHIELD_REQUIRE_ATTESTATION:-0}" = "1" ]; then
+            error "${tag} has no build provenance attestation (first attested release: v${MIN_ATTESTED_VERSION}),"
+            error "but LATTICESHIELD_REQUIRE_ATTESTATION=1 requires one. Nothing was installed."
+            exit 1
+        fi
+        warn "${tag} predates build provenance attestations (first attested release: v${MIN_ATTESTED_VERSION}); skipping attestation verification."
         return 0
     fi
-    sudo install -m 755 "${src}" "${dst}"
+    if ! command -v gh >/dev/null 2>&1; then
+        if [ "${LATTICESHIELD_REQUIRE_ATTESTATION:-0}" = "1" ]; then
+            error "LATTICESHIELD_REQUIRE_ATTESTATION=1 but the GitHub CLI (gh) is not installed."
+            error "Install gh (https://cli.github.com), run 'gh auth login', and try again."
+            exit 1
+        fi
+        warn "GitHub CLI (gh) not found; skipping build provenance verification (checksums are still verified)."
+        warn "To verify manually, download the binary from the release and run:"
+        warn "    gh attestation verify <binary> --repo ${REPO} --signer-workflow ${SIGNER_WORKFLOW} --source-ref refs/tags/${tag}"
+        warn "Set LATTICESHIELD_REQUIRE_ATTESTATION=1 to make this verification mandatory."
+        return 0
+    fi
+    if ! gh attestation verify --help 2>/dev/null | grep -q -- '--source-ref'; then
+        error "The installed gh does not support --source-ref for 'gh attestation verify'."
+        error "Please update gh (https://cli.github.com) and try again. Nothing was installed."
+        exit 1
+    fi
+    ATTEST=verify
+}
+
+# Verifies the GitHub artifact attestation (build provenance) of each artifact.
+verify_attestations() {
+    tag="$1"
+    shift
+    [ "${ATTEST}" = "verify" ] || return 0
+    for artifact in "$@"; do
+        info "Verifying attestation for ${artifact}..."
+        if ! gh attestation verify "${artifact}" --repo "${REPO}" \
+            --signer-workflow "${SIGNER_WORKFLOW}" --source-ref "refs/tags/${tag}" >&2; then
+            error "Attestation verification failed for ${artifact}; nothing was installed."
+            error "The binary was not built by ${SIGNER_WORKFLOW}, or gh could not check it"
+            error "(make sure gh is up to date and authenticated with 'gh auth login')."
+            exit 1
+        fi
+    done
+}
+
+install_bin() {
+    if install -m 755 "$1" "$2" 2>/dev/null; then
+        return 0
+    fi
+    sudo install -m 755 "$1" "$2"
 }
 
 main() {
-    local target tag base_url tmpdir
     target=$(detect_target)
 
-    info "Detected platform: ${target}"
-    info "Fetching latest release tag..."
-    tag=$(get_latest_tag)
+    check_bool LATTICESHIELD_REQUIRE_ATTESTATION "${LATTICESHIELD_REQUIRE_ATTESTATION+set}" "${LATTICESHIELD_REQUIRE_ATTESTATION-}"
+    check_bool LATTICESHIELD_ALLOW_DOWNGRADE "${LATTICESHIELD_ALLOW_DOWNGRADE+set}" "${LATTICESHIELD_ALLOW_DOWNGRADE-}"
 
-    if [[ -z "${tag}" ]]; then
-        error "Could not determine latest release tag. Check your internet connection."
+    info "Detected platform: ${target}"
+    if [ -n "${LATTICESHIELD_VERSION+set}" ] && [ -z "${LATTICESHIELD_VERSION}" ]; then
+        error "LATTICESHIELD_VERSION is set but empty: unset it to install the latest release, or set a tag such as v0.4.0."
         exit 1
     fi
+    if [ -n "${LATTICESHIELD_VERSION:-}" ]; then
+        raw_tag="${LATTICESHIELD_VERSION}"
+        pinned=1
+    else
+        info "Fetching latest release tag..."
+        raw_tag=$(get_latest_tag)
+        pinned=0
+        if [ -z "${raw_tag}" ]; then
+            error "Could not determine latest release tag. Check your internet connection."
+            exit 1
+        fi
+    fi
+
+    if ! tag=$(normalize_tag "${raw_tag}"); then
+        error "Invalid release tag '${raw_tag}': expected v<major>.<minor>.<patch>[-<prerelease>]."
+        exit 1
+    fi
+
+    # Never install an unattested release silently through "latest".
+    if [ "${pinned}" = "0" ] \
+        && [ "$(version_cmp "${tag%%-*}" "v${MIN_ATTESTED_VERSION}")" = "-1" ]; then
+        error "${tag} has no build provenance attestation (first attested release: v${MIN_ATTESTED_VERSION})."
+        error "To install it anyway, pin it explicitly: LATTICESHIELD_VERSION=${tag}"
+        exit 1
+    fi
+
+    check_downgrade "${tag}"
+    attestation_precheck "${tag}"
 
     info "Installing LatticeShield ${tag}..."
     base_url="https://github.com/${REPO}/releases/download/${tag}"
@@ -92,23 +238,31 @@ main() {
     info "Downloading checksums.txt..."
     curl -fsSL "${base_url}/checksums.txt" -o checksums.txt
 
-    for bin in "${BINS[@]}"; do
-        local artifact="${bin}-${target}"
+    # Download and verify everything before installing anything.
+    artifacts=""
+    for bin in ${BINS}; do
+        artifact="${bin}-${target}"
         info "Downloading ${bin}..."
         curl -fsSL "${base_url}/${artifact}" -o "${artifact}"
 
         info "Verifying checksum..."
         verify_checksum "${artifact}"
+        artifacts="${artifacts} ${artifact}"
+    done
 
+    # shellcheck disable=SC2086 # artifact names contain no whitespace
+    verify_attestations "${tag}" ${artifacts}
+
+    for bin in ${BINS}; do
         info "Installing ${bin}..."
-        install_bin "${artifact}" "${INSTALL_DIR}/${bin}"
+        install_bin "${bin}-${target}" "${INSTALL_DIR}/${bin}"
         info "  ✓ ${INSTALL_DIR}/${bin}"
     done
 
-    if [[ "$(uname -s)" == "Darwin" ]]; then
+    if [ "$(uname -s)" = "Darwin" ]; then
         echo ""
         info "macOS: If Gatekeeper blocks the binaries, run:"
-        for bin in "${BINS[@]}"; do
+        for bin in ${BINS}; do
             echo "    xattr -d com.apple.quarantine ${INSTALL_DIR}/${bin}"
         done
     fi

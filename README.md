@@ -127,6 +127,26 @@ curl -fsSL https://raw.githubusercontent.com/nahuellamas/latticeshield/main/inst
 
 Downloads the pre-built binary for your platform (Linux x86_64/arm64 or macOS Intel/Apple Silicon).
 
+#### Verifying a release
+
+Before installing anything, the installer checks each binary's SHA-256 against the release's `checksums.txt`. For releases from v0.4.0 on (including their pre-releases), it also runs `gh attestation verify` to check the GitHub artifact attestation (SLSA build provenance): it proves the binary was built from this repository by `.github/workflows/release.yml` for that release tag. `gh` must be recent enough to support `--source-ref` and authenticated (`gh auth login`). If a check fails, nothing is installed. If `gh` is missing, the installer warns and installs with checksums only. Releases before v0.4.0 have no attestation: the installer refuses them when they come from "latest" and installs them only when pinned with `LATTICESHIELD_VERSION`, skipping that check with a notice. Boolean variables accept only `0` or `1`; any other value aborts. The downgrade check treats a pre-release as older than its final release, but does not order two pre-releases of the same version (for example rc.1 versus rc.2). To verify a downloaded binary by hand:
+
+```sh
+gh attestation verify latticeshield-x86_64-unknown-linux-gnu \
+  --repo nahuellamas/latticeshield \
+  --signer-workflow nahuellamas/latticeshield/.github/workflows/release.yml \
+  --source-ref refs/tags/v0.4.0
+```
+
+| Variable | Effect |
+|----------|--------|
+| `LATTICESHIELD_VERSION=<tag>` | Install that exact release (for example `v0.4.0`; a missing leading `v` is added) instead of the latest; required to install a release before v0.4.0 |
+| `LATTICESHIELD_REQUIRE_ATTESTATION=1` | Abort instead of warning when `gh` is not installed, and refuse releases before v0.4.0 even when pinned (they have no attestation) |
+| `LATTICESHIELD_ALLOW_DOWNGRADE=1` | Allow replacing an installed binary with an older version, or one whose version cannot be read (refused by default) |
+| `LATTICESHIELD_INSTALL_DIR=<dir>` | Install directory (default `/usr/local/bin`) |
+
+An attestation proves where a binary was built, not that the code is trustworthy: anyone with write access to the repository can still publish an attested release.
+
 ### 2. Generate a keypair
 
 ```sh
