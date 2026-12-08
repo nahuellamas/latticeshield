@@ -144,24 +144,31 @@ attestation_precheck() {
         warn "${tag} predates build provenance attestations (first attested release: v${MIN_ATTESTED_VERSION}); skipping attestation verification."
         return 0
     fi
+    # Attestation cannot be verified when gh is missing, lacks --source-ref, or
+    # is not authenticated: warn and continue on checksums, or abort before any
+    # download with LATTICESHIELD_REQUIRE_ATTESTATION=1.
     if ! command -v gh >/dev/null 2>&1; then
-        if [ "${LATTICESHIELD_REQUIRE_ATTESTATION:-0}" = "1" ]; then
-            error "LATTICESHIELD_REQUIRE_ATTESTATION=1 but the GitHub CLI (gh) is not installed."
-            error "Install gh (https://cli.github.com), run 'gh auth login', and try again."
-            exit 1
-        fi
-        warn "GitHub CLI (gh) not found; skipping build provenance verification (checksums are still verified)."
-        warn "To verify manually, download the binary from the release and run:"
-        warn "    gh attestation verify <binary> --repo ${REPO} --signer-workflow ${SIGNER_WORKFLOW} --source-ref refs/tags/${tag}"
-        warn "Set LATTICESHIELD_REQUIRE_ATTESTATION=1 to make this verification mandatory."
+        reason="GitHub CLI (gh) not found"
+        fix="install gh (https://cli.github.com) and run 'gh auth login'"
+    elif ! gh attestation verify --help 2>/dev/null | grep -q -- '--source-ref'; then
+        reason="The installed gh does not support --source-ref for 'gh attestation verify'"
+        fix="update gh (https://cli.github.com)"
+    elif ! gh auth status >/dev/null 2>&1; then
+        reason="gh is not authenticated"
+        fix="run 'gh auth login'"
+    else
+        ATTEST=verify
         return 0
     fi
-    if ! gh attestation verify --help 2>/dev/null | grep -q -- '--source-ref'; then
-        error "The installed gh does not support --source-ref for 'gh attestation verify'."
-        error "Please update gh (https://cli.github.com) and try again. Nothing was installed."
+    if [ "${LATTICESHIELD_REQUIRE_ATTESTATION:-0}" = "1" ]; then
+        error "${reason}; build provenance cannot be verified, but LATTICESHIELD_REQUIRE_ATTESTATION=1 requires it."
+        error "To fix it, ${fix}, and try again. Nothing was installed."
         exit 1
     fi
-    ATTEST=verify
+    warn "${reason}; skipping build provenance verification (checksums are still verified)."
+    warn "To fix it, ${fix}. To verify manually, download the binary from the release and run:"
+    warn "    gh attestation verify <binary> --repo ${REPO} --signer-workflow ${SIGNER_WORKFLOW} --source-ref refs/tags/${tag}"
+    warn "Set LATTICESHIELD_REQUIRE_ATTESTATION=1 to make this verification mandatory."
 }
 
 # Verifies the GitHub artifact attestation (build provenance) of each artifact.

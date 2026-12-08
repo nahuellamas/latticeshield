@@ -307,3 +307,95 @@ fn client_response_decapsulates_to_client_session_key() {
         "server must derive the client's session key"
     );
 }
+
+// ── FIPS 203 modulus check boundary: q is rejected, q - 1 is accepted ─────────
+//
+// The encapsulation key holds 768 12-bit coefficients (1152 bytes) followed by
+// the 32-byte seed rho. Each case sets one coefficient, the first or the last,
+// and goes through the public entry point with a validly signed ServerHello.
+
+const Q: u16 = 3329;
+
+/// Builds a validly signed ServerHello whose ML-KEM key has coefficient
+/// `index` (0 or 767) set to `value`, and runs `generate_client_response`.
+fn client_response_with_coefficient(
+    index: usize,
+    value: u16,
+) -> Result<(Vec<u8>, zeroize::Zeroizing<Vec<u8>>), latticeshield_wasm::error::WasmError> {
+    use libcrux_ml_dsa::ml_dsa_65;
+    use ml_kem::{DecapsulationKey768, KeyExport};
+    use rand_core::RngCore;
+    let mut rng = rand_core::OsRng;
+
+    let mut server_hello = [0u8; SERVER_HELLO_LEN];
+    rng.fill_bytes(&mut server_hello);
+    let mut x25519_sk_bytes = [0u8; 32];
+    rng.fill_bytes(&mut x25519_sk_bytes);
+    let x25519_secret = x25519_dalek::StaticSecret::from(x25519_sk_bytes);
+    server_hello[..X25519_KEY_LEN]
+        .copy_from_slice(x25519_dalek::PublicKey::from(&x25519_secret).as_bytes());
+    let mut kem_seed = [0u8; 64];
+    rng.fill_bytes(&mut kem_seed);
+    let kem_dk = DecapsulationKey768::from_seed(kem_seed.into());
+    let ek_encoded = kem_dk.encapsulation_key().to_bytes();
+    let ek_bytes: &[u8] = ek_encoded.as_ref();
+    let ek = &mut server_hello[X25519_KEY_LEN..X25519_KEY_LEN + MLKEM768_EK_LEN];
+    ek.copy_from_slice(ek_bytes);
+
+    // Coefficients pair up in 3 bytes: c0 = b0 | (b1 & 0x0F) << 8,
+    // c1 = b1 >> 4 | b2 << 4.
+    let base = (index / 2) * 3;
+    if index.is_multiple_of(2) {
+        ek[base] = (value & 0xFF) as u8;
+        ek[base + 1] = (ek[base + 1] & 0xF0) | (value >> 8) as u8;
+    } else {
+        ek[base + 1] = (ek[base + 1] & 0x0F) | ((value & 0x0F) << 4) as u8;
+        ek[base + 2] = (value >> 4) as u8;
+    }
+
+    let mut seed = [0u8; libcrux_ml_dsa::KEY_GENERATION_RANDOMNESS_SIZE];
+    rng.fill_bytes(&mut seed);
+    let kp = ml_dsa_65::portable::generate_key_pair(seed);
+    let mut signing_randomness = [0u8; libcrux_ml_dsa::SIGNING_RANDOMNESS_SIZE];
+    rng.fill_bytes(&mut signing_randomness);
+    let sig = ml_dsa_65::portable::sign(
+        &kp.signing_key,
+        &server_hello,
+        b"latticeshield-v1",
+        signing_randomness,
+    )
+    .expect("signing server_hello must succeed");
+    let sig_bytes: &[u8; SIGNATURE_LEN] = sig.as_ref();
+    let mut server_hello_signed = [0u8; SERVER_HELLO_SIGNED_LEN];
+    server_hello_signed[..SERVER_HELLO_LEN].copy_from_slice(&server_hello);
+    server_hello_signed[SERVER_HELLO_LEN..].copy_from_slice(sig_bytes);
+    let vk_bytes: &[u8; VERIFYING_KEY_LEN] = kp.verification_key.as_ref();
+
+    generate_client_response(&server_hello_signed, vk_bytes)
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn ml_kem_coefficient_equal_to_q_is_rejected() {
+    for index in [0, 767] {
+        match client_response_with_coefficient(index, Q) {
+            Err(latticeshield_wasm::error::WasmError::HandshakeError(msg)) => assert_eq!(
+                msg, "ML-KEM encapsulation key rejected (FIPS 203 check)",
+                "coefficient {index}"
+            ),
+            Err(other) => panic!("coefficient {index}: unexpected error: {other}"),
+            Ok(_) => panic!("coefficient {index} = q must not yield a session key"),
+        }
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn ml_kem_coefficient_equal_to_q_minus_one_is_accepted() {
+    for index in [0, 767] {
+        let (cr, sk) = client_response_with_coefficient(index, Q - 1)
+            .unwrap_or_else(|e| panic!("coefficient {index} = q - 1 must be accepted: {e}"));
+        assert_eq!(cr.len(), CLIENT_RESPONSE_LEN);
+        assert_eq!(sk.len(), SESSION_KEY_LEN);
+    }
+}
