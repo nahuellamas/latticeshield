@@ -1,6 +1,6 @@
 //! Firmas post-cuanticas ML-DSA-65 (FIPS 204).
 //!
-//! Expone una API opaca sobre `libcrux-ml-dsa 0.0.9` usando el backend portable
+//! Expone una API opaca sobre `libcrux-ml-dsa 0.0.12` usando el backend portable
 //! (sin AVX2 — 0.0.9 fija el bug del use_hint en AVX2 / GHSA-fhvh-vw7h-9xf3;
 //! mantenemos el portable backend igual por reducir superficie de riesgo).
 //!

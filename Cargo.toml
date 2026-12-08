@@ -19,13 +19,14 @@ repository  = "https://github.com/nahuellamas/latticeshield"
 
 [workspace.dependencies]
 # Criptografia PQC — Rust puro, sin FFI
-ml-kem       = { version = "0.2", features = ["std"] }
+ml-kem       = { version = "0.3.5", features = ["zeroize"] }
 # ml-dsa: pendiente 0.1.0 estable — ver memoria tracking/ml-dsa-stable-release
 # (0.0.4 tiene RUSTSEC-2025-0144 + CVE-2026-24850 sin parchear en stable)
 # Usando libcrux-ml-dsa como alternativa auditada hasta que RustCrypto publique 0.1.0 stable.
+# 0.0.12 fixes libcrux-secrets RUSTSEC-2026-0212 and libcrux-sha3 RUSTSEC-2026-0207/0208.
 # 0.0.9 fija el bug de use_hint en el backend AVX2 (GHSA-fhvh-vw7h-9xf3). Usamos backend portable.
-libcrux-ml-dsa = { version = "=0.0.9", default-features = false, features = ["mldsa65"] }
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 hkdf         = "0.12"
 sha2         = "0.10"
 aes-gcm      = "0.10"

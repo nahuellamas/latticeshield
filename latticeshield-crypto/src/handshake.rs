@@ -16,10 +16,9 @@
 //!   Formato: [1248B ServerHello] [3309B Signature] = 4557 bytes.
 
 use hkdf::Hkdf;
-use hybrid_array::Array;
 use ml_kem::{
-    kem::{Decapsulate, Encapsulate},
-    EncodedSizeUser, KemCore, MlKem768,
+    array::Array, Decapsulate, DecapsulationKey768, Encapsulate, EncapsulationKey768, Kem,
+    KeyExport, MlKem768, TryKeyInit,
 };
 use rand_core::CryptoRngCore;
 use sha2::Sha256;
@@ -55,6 +54,30 @@ pub const CLIENT_RESPONSE_LEN: usize = X25519_KEY_LEN + MLKEM768_CT_LEN; // 1120
 /// y vincular la respuesta al handshake especifico.
 pub const CLIENT_RESPONSE_SIGNED_LEN: usize = CLIENT_RESPONSE_LEN + SIGNATURE_LEN; // 4429
 
+/// Lets ml-kem (rand_core 0.10) draw randomness from the caller's rand_core 0.6
+/// CSPRNG. It only forwards bytes and adds no state: every byte comes straight
+/// from the wrapped RNG, in the order requested.
+struct ForwardRng<'a, R: CryptoRngCore + ?Sized>(&'a mut R);
+
+impl<R: CryptoRngCore + ?Sized> rand_core_10::TryRng for ForwardRng<'_, R> {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(self.0.next_u32())
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(self.0.next_u64())
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        self.0.fill_bytes(dst);
+        Ok(())
+    }
+}
+
+impl<R: CryptoRngCore + ?Sized> rand_core_10::TryCryptoRng for ForwardRng<'_, R> {}
+
 #[derive(Debug, Error)]
 pub enum HandshakeError {
     #[error("ML-KEM encapsulation failed")]
@@ -67,6 +90,8 @@ pub enum HandshakeError {
     AuthenticationFailed,
     #[error("client authentication failed: invalid ML-DSA-65 signature")]
     ClientAuthFailed,
+    #[error("ML-KEM encapsulation key rejected (FIPS 203 check)")]
+    InvalidEncapsulationKey,
 }
 
 /// Clave de sesion derivada del handshake hibrido.
@@ -89,7 +114,7 @@ impl std::fmt::Debug for SessionKey {
 /// Lo que el servidor le envia al cliente en el ServerHello.
 pub struct ClientHello {
     pub x25519_public: X25519PublicKey,
-    pub kem_encap_key: <MlKem768 as KemCore>::EncapsulationKey,
+    pub kem_encap_key: EncapsulationKey768,
     /// Nonce aleatorio para HKDF (evita que dos handshakes produzcan la misma clave
     /// aunque los secretos sean iguales — no deberia ocurrir, pero es defensa en profundidad).
     pub nonce: [u8; 32],
@@ -98,14 +123,14 @@ pub struct ClientHello {
 /// Lo que el cliente le envia al servidor para completar el handshake.
 pub struct ClientResponse {
     pub x25519_public: X25519PublicKey,
-    pub kem_ciphertext: Array<u8, <MlKem768 as KemCore>::CiphertextSize>,
+    pub kem_ciphertext: Array<u8, <MlKem768 as Kem>::CiphertextSize>,
 }
 
 /// Estado del servidor durante el handshake. Descartado despues de `complete()`.
 pub struct ServerHandshake {
     x25519_secret: EphemeralSecret,
-    kem_decap_key: <MlKem768 as KemCore>::DecapsulationKey,
-    kem_encap_key: <MlKem768 as KemCore>::EncapsulationKey,
+    kem_decap_key: DecapsulationKey768,
+    kem_encap_key: EncapsulationKey768,
     nonce: [u8; 32],
     /// Los 1248 bytes del ServerHello serializados eagerly al construir la struct.
     /// Se usan en `complete_from_wire_signed` para verificar la firma del cliente,
@@ -116,8 +141,9 @@ pub struct ServerHandshake {
 impl ServerHandshake {
     /// El servidor genera sus claves efimeras.
     pub fn new(rng: &mut impl CryptoRngCore) -> Self {
-        let x25519_secret = EphemeralSecret::random_from_rng(&mut *rng);
-        let (kem_decap_key, kem_encap_key) = MlKem768::generate(rng);
+        let x25519_secret = EphemeralSecret::random_from_rng(&mut ForwardRng(&mut *rng));
+        let (kem_decap_key, kem_encap_key) =
+            MlKem768::generate_keypair_from_rng(&mut ForwardRng(&mut *rng));
         let mut nonce = [0u8; 32];
         rng.fill_bytes(&mut nonce);
 
@@ -125,7 +151,7 @@ impl ServerHandshake {
         let mut server_hello_raw = [0u8; SERVER_HELLO_LEN];
         let x25519_pub = X25519PublicKey::from(&x25519_secret);
         server_hello_raw[..X25519_KEY_LEN].copy_from_slice(x25519_pub.as_bytes());
-        let ek_encoded = kem_encap_key.as_bytes();
+        let ek_encoded = kem_encap_key.to_bytes();
         let ek_bytes: &[u8] = ek_encoded.as_ref();
         server_hello_raw[X25519_KEY_LEN..X25519_KEY_LEN + MLKEM768_EK_LEN]
             .copy_from_slice(ek_bytes);
@@ -235,11 +261,9 @@ impl ServerHandshake {
         let x25519_shared: SharedSecret =
             self.x25519_secret.diffie_hellman(&response.x25519_public);
 
-        // Secreto ML-KEM
-        let kem_shared = self
-            .kem_decap_key
-            .decapsulate(&response.kem_ciphertext)
-            .map_err(|_| HandshakeError::Decapsulate)?;
+        // Secreto ML-KEM (implicit rejection: an invalid ciphertext yields an
+        // unrelated secret, never an error)
+        let kem_shared = self.kem_decap_key.decapsulate(&response.kem_ciphertext);
 
         derive_session_key(x25519_shared.as_bytes(), kem_shared.as_ref(), &self.nonce)
     }
@@ -248,21 +272,23 @@ impl ServerHandshake {
 /// Parsea un ServerHello recibido desde el wire y retorna el `ClientHello` estructurado.
 ///
 /// Formato esperado: [32B X25519 pubkey] [1184B ML-KEM EK] [32B nonce]
-pub fn parse_server_hello(bytes: &[u8; SERVER_HELLO_LEN]) -> ClientHello {
+///
+/// Returns `Err(HandshakeError::InvalidEncapsulationKey)` if the ML-KEM
+/// encapsulation key fails the FIPS 203 modulus check.
+pub fn parse_server_hello(bytes: &[u8; SERVER_HELLO_LEN]) -> Result<ClientHello, HandshakeError> {
     let x25519_public =
         X25519PublicKey::from(<[u8; X25519_KEY_LEN]>::try_from(&bytes[..X25519_KEY_LEN]).unwrap());
     let ek_slice = &bytes[X25519_KEY_LEN..X25519_KEY_LEN + MLKEM768_EK_LEN];
-    type EkSize = <<MlKem768 as KemCore>::EncapsulationKey as EncodedSizeUser>::EncodedSize;
-    let ek_ref: &Array<u8, EkSize> = ek_slice.try_into().expect("EK slice length invalido");
-    let kem_encap_key = <MlKem768 as KemCore>::EncapsulationKey::from_bytes(ek_ref);
+    let kem_encap_key = EncapsulationKey768::new_from_slice(ek_slice)
+        .map_err(|_| HandshakeError::InvalidEncapsulationKey)?;
     let nonce: [u8; NONCE_LEN] = bytes[X25519_KEY_LEN + MLKEM768_EK_LEN..]
         .try_into()
         .unwrap();
-    ClientHello {
+    Ok(ClientHello {
         x25519_public,
         kem_encap_key,
         nonce,
-    }
+    })
 }
 
 /// Parsea y verifica un ServerHello firmado recibido desde el wire.
@@ -283,7 +309,7 @@ pub fn parse_server_hello_signed(
 
     verify(vk, hello_bytes, &sig).map_err(|_| HandshakeError::AuthenticationFailed)?;
 
-    Ok(parse_server_hello(hello_bytes))
+    parse_server_hello(hello_bytes)
 }
 
 /// Serializa un `ClientResponse` para enviarlo por el wire.
@@ -333,7 +359,7 @@ pub fn client_respond(
     rng: &mut impl CryptoRngCore,
 ) -> Result<(ClientResponse, SessionKey), HandshakeError> {
     // Efimero X25519 del cliente
-    let client_x25519_secret = EphemeralSecret::random_from_rng(&mut *rng);
+    let client_x25519_secret = EphemeralSecret::random_from_rng(&mut ForwardRng(&mut *rng));
     let client_x25519_public = X25519PublicKey::from(&client_x25519_secret);
 
     // Secreto X25519
@@ -342,8 +368,7 @@ pub fn client_respond(
     // Encapsulacion ML-KEM: el cliente encapsula contra la clave publica del servidor
     let (kem_ciphertext, kem_shared) = hello
         .kem_encap_key
-        .encapsulate(rng)
-        .map_err(|_| HandshakeError::Encapsulate)?;
+        .encapsulate_with_rng(&mut ForwardRng(rng));
 
     let session_key =
         derive_session_key(x25519_shared.as_bytes(), kem_shared.as_ref(), &hello.nonce)?;
@@ -542,18 +567,27 @@ mod tests {
     }
 
     #[test]
-    fn tampered_kem_ciphertext_fails_decapsulation() {
+    fn tampered_kem_ciphertext_yields_different_session_key() {
         let mut rng = OsRng;
 
         let server = ServerHandshake::new(&mut rng);
         let hello = server.client_hello();
-        let (response, _) = client_respond(&hello, &mut rng).unwrap();
+        let (response, client_key) = client_respond(&hello, &mut rng).unwrap();
 
-        // Corromper el ciphertext ML-KEM
-        // (en la practica ML-KEM devuelve un secreto "basura" en lugar de error,
-        //  pero la clave de sesion no va a coincidir)
-        let _ = response.kem_ciphertext; // el tipo no permite mutacion directa — esto es intencional
-                                         // Este test verifica que el tipo es opaco y no se puede mutar accidentalmente
+        // Flip one bit of the ML-KEM ciphertext on the wire.
+        let mut cr_bytes = serialize_client_response(&response);
+        cr_bytes[X25519_KEY_LEN] ^= 0x01;
+
+        // ML-KEM uses implicit rejection: decapsulation succeeds with an
+        // unrelated secret, so the server key must not match the client key.
+        let server_key = server
+            .complete_from_wire(&cr_bytes)
+            .expect("implicit rejection returns a key, not an error");
+        assert_ne!(
+            client_key.as_bytes(),
+            server_key.as_bytes(),
+            "a tampered ciphertext must not yield the honest session key"
+        );
     }
 
     // ── Client authentication (mutual auth, pre-shared VerifyingKey) ─────────
@@ -607,7 +641,7 @@ mod tests {
         let server = ServerHandshake::new(&mut rng);
         let sh_raw = server.server_hello_raw;
         // Usar parse_server_hello para no mover server antes de complete_from_wire_signed
-        let ch = parse_server_hello(&sh_raw);
+        let ch = parse_server_hello(&sh_raw).unwrap();
         let (resp, _) = client_respond(&ch, &mut rng).unwrap();
         let scr = serialize_client_response_signed(&resp, &client_sk, &sh_raw, &mut rng).unwrap();
 
@@ -627,7 +661,7 @@ mod tests {
 
         let server = ServerHandshake::new(&mut rng);
         let sh_raw = server.server_hello_raw;
-        let ch = parse_server_hello(&sh_raw);
+        let ch = parse_server_hello(&sh_raw).unwrap();
         let (resp, _) = client_respond(&ch, &mut rng).unwrap();
 
         let mut signed_cr =
@@ -658,7 +692,7 @@ mod tests {
         let sh_raw_b = server_b.server_hello_raw;
 
         // Cliente responde al hello de A pero firma con el hello de B (incorrecto)
-        let ch_a = parse_server_hello(&sh_raw_a);
+        let ch_a = parse_server_hello(&sh_raw_a).unwrap();
         let (resp, _) = client_respond(&ch_a, &mut rng).unwrap();
         let signed_cr =
             serialize_client_response_signed(&resp, &client_sk, &sh_raw_b, &mut rng).unwrap();

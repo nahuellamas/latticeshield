@@ -17,7 +17,8 @@ aes-gcm      = { workspace = true }
 rand_core    = { workspace = true }
 thiserror    = { workspace = true }
 zeroize        = { workspace = true }
-hybrid-array   = "0.2"
+# ml-kem 0.3 takes rand_core 0.10 RNGs; handshake.rs adapts the rand_core 0.6 CSPRNG.
+rand_core_10   = { package = "rand_core", version = "0.10" }
 libcrux-ml-dsa = { workspace = true }
 libc           = "0.2"
 tokio          = { version = "1", features = ["io-util"] }

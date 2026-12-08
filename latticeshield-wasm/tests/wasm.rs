@@ -88,7 +88,7 @@ fn wrong_key_length_returns_err() {
 #[wasm_bindgen_test]
 fn ml_kem_client_response_round_trip() {
     use libcrux_ml_dsa::ml_dsa_65;
-    use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
+    use ml_kem::{DecapsulationKey768, KeyExport};
     use rand_core::RngCore;
     let mut rng = rand_core::OsRng;
 
@@ -108,8 +108,10 @@ fn ml_kem_client_response_round_trip() {
     server_hello[..X25519_KEY_LEN].copy_from_slice(x25519_pub.as_bytes());
 
     // ML-KEM-768 keypair (server generates DK + EK)
-    let (_kem_dk, kem_ek) = MlKem768::generate(&mut rng);
-    let ek_encoded = kem_ek.as_bytes();
+    let mut kem_seed = [0u8; 64];
+    rng.fill_bytes(&mut kem_seed);
+    let kem_dk = DecapsulationKey768::from_seed(kem_seed.into());
+    let ek_encoded = kem_dk.encapsulation_key().to_bytes();
     let ek_bytes: &[u8] = ek_encoded.as_ref();
     server_hello[X25519_KEY_LEN..X25519_KEY_LEN + MLKEM768_EK_LEN].copy_from_slice(ek_bytes);
 
@@ -165,5 +167,143 @@ fn ml_kem_client_response_round_trip() {
     assert!(
         sk_session.iter().any(|&b| b != 0),
         "session_key must not be all zeros"
+    );
+}
+
+// ── ML-KEM encapsulation key validation (FIPS 203 modulus check) ─────────────
+//
+// Runs natively under `cargo test` and in wasm under the wasm-bindgen runner.
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn invalid_ml_kem_encapsulation_key_is_rejected() {
+    use libcrux_ml_dsa::ml_dsa_65;
+    use ml_kem::{DecapsulationKey768, KeyExport};
+    use rand_core::RngCore;
+    let mut rng = rand_core::OsRng;
+
+    // ServerHello with a valid X25519 key and nonce, and an ML-KEM-768 key whose
+    // first coefficient is re-encoded as 0xFFF (4095 >= q = 3329).
+    let mut server_hello = [0u8; SERVER_HELLO_LEN];
+    rng.fill_bytes(&mut server_hello);
+    let mut x25519_sk_bytes = [0u8; 32];
+    rng.fill_bytes(&mut x25519_sk_bytes);
+    let x25519_secret = x25519_dalek::StaticSecret::from(x25519_sk_bytes);
+    server_hello[..X25519_KEY_LEN]
+        .copy_from_slice(x25519_dalek::PublicKey::from(&x25519_secret).as_bytes());
+    let mut kem_seed = [0u8; 64];
+    rng.fill_bytes(&mut kem_seed);
+    let kem_dk = DecapsulationKey768::from_seed(kem_seed.into());
+    let ek_encoded = kem_dk.encapsulation_key().to_bytes();
+    let ek_bytes: &[u8] = ek_encoded.as_ref();
+    server_hello[X25519_KEY_LEN..X25519_KEY_LEN + MLKEM768_EK_LEN].copy_from_slice(ek_bytes);
+    server_hello[X25519_KEY_LEN] = 0xFF;
+    server_hello[X25519_KEY_LEN + 1] |= 0x0F;
+
+    // Validly signed, so the rejection must come from the key check.
+    let mut seed = [0u8; libcrux_ml_dsa::KEY_GENERATION_RANDOMNESS_SIZE];
+    rng.fill_bytes(&mut seed);
+    let kp = ml_dsa_65::portable::generate_key_pair(seed);
+    let mut signing_randomness = [0u8; libcrux_ml_dsa::SIGNING_RANDOMNESS_SIZE];
+    rng.fill_bytes(&mut signing_randomness);
+    let sig = ml_dsa_65::portable::sign(
+        &kp.signing_key,
+        &server_hello,
+        b"latticeshield-v1",
+        signing_randomness,
+    )
+    .expect("signing server_hello must succeed");
+    let sig_bytes: &[u8; SIGNATURE_LEN] = sig.as_ref();
+    let mut server_hello_signed = [0u8; SERVER_HELLO_SIGNED_LEN];
+    server_hello_signed[..SERVER_HELLO_LEN].copy_from_slice(&server_hello);
+    server_hello_signed[SERVER_HELLO_LEN..].copy_from_slice(sig_bytes);
+    let vk_bytes: &[u8; VERIFYING_KEY_LEN] = kp.verification_key.as_ref();
+
+    let result = generate_client_response(&server_hello_signed, vk_bytes);
+
+    // Err means neither a client response nor a session key is produced.
+    match result {
+        Err(latticeshield_wasm::error::WasmError::HandshakeError(msg)) => {
+            assert_eq!(msg, "ML-KEM encapsulation key rejected (FIPS 203 check)")
+        }
+        Err(other) => panic!("unexpected error: {other}"),
+        Ok(_) => panic!("invalid encapsulation key must not yield a session key"),
+    }
+}
+
+// ── ML-KEM round trip: client response decapsulates to the client session key ─
+//
+// Runs natively under `cargo test` and in wasm under the wasm-bindgen runner.
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn client_response_decapsulates_to_client_session_key() {
+    use hkdf::Hkdf;
+    use latticeshield_wasm::handshake::MLKEM768_CT_LEN;
+    use libcrux_ml_dsa::ml_dsa_65;
+    use ml_kem::{array::Array, Decapsulate, DecapsulationKey768, Kem, KeyExport, MlKem768};
+    use rand_core::RngCore;
+    use sha2::Sha256;
+    let mut rng = rand_core::OsRng;
+
+    // Server side: X25519 + ML-KEM-768 keys and nonce, kept to complete the handshake.
+    let mut server_hello = [0u8; SERVER_HELLO_LEN];
+    let mut x25519_sk_bytes = [0u8; 32];
+    rng.fill_bytes(&mut x25519_sk_bytes);
+    let x25519_secret = x25519_dalek::StaticSecret::from(x25519_sk_bytes);
+    server_hello[..X25519_KEY_LEN]
+        .copy_from_slice(x25519_dalek::PublicKey::from(&x25519_secret).as_bytes());
+    let mut kem_seed = [0u8; 64];
+    rng.fill_bytes(&mut kem_seed);
+    let kem_dk = DecapsulationKey768::from_seed(kem_seed.into());
+    let ek_encoded = kem_dk.encapsulation_key().to_bytes();
+    let ek_bytes: &[u8] = ek_encoded.as_ref();
+    server_hello[X25519_KEY_LEN..X25519_KEY_LEN + MLKEM768_EK_LEN].copy_from_slice(ek_bytes);
+    let mut nonce = [0u8; NONCE_LEN];
+    rng.fill_bytes(&mut nonce);
+    server_hello[X25519_KEY_LEN + MLKEM768_EK_LEN..].copy_from_slice(&nonce);
+
+    let mut seed = [0u8; libcrux_ml_dsa::KEY_GENERATION_RANDOMNESS_SIZE];
+    rng.fill_bytes(&mut seed);
+    let kp = ml_dsa_65::portable::generate_key_pair(seed);
+    let mut signing_randomness = [0u8; libcrux_ml_dsa::SIGNING_RANDOMNESS_SIZE];
+    rng.fill_bytes(&mut signing_randomness);
+    let sig = ml_dsa_65::portable::sign(
+        &kp.signing_key,
+        &server_hello,
+        b"latticeshield-v1",
+        signing_randomness,
+    )
+    .expect("signing server_hello must succeed");
+    let sig_bytes: &[u8; SIGNATURE_LEN] = sig.as_ref();
+    let mut server_hello_signed = [0u8; SERVER_HELLO_SIGNED_LEN];
+    server_hello_signed[..SERVER_HELLO_LEN].copy_from_slice(&server_hello);
+    server_hello_signed[SERVER_HELLO_LEN..].copy_from_slice(sig_bytes);
+    let vk_bytes: &[u8; VERIFYING_KEY_LEN] = kp.verification_key.as_ref();
+
+    // Client side: the latticeshield-wasm handshake code.
+    let (cr_bytes, client_key) = generate_client_response(&server_hello_signed, vk_bytes)
+        .expect("valid ServerHello must yield a client response");
+    assert_eq!(cr_bytes.len(), CLIENT_RESPONSE_LEN);
+
+    // Server completes: decapsulate the ciphertext, X25519 with the client key,
+    // HKDF-SHA256 exactly as latticeshield-crypto derives the session key.
+    let ct_arr: [u8; MLKEM768_CT_LEN] = cr_bytes[X25519_KEY_LEN..].try_into().unwrap();
+    let ct: Array<u8, <MlKem768 as Kem>::CiphertextSize> = Array::from(ct_arr);
+    let kem_shared = kem_dk.decapsulate(&ct);
+    let client_x25519: [u8; X25519_KEY_LEN] = cr_bytes[..X25519_KEY_LEN].try_into().unwrap();
+    let x25519_shared = x25519_secret.diffie_hellman(&x25519_dalek::PublicKey::from(client_x25519));
+    let mut ikm = x25519_shared.as_bytes().to_vec();
+    let kem_shared_bytes: &[u8] = kem_shared.as_ref();
+    ikm.extend_from_slice(kem_shared_bytes);
+    let mut server_key = [0u8; SESSION_KEY_LEN];
+    Hkdf::<Sha256>::new(Some(&nonce), &ikm)
+        .expand(b"latticeshield-v1-session-key", &mut server_key)
+        .expect("HKDF expansion must succeed");
+
+    assert_eq!(
+        &client_key[..],
+        &server_key[..],
+        "server must derive the client's session key"
     );
 }
