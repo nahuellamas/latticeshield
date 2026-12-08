@@ -33,7 +33,7 @@ fn bench_handshake_unsigned(c: &mut Criterion) {
             },
             // Routine (timed): full client + server round-trip
             |(server, hello_bytes, mut rng)| {
-                let hello = parse_server_hello(black_box(&hello_bytes));
+                let hello = parse_server_hello(black_box(&hello_bytes)).unwrap();
                 let (response, _client_key) = client_respond(&hello, &mut rng).unwrap();
                 let cr_bytes = serialize_client_response(&response);
                 let server_key = server.complete_from_wire(&cr_bytes).unwrap();
@@ -164,7 +164,7 @@ fn bench_reconnect(c: &mut Criterion) {
                 (server, hello_bytes, rng)
             },
             |(server, hello_bytes, mut rng)| {
-                let hello = parse_server_hello(black_box(&hello_bytes));
+                let hello = parse_server_hello(black_box(&hello_bytes)).unwrap();
                 let (response, _client_key) = client_respond(&hello, &mut rng).unwrap();
                 let cr_bytes = serialize_client_response(&response);
                 let server_key = server.complete_from_wire(&cr_bytes).unwrap();

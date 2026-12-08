@@ -7,9 +7,8 @@
 //! Wire-compatible con `latticeshield-crypto/src/handshake.rs`.
 
 use hkdf::Hkdf;
-use hybrid_array::Array;
-use ml_kem::{kem::Encapsulate, EncodedSizeUser, KemCore, MlKem768};
-use rand_core::OsRng;
+use ml_kem::{Encapsulate, EncapsulationKey768, TryKeyInit};
+use rand_core::{OsRng, RngCore};
 use sha2::Sha256;
 use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
 use zeroize::Zeroizing;
@@ -35,9 +34,33 @@ const SIGNING_CONTEXT: &[u8] = b"latticeshield-v1";
 
 // ── Structs internos ──────────────────────────────────────────────────────────
 
+/// Lets ml-kem (rand_core 0.10) draw randomness from the rand_core 0.6 `OsRng`.
+/// It only forwards bytes and adds no state: every byte comes straight from
+/// the wrapped RNG, in the order requested.
+struct ForwardRng<'a>(&'a mut OsRng);
+
+impl rand_core_10::TryRng for ForwardRng<'_> {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(self.0.next_u32())
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(self.0.next_u64())
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        self.0.fill_bytes(dst);
+        Ok(())
+    }
+}
+
+impl rand_core_10::TryCryptoRng for ForwardRng<'_> {}
+
 struct ClientHello {
     x25519_public: X25519PublicKey,
-    kem_encap_key: <MlKem768 as KemCore>::EncapsulationKey,
+    kem_encap_key: EncapsulationKey768,
     nonce: [u8; NONCE_LEN],
 }
 
@@ -111,11 +134,9 @@ fn parse_server_hello(bytes: &[u8; SERVER_HELLO_LEN]) -> Result<ClientHello, Was
     );
 
     let ek_slice = &bytes[X25519_KEY_LEN..X25519_KEY_LEN + MLKEM768_EK_LEN];
-    type EkSize = <<MlKem768 as KemCore>::EncapsulationKey as EncodedSizeUser>::EncodedSize;
-    let ek_ref: &Array<u8, EkSize> = ek_slice
-        .try_into()
-        .map_err(|_| WasmError::HandshakeError("ML-KEM EK parse failed".to_string()))?;
-    let kem_encap_key = <MlKem768 as KemCore>::EncapsulationKey::from_bytes(ek_ref);
+    let kem_encap_key = EncapsulationKey768::new_from_slice(ek_slice).map_err(|_| {
+        WasmError::HandshakeError("ML-KEM encapsulation key rejected (FIPS 203 check)".to_string())
+    })?;
 
     let nonce: [u8; NONCE_LEN] = bytes[X25519_KEY_LEN + MLKEM768_EK_LEN..]
         .try_into()
@@ -134,7 +155,7 @@ fn client_respond(
     let mut rng = OsRng;
 
     // Efimero X25519 del cliente
-    let client_x25519_secret = EphemeralSecret::random_from_rng(rng);
+    let client_x25519_secret = EphemeralSecret::random_from_rng(&mut ForwardRng(&mut rng));
     let client_x25519_public = X25519PublicKey::from(&client_x25519_secret);
 
     // Secreto X25519
@@ -143,8 +164,7 @@ fn client_respond(
     // Encapsulacion ML-KEM: el cliente encapsula contra la EK del servidor
     let (kem_ciphertext, kem_shared) = hello
         .kem_encap_key
-        .encapsulate(&mut rng)
-        .map_err(|_| WasmError::HandshakeError("ML-KEM encapsulation failed".to_string()))?;
+        .encapsulate_with_rng(&mut ForwardRng(&mut rng));
 
     // Derivar session key via HKDF-SHA256
     let session_key =
