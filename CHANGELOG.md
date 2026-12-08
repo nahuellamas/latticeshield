@@ -118,6 +118,12 @@ All notable changes to LatticeShield will be documented in this file.
   `ClientResponse.x25519_public` are now `x25519_dalek::PublicKey` from
   x25519-dalek 3.
 
+### CI / Release
+
+- `release.yml` builds both macOS binaries (`x86_64-apple-darwin` and
+  `aarch64-apple-darwin`) on the `macos-15` arm64 runner; the previous
+  `macos-14` image was retired by GitHub.
+
 ## [0.3.7] - 2026-05-23
 
 ### Fixed
