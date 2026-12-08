@@ -36,10 +36,13 @@ All notable changes to LatticeShield will be documented in this file.
 - `install.sh` verifies every checksum before installing anything and, for
   releases from v0.4.0 on (pre-releases included), verifies the build
   attestation with `gh`, pinned to the release workflow and to
-  `refs/tags/<tag>`; a `gh` without `--source-ref` aborts (update `gh`), and
-  `gh` must be authenticated. It warns when `gh` is missing.
-  `LATTICESHIELD_REQUIRE_ATTESTATION=1` fails closed: it aborts when `gh` is
-  missing and refuses releases before v0.4.0, which have no attestation.
+  `refs/tags/<tag>`. When `gh` is missing, lacks `--source-ref` or is not
+  authenticated (`gh auth status` fails), the attestation cannot be verified:
+  it warns on stderr naming the case and the fix, and installs on checksums.
+  A failed `gh attestation verify` always aborts with nothing installed.
+  `LATTICESHIELD_REQUIRE_ATTESTATION=1` fails closed: it aborts before any
+  download when the attestation cannot be verified, and refuses releases
+  before v0.4.0, which have no attestation.
   Every check that does not need the release assets runs before the first
   asset download.
   A release before v0.4.0 returned as "latest" is refused; it installs only
@@ -52,6 +55,9 @@ All notable changes to LatticeShield will be documented in this file.
   release and an installed binary whose version cannot be read, are refused
   unless `LATTICESHIELD_ALLOW_DOWNGRADE=1`. Boolean variables accept only
   unset, `0` or `1`. `LATTICESHIELD_INSTALL_DIR` overrides `/usr/local/bin`.
+- **JS crypto worker queue**: a message handler that rejects is now reported
+  to the main thread (`INIT_ERR`, `CRYPTO_ERR` or `KEY_ROTATE_ERR`) and later
+  messages keep being processed, instead of being silently dropped.
 - **Dependency security updates**: `x25519-dalek` 2.0.1 → 3.0.0, which
   brings `curve25519-dalek` 4.1.3 → 5.1.0 (RUSTSEC-2026-0620);
   `libcrux-ml-dsa` 0.0.9 → 0.0.12 (libcrux-secrets RUSTSEC-2026-0212,

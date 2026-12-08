@@ -87,6 +87,15 @@ if [ "$*" = "attestation verify --help" ]; then
     fi
     exit 0
 fi
+if [ "$*" = "auth status" ]; then
+    echo "gh auth status" >> "$STUB_LOG"
+    if [ "${STUB_GH_UNAUTH:-0}" = "1" ]; then
+        echo "You are not logged into any GitHub hosts. To log in, run: gh auth login" >&2
+        exit 1
+    fi
+    echo "Logged in to github.com"
+    exit 0
+fi
 echo "gh $*" >> "$STUB_LOG"
 n=$(grep -c '^gh attestation verify' "$STUB_LOG")
 if [ "${STUB_GH_FAIL:-0}" = "1" ] || [ "${STUB_GH_FAIL_AT:-0}" = "$n" ]; then
@@ -265,11 +274,13 @@ expect_rc_nonzero && expect_stderr "Attestation verification failed" \
 new_case missing_gh_warns_and_installs
 run_install no-gh
 expect_rc 0 && expect_stderr "GitHub CLI (gh) not found" \
+    && expect_stderr "install gh (https://cli.github.com)" \
     && expect_stderr "gh attestation verify" && expect_installed 0.4.0 && ok
 
 new_case missing_gh_with_require_aborts
 run_install no-gh LATTICESHIELD_REQUIRE_ATTESTATION=1
-expect_rc_nonzero && expect_stderr "LATTICESHIELD_REQUIRE_ATTESTATION=1" \
+expect_rc 1 && expect_stderr "GitHub CLI (gh) not found" \
+    && expect_stderr "LATTICESHIELD_REQUIRE_ATTESTATION=1" \
     && expect_no_log "releases/download" && expect_none_installed && ok
 
 new_case below_min_attested_skips_attestation
@@ -351,10 +362,34 @@ expect_rc 0 && expect_installed 0.4.0 \
     && expect_log "releases/download/v0.4.0/checksums.txt" \
     && expect_log "--source-ref refs/tags/v0.4.0" && ok
 
-new_case gh_without_source_ref_aborts
+new_case gh_without_source_ref_warns_and_installs
 run_install with-gh STUB_GH_NO_SOURCE_REF=1
-expect_rc_nonzero && expect_stderr "does not support --source-ref" \
-    && expect_stderr "update gh" && expect_no_log "gh attestation verify" \
+expect_rc 0 && expect_stderr "The installed gh does not support --source-ref" \
+    && expect_stderr "update gh (https://cli.github.com)" \
+    && expect_stderr "checksums are still verified" \
+    && expect_no_log "gh attestation verify" && expect_installed 0.4.0 && ok
+
+new_case gh_without_source_ref_with_require_aborts
+run_install with-gh STUB_GH_NO_SOURCE_REF=1 LATTICESHIELD_REQUIRE_ATTESTATION=1
+expect_rc 1 && expect_stderr "The installed gh does not support --source-ref" \
+    && expect_stderr "LATTICESHIELD_REQUIRE_ATTESTATION=1" \
+    && expect_no_log "gh attestation verify" \
+    && expect_no_log "releases/download" && expect_none_installed && ok
+
+new_case gh_unauthenticated_warns_and_installs
+run_install with-gh STUB_GH_UNAUTH=1
+expect_rc 0 && expect_stderr "gh is not authenticated" \
+    && expect_stderr "gh auth login" \
+    && expect_stderr "checksums are still verified" \
+    && expect_log "gh auth status" \
+    && expect_no_log "gh attestation verify" && expect_installed 0.4.0 && ok
+
+new_case gh_unauthenticated_with_require_aborts
+run_install with-gh STUB_GH_UNAUTH=1 LATTICESHIELD_REQUIRE_ATTESTATION=1
+expect_rc 1 && expect_stderr "gh is not authenticated" \
+    && expect_stderr "gh auth login" \
+    && expect_stderr "LATTICESHIELD_REQUIRE_ATTESTATION=1" \
+    && expect_no_log "gh attestation verify" \
     && expect_no_log "releases/download" && expect_none_installed && ok
 
 new_case missing_checksum_entry

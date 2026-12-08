@@ -96,10 +96,17 @@ function post(msg: WorkerOutMessage): void {
 // Every handler awaits Web Crypto, so concurrent messages would otherwise
 // interleave: two ENCRYPTs could read the same sendSeq, or post their frames out
 // of order, and a KEY_ROTATE could swap the key under an in-flight operation.
-// Handlers never reject (they report errors via post), so the chain never breaks.
+// A handler that still rejects (for example, its own post throws) is reported
+// through `onError` and the chain keeps draining later messages.
 let serial: Promise<void> = Promise.resolve();
-function enqueue(task: () => Promise<void>): void {
-  serial = serial.then(task);
+function enqueue(task: () => Promise<void>, onError: (error: string) => WorkerOutMessage): void {
+  serial = serial.then(task).catch((e: unknown) => {
+    try {
+      post(onError(e instanceof Error ? e.message : String(e)));
+    } catch {
+      // Reporting failed too; keep the queue alive regardless.
+    }
+  });
 }
 
 self.addEventListener('message', (event: MessageEvent<WorkerInMessage>) => {
@@ -107,19 +114,31 @@ self.addEventListener('message', (event: MessageEvent<WorkerInMessage>) => {
 
   switch (msg.type) {
     case 'INIT':
-      enqueue(() => handleInit(msg.serverHelloSigned, msg.serverVkBytes));
+      enqueue(
+        () => handleInit(msg.serverHelloSigned, msg.serverVkBytes),
+        (error) => ({ type: 'INIT_ERR', error }),
+      );
       break;
 
     case 'ENCRYPT':
-      enqueue(() => handleEncrypt(msg.id, msg.plaintext));
+      enqueue(
+        () => handleEncrypt(msg.id, msg.plaintext),
+        (error) => ({ type: 'CRYPTO_ERR', id: msg.id, error }),
+      );
       break;
 
     case 'DECRYPT':
-      enqueue(() => handleDecrypt(msg.id, msg.ciphertext));
+      enqueue(
+        () => handleDecrypt(msg.id, msg.ciphertext),
+        (error) => ({ type: 'CRYPTO_ERR', id: msg.id, error }),
+      );
       break;
 
     case 'KEY_ROTATE':
-      enqueue(() => handleKeyRotate(msg.frame));
+      enqueue(
+        () => handleKeyRotate(msg.frame),
+        (error) => ({ type: 'KEY_ROTATE_ERR', error }),
+      );
       break;
 
     default:
