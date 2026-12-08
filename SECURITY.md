@@ -4,10 +4,12 @@
 
 | Version | Supported |
 |---------|-----------|
-| 0.3.x   | ✅ Yes     |
-| < 0.3   | ❌ No      |
+| 0.4.x   | ✅ Yes     |
+| < 0.4   | ❌ No      |
 
 Only the latest release receives security fixes. Upgrade to the current version before reporting.
+
+Versions up to and including 0.3.7 are affected by the AES-256-GCM nonce-reuse issue in the encrypted channel, fixed in 0.4.0. Upgrade to 0.4.0 or later; 0.4.0 is not wire-compatible with 0.3.7, so upgrade the bridge, client, CLI and JS SDK together.
 
 ## Reporting a Vulnerability
 

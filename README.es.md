@@ -6,7 +6,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/rust-1.75%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.75+">
-  <img src="https://img.shields.io/badge/tests-579_pasando-brightgreen?style=for-the-badge" alt="579 tests pasando">
+  <img src="https://img.shields.io/badge/tests-631_pasando-brightgreen?style=for-the-badge" alt="631 tests pasando">
   <img src="https://img.shields.io/badge/sin_FFI-Rust_puro-blue?style=for-the-badge" alt="Sin FFI — Rust puro">
   <img src="https://img.shields.io/badge/PQC-ML--KEM--768_%2B_ML--DSA--65-blueviolet?style=for-the-badge" alt="PQC: ML-KEM-768 + ML-DSA-65">
   <img src="https://img.shields.io/badge/licencia-Apache--2.0-blue?style=for-the-badge" alt="Apache-2.0">
@@ -577,7 +577,7 @@ curl https://bridge.ejemplo.com:8440/vk/a3f8...
 | Firmas servidor/cliente | ML-DSA-65 | NIST FIPS 204 |
 | Separador de dominio de firma | `"latticeshield-v1"` | FIPS 204 §5.2 |
 
-Todas las primitivas son Rust puro — sin FFI en C, sin OpenSSL, sin `oqs-rs`. Crates crypto: [`libcrux-ml-dsa`](https://crates.io/crates/libcrux-ml-dsa) (=0.0.8, ML-DSA-65), [`ml-kem`](https://crates.io/crates/ml-kem) (ML-KEM-768), [`x25519-dalek`](https://crates.io/crates/x25519-dalek), [`aes-gcm`](https://crates.io/crates/aes-gcm), [`hkdf`](https://crates.io/crates/hkdf).
+Todas las primitivas son Rust puro — sin FFI en C, sin OpenSSL, sin `oqs-rs`. Crates crypto: [`libcrux-ml-dsa`](https://crates.io/crates/libcrux-ml-dsa) (=0.0.12, ML-DSA-65), [`ml-kem`](https://crates.io/crates/ml-kem) (ML-KEM-768), [`x25519-dalek`](https://crates.io/crates/x25519-dalek), [`aes-gcm`](https://crates.io/crates/aes-gcm), [`hkdf`](https://crates.io/crates/hkdf).
 
 > ⚠️ **No se realizó ninguna auditoría de seguridad de terceros.** Las primitivas criptográficas usan crates auditadas upstream; el diseño del protocolo y el código de integración son self-reviewed únicamente.
 
@@ -690,23 +690,27 @@ cd latticeshield-js && npm install && npm run build
 ## Tests
 
 ```sh
-cargo test --workspace                    # 469 tests en Rust
-cd latticeshield-js && npm test           # 93 tests en TypeScript
+cargo test --workspace                    # 519 tests en Rust (más 4 solo con Docker, ignorados)
+cd latticeshield-js && npm test           # 112 tests en TypeScript
 ```
 
 | Crate / Paquete | Tests | Cobertura destacada |
 |---|---|---|
-| `latticeshield-bridge` | 351 (132 unit lib + 208 unit main + 11 integración) | Validación de config, integración TCP/WebSocket/TLS/healthz, límite por IP, canal admin |
+| `latticeshield-bridge` | 374 (137 unit lib + 226 unit main + 11 integración) | Validación de config, integración TCP/WebSocket/TLS/healthz, límite por IP, canal admin |
 | `latticeshield-client` | 49 (47 unit + 2 integración) | Ciclo de vida del proxy cliente, handshake PQC, config, reconexión automática |
-| `latticeshield-crypto` | 45 | Vectores de handshake, anti-replay, rotación de clave, separación de dominio de firma |
+| `latticeshield-crypto` | 74 (54 unit + 20 integración) | Vectores de handshake, anti-replay, rotación de clave, separación de dominio de firma |
 | `latticeshield-cli` | 7 | Integración CLI de gestión de claves |
-| `latticeshield-wasm` | 1 | Paridad de wire format WASM↔Rust |
+| `latticeshield-wasm` | 5 (1 unit + 4 integración) | Paridad de wire format WASM↔Rust |
 | `latticeshield-integration-tests` | 10 (2 gRPC + 2 HTTP + 1 matrix + 5 TCP raw) | Clasificación de reconexión por protocolo, invariante de claves efímeras PQC |
-| `latticeshield-js` | 93 | Ciclo de vida de PQCSession, copia de VK, cierre inesperado, framing, layout de nonce |
+| `latticeshield-js` | 112 | Ciclo de vida de PQCSession, copia de VK, cierre inesperado, framing, layout de nonce |
 
 ---
 
 ## Novedades
+
+### v0.4.0 — Release de seguridad: fix de reuso de nonce en el canal + releases atestados (2026-12-08)
+
+Corrige el reuso de nonce de AES-256-GCM en el canal cifrado (todas las versiones hasta 0.3.7 inclusive): las dos direcciones compartían una clave y una secuencia de nonces. Ahora cada dirección tiene su propia clave derivada con HKDF, y el tipo de frame está autenticado. Corrige unos 30 avisos de seguridad de dependencias (entre ellos `x25519-dalek` 3, `libcrux-ml-dsa` 0.0.12 y `ml-kem` 0.3.5), rechaza claves de encapsulamiento ML-KEM que no pasan el chequeo de FIPS 203, y publica los binarios con atestaciones de artefactos de GitHub que `install.sh` verifica con `gh`. **Breaking:** el canal cifrado no es compatible a nivel wire con 0.3.7; actualizá juntos el bridge, el cliente, la CLI y el SDK de JS.
 
 ### v0.3.7 — Metadatos de provenance para npm (2026-05-23)
 
