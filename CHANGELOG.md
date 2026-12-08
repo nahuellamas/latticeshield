@@ -4,6 +4,13 @@ All notable changes to LatticeShield will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-08
+
+> **Breaking changes**: the encrypted channel is not wire-compatible with
+> 0.3.7 or earlier (upgrade the bridge, `latticeshield-client`, the CLI and
+> the JS SDK together), and the `latticeshield-crypto` API changed. See
+> **Changed** below.
+
 ### Security
 
 - **`ml-kem` 0.2.3 → 0.3.5** in `latticeshield-crypto` and `latticeshield-wasm`.

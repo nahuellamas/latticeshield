@@ -1,6 +1,6 @@
 {
   "name": "@latticeshield/js",
-  "version": "0.3.7",
+  "version": "0.4.0",
   "description": "Browser SDK for LatticeShield PQC bridge — PQCSession + usePQCSession React hook",
   "keywords": [
     "post-quantum",

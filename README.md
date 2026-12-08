@@ -6,7 +6,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/rust-1.75%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.75+">
-  <img src="https://img.shields.io/badge/tests-579_passing-brightgreen?style=for-the-badge" alt="579 tests passing">
+  <img src="https://img.shields.io/badge/tests-631_passing-brightgreen?style=for-the-badge" alt="631 tests passing">
   <img src="https://img.shields.io/badge/no_FFI-pure_Rust-blue?style=for-the-badge" alt="No FFI — pure Rust">
   <img src="https://img.shields.io/badge/PQC-ML--KEM--768_%2B_ML--DSA--65-blueviolet?style=for-the-badge" alt="PQC: ML-KEM-768 + ML-DSA-65">
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=for-the-badge" alt="Apache-2.0">
@@ -577,7 +577,7 @@ curl https://bridge.example.com:8440/vk/a3f8...
 | Server/client signatures | ML-DSA-65 | NIST FIPS 204 |
 | Signing domain separator | `"latticeshield-v1"` | FIPS 204 §5.2 |
 
-All primitives are pure Rust — no C FFI, no OpenSSL, no `oqs-rs`. Crypto crates: [`libcrux-ml-dsa`](https://crates.io/crates/libcrux-ml-dsa) (=0.0.8, ML-DSA-65), [`ml-kem`](https://crates.io/crates/ml-kem) (ML-KEM-768), [`x25519-dalek`](https://crates.io/crates/x25519-dalek), [`aes-gcm`](https://crates.io/crates/aes-gcm), [`hkdf`](https://crates.io/crates/hkdf).
+All primitives are pure Rust — no C FFI, no OpenSSL, no `oqs-rs`. Crypto crates: [`libcrux-ml-dsa`](https://crates.io/crates/libcrux-ml-dsa) (=0.0.12, ML-DSA-65), [`ml-kem`](https://crates.io/crates/ml-kem) (ML-KEM-768), [`x25519-dalek`](https://crates.io/crates/x25519-dalek), [`aes-gcm`](https://crates.io/crates/aes-gcm), [`hkdf`](https://crates.io/crates/hkdf).
 
 > ⚠️ **No third-party security audit has been performed.** The cryptographic primitives use audited upstream crates; the protocol design and integration code are self-reviewed only.
 
@@ -690,19 +690,19 @@ cd latticeshield-js && npm install && npm run build
 ## Tests
 
 ```sh
-cargo test --workspace                    # 469 Rust tests
-cd latticeshield-js && npm test           # 93 TypeScript tests
+cargo test --workspace                    # 519 Rust tests (plus 4 Docker-only, ignored)
+cd latticeshield-js && npm test           # 112 TypeScript tests
 ```
 
 | Crate / Package | Tests | Coverage highlights |
 |---|---|---|
-| `latticeshield-bridge` | 351 (132 unit lib + 208 unit main + 11 integration) | Config validation, TCP/WebSocket/TLS/healthz integration, per-IP cap, admin channel |
+| `latticeshield-bridge` | 374 (137 unit lib + 226 unit main + 11 integration) | Config validation, TCP/WebSocket/TLS/healthz integration, per-IP cap, admin channel |
 | `latticeshield-client` | 49 (47 unit + 2 integration) | Client proxy lifecycle, PQC handshake, config, auto-reconnect |
-| `latticeshield-crypto` | 45 | Handshake vectors, anti-replay, key rotation, signing domain separation |
+| `latticeshield-crypto` | 74 (54 unit + 20 integration) | Handshake vectors, anti-replay, key rotation, signing domain separation |
 | `latticeshield-cli` | 7 | Key management CLI integration |
-| `latticeshield-wasm` | 1 | WASM↔Rust wire format parity |
+| `latticeshield-wasm` | 5 (1 unit + 4 integration) | WASM↔Rust wire format parity |
 | `latticeshield-integration-tests` | 10 (2 gRPC + 2 HTTP + 1 matrix + 5 TCP raw) | Protocol reconnect classification, PQC ephemeral freshness invariant |
-| `latticeshield-js` | 93 | PQCSession lifecycle, VK copy, unexpected close, framing, nonce layout |
+| `latticeshield-js` | 112 | PQCSession lifecycle, VK copy, unexpected close, framing, nonce layout |
 
 ---
 
@@ -722,6 +722,10 @@ handshake cost, equivalent to `unsigned_handshake`).
 ---
 
 ## What's New
+
+### v0.4.0 — Security Release: Channel Nonce-Reuse Fix + Attested Releases (2026-12-08)
+
+Fixes AES-256-GCM nonce reuse in the encrypted channel (all versions up to and including 0.3.7): both directions shared one key and nonce sequence. Each direction now has its own HKDF-derived key, and the frame type is authenticated. Fixes about 30 dependency advisories (including `x25519-dalek` 3, `libcrux-ml-dsa` 0.0.12 and `ml-kem` 0.3.5), rejects ML-KEM encapsulation keys that fail the FIPS 203 check, and ships release binaries with GitHub artifact attestations that `install.sh` verifies with `gh`. **Breaking:** the encrypted channel is not wire-compatible with 0.3.7; upgrade the bridge, client, CLI and JS SDK together.
 
 ### v0.3.7 — npm Provenance Metadata (2026-05-23)
 

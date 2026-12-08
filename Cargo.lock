@@ -1910,7 +1910,7 @@ dependencies = [
 
 [[package]]
 name = "latticeshield-bridge"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1948,7 +1948,7 @@ dependencies = [
 
 [[package]]
 name = "latticeshield-cli"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -1967,7 +1967,7 @@ dependencies = [
 
 [[package]]
 name = "latticeshield-client"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1986,7 +1986,7 @@ dependencies = [
 
 [[package]]
 name = "latticeshield-crypto"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2032,7 +2032,7 @@ dependencies = [
 
 [[package]]
 name = "latticeshield-wasm"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "getrandom 0.2.17",
  "hkdf",
