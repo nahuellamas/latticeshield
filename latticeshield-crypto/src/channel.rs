@@ -1,21 +1,30 @@
-//! Canal cifrado con AES-256-GCM sobre TCP.
+//! Encrypted channel: AES-256-GCM over a byte stream.
 //!
-//! Protocolo de framing v3:
+//! Framing protocol v3:
 //!   [1B frame type]  0x01 = DATA, 0x02 = KEY_ROTATE, 0x00 / 0x03+ = INVALID
 //!
 //! DATA frame:
 //!   [0x01][4B u32 BE: ciphertext len][8B u64 BE: seq][12B nonce][N bytes ciphertext+GCM tag]
 //!
-//! KEY_ROTATE frame (33 bytes total, no encryption):
-//!   [0x02][32B rotation nonce]
+//! KEY_ROTATE frame (61 bytes total):
+//!   [0x02][12B GCM nonce][32B encrypted rotation nonce + 16B GCM tag]
 //!
-//! La clave de sesion (32B) viene del handshake hibrido PQC.
-//! Cada DATA frame tiene nonce unico — nunca se reutiliza bajo la misma clave.
-//! El campo seq (u64 BE) se autentica como AAD del GCM — no puede ser manipulado sin deteccion.
-//! rotate_key() deriva una nueva clave via HKDF-SHA256 y zeroiza la anterior.
-//! Ambos contadores de DATA (send_seq, recv_seq) se resetean a 0 en rotate_key().
-//! Los contadores KEY_ROTATE (key_rotate_send_seq, key_rotate_recv_seq) persisten a traves
-//! de rotaciones para prevenir replay cross-epoch.
+//! Key schedule: the 32-byte session key from the hybrid PQC handshake is never used
+//! directly. Two traffic keys are derived from it with HKDF-SHA256 expand (session key
+//! as PRK): `latticeshield-v1-traffic-c2s` (client to bridge) and
+//! `latticeshield-v1-traffic-s2c` (bridge to client). Each side encrypts with the key of
+//! its sending direction and decrypts with the other, so a frame is never accepted by
+//! the channel that wrote it, and the two directions never share a (key, nonce) pair.
+//!
+//! DATA nonce = seq (8B BE) || epoch (4B BE). The receiver recomputes it from the wire
+//! seq and its own epoch and rejects a frame whose carried nonce differs.
+//! GCM AAD = frame type byte || 8-byte BE counter (DATA seq or KEY_ROTATE counter), so the
+//! frame type is authenticated. A DATA seq is consumed before the frame is written, so a
+//! failed write never leads to the same seq being sealed again.
+//! rotate_key() ratchets each direction key separately with HKDF-SHA256 and zeroizes
+//! the previous keys. Both DATA counters (send_seq, recv_seq) reset to 0 in rotate_key().
+//! The KEY_ROTATE counters (key_rotate_send_seq, key_rotate_recv_seq) persist across
+//! rotations to prevent cross-epoch replay.
 
 use aes_gcm::{
     aead::{AeadInPlace, KeyInit},
@@ -35,13 +44,63 @@ const ROTATION_NONCE_LEN: usize = 32;
 
 const FRAME_DATA: u8 = 0x01;
 const FRAME_KEY_ROTATE: u8 = 0x02;
-const ROTATION_HKDF_INFO: &[u8] = b"latticeshield-v1-key-rotation";
+const TRAFFIC_INFO_C2S: &[u8] = b"latticeshield-v1-traffic-c2s";
+const TRAFFIC_INFO_S2C: &[u8] = b"latticeshield-v1-traffic-s2c";
+const ROTATION_INFO_C2S: &[u8] = b"latticeshield-v1-key-rotation-c2s";
+const ROTATION_INFO_S2C: &[u8] = b"latticeshield-v1-key-rotation-s2c";
 
 /// Total wire size of a KEY_ROTATE frame:
 /// [0x02][12B GCM nonce][32B encrypted rotation nonce + 16B GCM tag] = 61 bytes
 pub const KEY_ROTATE_FRAME_LEN: usize = 1 + NONCE_LEN + ROTATION_NONCE_LEN + TAG_LEN;
 
-/// Error de framing — distingue Replay de fallos I/O y AEAD.
+/// Side of the connection a channel plays. Selects which traffic key sends and which receives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelRole {
+    /// Client side (latticeshield-client, CLI, browser SDK): sends c2s, receives s2c.
+    Client,
+    /// Bridge side: sends s2c, receives c2s.
+    Server,
+}
+
+/// Derives the two traffic keys `(c2s, s2c)` from the handshake session key with
+/// HKDF-SHA256 expand, using the session key as PRK.
+pub fn traffic_keys(session_key: &[u8; 32]) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
+    let hkdf = Hkdf::<Sha256>::from_prk(session_key).expect("32-byte PRK is valid for SHA-256");
+    let mut c2s = Zeroizing::new([0u8; 32]);
+    let mut s2c = Zeroizing::new([0u8; 32]);
+    hkdf.expand(TRAFFIC_INFO_C2S, c2s.as_mut())
+        .expect("HKDF expand");
+    hkdf.expand(TRAFFIC_INFO_S2C, s2c.as_mut())
+        .expect("HKDF expand");
+    (c2s, s2c)
+}
+
+/// `next = HKDF-SHA256(ikm = current, salt = rotation nonce, info)`.
+fn ratchet(current: &[u8; 32], nonce: &[u8; 32], info: &[u8]) -> Zeroizing<[u8; 32]> {
+    let hkdf = Hkdf::<Sha256>::new(Some(nonce), current);
+    let mut next = Zeroizing::new([0u8; 32]);
+    hkdf.expand(info, next.as_mut()).expect("HKDF expand");
+    next
+}
+
+/// DATA nonce: bytes 0..8 = seq BE, bytes 8..12 = epoch BE.
+fn data_nonce(seq: u64, epoch: u32) -> [u8; NONCE_LEN] {
+    let mut nonce = [0u8; NONCE_LEN];
+    nonce[..SEQ_LEN].copy_from_slice(&seq.to_be_bytes());
+    nonce[SEQ_LEN..].copy_from_slice(&epoch.to_be_bytes());
+    nonce
+}
+
+/// GCM associated data for a frame: the frame type byte followed by the 8-byte BE counter
+/// (DATA seq or KEY_ROTATE counter). Binding the type stops a frame being re-tagged.
+fn frame_aad(frame_type: u8, counter: u64) -> [u8; 1 + SEQ_LEN] {
+    let mut aad = [0u8; 1 + SEQ_LEN];
+    aad[0] = frame_type;
+    aad[1..].copy_from_slice(&counter.to_be_bytes());
+    aad
+}
+
+/// Framing error: distinguishes Replay from I/O and AEAD failures.
 #[derive(Debug, thiserror::Error)]
 pub enum FrameError {
     #[error("replay detected: received seq {received} <= last accepted {last_seen}")]
@@ -54,50 +113,55 @@ pub enum FrameError {
     Io(#[from] std::io::Error),
 }
 
-/// Resultado de leer un frame del canal.
+/// Result of reading one frame from the channel.
 #[derive(Debug)]
 pub enum FrameResult {
-    /// Frame de datos — contiene el plaintext descifrado.
+    /// Data frame: carries the decrypted plaintext.
     Data(Vec<u8>),
-    /// Frame de rotacion de clave — contiene el nonce de derivacion.
-    /// El servidor lo genera; el cliente lo usa para derive la nueva clave.
-    /// El campo nonce se usa en tests y codigo cliente — silenciamos el warning
-    /// ya que el servidor lo recibe del wire pero lo ignora (solo el cliente lo aplica).
+    /// Key rotation frame: carries the rotation nonce.
+    /// The server generates it; the client applies it with rotate_key().
     #[allow(dead_code)]
     KeyRotate([u8; 32]),
 }
 
 pub struct EncryptedChannel {
-    cipher: Aes256Gcm,
-    /// Bytes de la clave actual — necesarios para el ratchet HKDF en rotate_key().
-    /// Zeroizing garantiza que la clave vieja se borra de memoria al ser reemplazada.
-    key_bytes: Zeroizing<[u8; 32]>,
+    role: ChannelRole,
+    send_cipher: Aes256Gcm,
+    recv_cipher: Aes256Gcm,
+    /// Current send-direction key bytes, needed for the HKDF ratchet in rotate_key().
+    /// Zeroizing wipes the superseded key when it is replaced.
+    send_key: Zeroizing<[u8; 32]>,
+    /// Current receive-direction key bytes (same treatment as `send_key`).
+    recv_key: Zeroizing<[u8; 32]>,
     max_frame_size: usize,
-    /// Contador monotono de frames enviados. Se incrementa en cada write_frame exitoso.
+    /// Monotonic count of frames sent. Consumed by write_frame before any I/O.
     send_seq: u64,
-    /// Ultimo seq aceptado en read_frame. Protege contra replay.
+    /// Last seq accepted by read_frame. Protects against replay.
     recv_seq: u64,
-    /// Indica si al menos un frame fue recibido en esta epoca de clave.
-    /// Necesario para distinguir "nunca recibido, seq=0 es bootstrap" de "ya recibio seq=0".
+    /// Whether at least one frame was received in this key epoch.
     recv_initialized: bool,
-    /// Contador monotono de KEY_ROTATE frames enviados. AAD del GCM — previene replay.
-    /// NO se resetea en rotate_key() para bloquear replay cross-epoch.
+    /// Monotonic count of KEY_ROTATE frames sent. GCM AAD; NOT reset by rotate_key().
     key_rotate_send_seq: u64,
-    /// Contador monotono de KEY_ROTATE frames recibidos. AAD del GCM — previene replay.
-    /// NO se resetea en rotate_key() para bloquear replay cross-epoch.
+    /// Monotonic count of KEY_ROTATE frames received. GCM AAD; NOT reset by rotate_key().
     key_rotate_recv_seq: u64,
-    /// Epoch de rotacion de clave. Se incrementa en cada rotate_key().
-    /// Se embebe en los bytes 8..12 del nonce AES-GCM — garantiza unicidad del nonce
-    /// incluso cuando send_seq se resetea a 0 al inicio de cada nueva epoca.
+    /// Key rotation epoch, incremented by rotate_key(). Embedded in nonce bytes 8..12.
     epoch: u32,
 }
 
 impl EncryptedChannel {
-    pub fn new(session_key: &[u8; 32], max_frame_size: usize) -> Self {
-        let cipher = Aes256Gcm::new(session_key.into());
+    /// Builds the channel for `role` from the handshake session key.
+    pub fn new(session_key: &[u8; 32], role: ChannelRole, max_frame_size: usize) -> Self {
+        let (c2s, s2c) = traffic_keys(session_key);
+        let (send_key, recv_key) = match role {
+            ChannelRole::Client => (c2s, s2c),
+            ChannelRole::Server => (s2c, c2s),
+        };
         Self {
-            cipher,
-            key_bytes: Zeroizing::new(*session_key),
+            role,
+            send_cipher: Aes256Gcm::new((&*send_key).into()),
+            recv_cipher: Aes256Gcm::new((&*recv_key).into()),
+            send_key,
+            recv_key,
             max_frame_size,
             send_seq: 0,
             recv_seq: 0,
@@ -108,28 +172,29 @@ impl EncryptedChannel {
         }
     }
 
-    /// Cifra `data` y escribe un DATA frame v3 en `writer`.
-    /// Formato: [0x01][4B len][8B seq][12B nonce][ciphertext][16B GCM tag]
-    /// El seq se autentica como AAD — no se puede manipular sin deteccion.
+    /// Encrypts `data` under the send key and writes a v3 DATA frame to `writer`.
+    /// Layout: [0x01][4B len][8B seq][12B nonce][ciphertext][16B GCM tag]
     pub async fn write_frame(
         &mut self,
         writer: &mut (impl AsyncWrite + Unpin),
         data: &[u8],
     ) -> Result<(), FrameError> {
         let seq_be = self.send_seq.to_be_bytes();
-        let mut nonce_bytes = [0u8; NONCE_LEN]; // bytes 0..8 = seq, bytes 8..12 = epoch
-        nonce_bytes[..SEQ_LEN].copy_from_slice(&seq_be);
-        nonce_bytes[SEQ_LEN..].copy_from_slice(&self.epoch.to_be_bytes());
+        let nonce_bytes = data_nonce(self.send_seq, self.epoch);
         let nonce = Nonce::from_slice(&nonce_bytes);
 
         let mut buf = data.to_vec();
         let tag = self
-            .cipher
-            .encrypt_in_place_detached(nonce, &seq_be, &mut buf)
+            .send_cipher
+            .encrypt_in_place_detached(nonce, &frame_aad(FRAME_DATA, self.send_seq), &mut buf)
             .map_err(|_| FrameError::AeadFailure)?;
 
-        // len = ciphertext + TAG_LEN (semantica igual que v2)
+        // len = ciphertext + TAG_LEN
         let len = (buf.len() + TAG_LEN) as u32;
+
+        // Consume the seq before any I/O: if the write fails part-way, a retry must
+        // never seal different data under the same (key, nonce).
+        self.send_seq += 1;
 
         writer.write_all(&[FRAME_DATA]).await?;
         writer.write_all(&len.to_be_bytes()).await?;
@@ -138,13 +203,10 @@ impl EncryptedChannel {
         writer.write_all(&buf).await?;
         writer.write_all(tag.as_slice()).await?;
         writer.flush().await?;
-
-        self.send_seq += 1;
         Ok(())
     }
 
-    /// Lee un frame de `reader` y retorna el resultado.
-    /// Dispatch basado en el tipo de frame (primer byte).
+    /// Reads one frame from `reader`, dispatching on the frame type byte.
     pub async fn read_frame(
         &mut self,
         reader: &mut (impl AsyncRead + Unpin),
@@ -162,14 +224,12 @@ impl EncryptedChannel {
                     return Err(FrameError::Invalid(format!("frame len invalido: {len}")));
                 }
 
-                // Read seq (8B) — parte del header v3
                 let mut seq_buf = [0u8; SEQ_LEN];
                 reader.read_exact(&mut seq_buf).await?;
                 let wire_seq = u64::from_be_bytes(seq_buf);
 
-                // Validacion monotonica:
-                // Bootstrap: primer frame de la epoca no ha sido recibido todavia.
-                // Si ya recibimos al menos uno, wire_seq debe ser estrictamente mayor que recv_seq.
+                // Monotonic check: the first frame of an epoch bootstraps recv_seq;
+                // afterwards wire_seq must be strictly greater than recv_seq.
                 if self.recv_initialized && wire_seq <= self.recv_seq {
                     return Err(FrameError::Replay {
                         received: wire_seq,
@@ -180,21 +240,34 @@ impl EncryptedChannel {
                 let mut nonce_bytes = [0u8; NONCE_LEN];
                 reader.read_exact(&mut nonce_bytes).await?;
 
-                // len incluye el tag — leer todo como ciphertext+tag
+                // len includes the tag: read ciphertext+tag in one go
                 let mut ct_and_tag = vec![0u8; len];
                 reader.read_exact(&mut ct_and_tag).await?;
+
+                // The nonce is never taken on trust: it must equal the one derived from
+                // the wire seq and this side's epoch. Checked before any decryption.
+                if nonce_bytes != data_nonce(wire_seq, self.epoch) {
+                    return Err(FrameError::Invalid(format!(
+                        "nonce mismatch for seq {wire_seq} at epoch {}",
+                        self.epoch
+                    )));
+                }
 
                 let (ct, tag_bytes) = ct_and_tag.split_at(len - TAG_LEN);
                 let tag = Tag::from_slice(tag_bytes);
                 let mut plaintext_buf = ct.to_vec();
 
                 let nonce = Nonce::from_slice(&nonce_bytes);
-                let seq_be = wire_seq.to_be_bytes();
-                self.cipher
-                    .decrypt_in_place_detached(nonce, &seq_be, &mut plaintext_buf, tag)
+                self.recv_cipher
+                    .decrypt_in_place_detached(
+                        nonce,
+                        &frame_aad(FRAME_DATA, wire_seq),
+                        &mut plaintext_buf,
+                        tag,
+                    )
                     .map_err(|_| FrameError::AeadFailure)?;
 
-                // Actualizar recv_seq solo despues del decrypt exitoso
+                // Update recv_seq only after a successful decrypt
                 self.recv_seq = wire_seq;
                 self.recv_initialized = true;
 
@@ -214,9 +287,9 @@ impl EncryptedChannel {
                 let mut rotation_nonce = [0u8; ROTATION_NONCE_LEN];
                 rotation_nonce.copy_from_slice(ct);
 
-                let aad = self.key_rotate_recv_seq.to_be_bytes();
+                let aad = frame_aad(FRAME_KEY_ROTATE, self.key_rotate_recv_seq);
                 let gcm_nonce = Nonce::from_slice(&gcm_nonce_bytes);
-                self.cipher
+                self.recv_cipher
                     .decrypt_in_place_detached(gcm_nonce, &aad, &mut rotation_nonce, tag)
                     .map_err(|_| FrameError::AeadFailure)?;
 
@@ -230,10 +303,10 @@ impl EncryptedChannel {
         }
     }
 
-    /// Escribe un KEY_ROTATE frame cifrado en `writer`.
-    /// Formato: [0x02][12B GCM nonce][32B encrypted rotation nonce + 16B GCM tag] = 61 bytes.
-    /// El rotation nonce viaja cifrado con la clave de sesion actual (AES-256-GCM).
-    /// `key_rotate_send_seq` se usa como AAD — previene replay incluso si el GCM nonce se repite.
+    /// Writes an encrypted KEY_ROTATE frame to `writer`.
+    /// Layout: [0x02][12B GCM nonce][32B encrypted rotation nonce + 16B GCM tag] = 61 bytes.
+    /// The rotation nonce is encrypted under the current send key (AES-256-GCM).
+    /// AAD = 0x02 || `key_rotate_send_seq`, preventing replay even if the GCM nonce repeats.
     pub async fn send_key_rotate(
         &mut self,
         writer: &mut (impl AsyncWrite + Unpin),
@@ -241,12 +314,22 @@ impl EncryptedChannel {
     ) -> anyhow::Result<()> {
         let mut gcm_nonce_bytes = [0u8; NONCE_LEN];
         OsRng.fill_bytes(&mut gcm_nonce_bytes);
+        self.write_key_rotate(writer, nonce, gcm_nonce_bytes).await
+    }
+
+    /// Seals `nonce` under the send key with the given GCM nonce and writes the frame.
+    async fn write_key_rotate(
+        &mut self,
+        writer: &mut (impl AsyncWrite + Unpin),
+        nonce: &[u8; ROTATION_NONCE_LEN],
+        gcm_nonce_bytes: [u8; NONCE_LEN],
+    ) -> anyhow::Result<()> {
         let gcm_nonce = Nonce::from_slice(&gcm_nonce_bytes);
 
-        let aad = self.key_rotate_send_seq.to_be_bytes();
+        let aad = frame_aad(FRAME_KEY_ROTATE, self.key_rotate_send_seq);
         let mut rotation_nonce = *nonce;
         let tag = self
-            .cipher
+            .send_cipher
             .encrypt_in_place_detached(gcm_nonce, &aad, &mut rotation_nonce)
             .map_err(|_| anyhow::anyhow!("KEY_ROTATE encrypt failed"))?;
 
@@ -272,28 +355,27 @@ impl EncryptedChannel {
         Ok(())
     }
 
-    /// Deriva una nueva clave via HKDF-SHA256 y reemplaza el cipher.
-    /// La clave anterior es zeroizada automaticamente cuando `key_bytes` es reemplazado.
-    /// Los contadores DATA (send_seq, recv_seq) se resetean a 0 (nueva epoca de claves).
-    /// Los contadores KEY_ROTATE (key_rotate_send_seq, key_rotate_recv_seq) NO se resetean —
-    /// persisten a traves de rotaciones para prevenir replay cross-epoch.
+    /// Ratchets both direction keys and starts a new epoch.
     ///
-    /// `new_key = HKDF-SHA256(ikm=current_key, salt=nonce, info="latticeshield-v1-key-rotation")`
+    /// `next_c2s = HKDF-SHA256(ikm=c2s, salt=nonce, info="latticeshield-v1-key-rotation-c2s")`
+    /// `next_s2c = HKDF-SHA256(ikm=s2c, salt=nonce, info="latticeshield-v1-key-rotation-s2c")`
+    ///
+    /// The superseded keys are zeroized when `send_key` / `recv_key` are replaced.
+    /// DATA counters reset to 0 and the epoch increments; the KEY_ROTATE counters persist.
     pub fn rotate_key(&mut self, nonce: &[u8; 32]) {
-        let hkdf = Hkdf::<Sha256>::new(Some(nonce), self.key_bytes.as_ref());
-        let mut new_key = Zeroizing::new([0u8; 32]);
-        hkdf.expand(ROTATION_HKDF_INFO, new_key.as_mut())
-            .expect("HKDF expand");
+        let (send_info, recv_info) = match self.role {
+            ChannelRole::Client => (ROTATION_INFO_C2S, ROTATION_INFO_S2C),
+            ChannelRole::Server => (ROTATION_INFO_S2C, ROTATION_INFO_C2S),
+        };
+        let new_send = ratchet(&self.send_key, nonce, send_info);
+        let new_recv = ratchet(&self.recv_key, nonce, recv_info);
 
-        // Reemplazar cipher con la nueva clave.
-        // Zeroizing<T> implementa Deref<Target=T>, por eso &*new_key da &[u8; 32].
-        self.cipher = Aes256Gcm::new((&*new_key).into());
-        // Mover new_key a key_bytes — la clave vieja es zeroizada en el drop de key_bytes
-        self.key_bytes = new_key;
+        self.send_cipher = Aes256Gcm::new((&*new_send).into());
+        self.recv_cipher = Aes256Gcm::new((&*new_recv).into());
+        // The old keys are zeroized on drop of the replaced Zeroizing values.
+        self.send_key = new_send;
+        self.recv_key = new_recv;
 
-        // Resetear contadores DATA — nueva epoca de secuencia.
-        // El epoch se incrementa para garantizar unicidad del nonce AES-GCM
-        // incluso cuando send_seq vuelve a 0.
         self.send_seq = 0;
         self.recv_seq = 0;
         self.recv_initialized = false;
@@ -306,99 +388,131 @@ impl EncryptedChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     const TEST_KEY: [u8; 32] = [0x42u8; 32];
     const TEST_FRAME_SIZE: usize = 64 * 1024;
+
+    /// Client and server channels built from the same session key.
+    fn pair(key: &[u8; 32]) -> (EncryptedChannel, EncryptedChannel) {
+        (
+            EncryptedChannel::new(key, ChannelRole::Client, TEST_FRAME_SIZE),
+            EncryptedChannel::new(key, ChannelRole::Server, TEST_FRAME_SIZE),
+        )
+    }
+
+    /// Every piece of receive-relevant state, to prove a rejected frame changed nothing.
+    #[derive(Debug, PartialEq)]
+    struct Snapshot {
+        send_seq: u64,
+        recv_seq: u64,
+        recv_initialized: bool,
+        key_rotate_send_seq: u64,
+        key_rotate_recv_seq: u64,
+        epoch: u32,
+        send_key: [u8; 32],
+        recv_key: [u8; 32],
+    }
+
+    fn snapshot(ch: &EncryptedChannel) -> Snapshot {
+        Snapshot {
+            send_seq: ch.send_seq,
+            recv_seq: ch.recv_seq,
+            recv_initialized: ch.recv_initialized,
+            key_rotate_send_seq: ch.key_rotate_send_seq,
+            key_rotate_recv_seq: ch.key_rotate_recv_seq,
+            epoch: ch.epoch,
+            send_key: *ch.send_key,
+            recv_key: *ch.recv_key,
+        }
+    }
+
+    async fn write(ch: &mut EncryptedChannel, data: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        ch.write_frame(&mut buf, data).await.unwrap();
+        buf
+    }
+
+    async fn read_data(ch: &mut EncryptedChannel, wire: &[u8]) -> Vec<u8> {
+        match ch.read_frame(&mut Cursor::new(wire)).await.unwrap() {
+            FrameResult::Data(d) => d,
+            FrameResult::KeyRotate(_) => panic!("expected Data, got KeyRotate"),
+        }
+    }
 
     // ── Frame format tests ──────────────────────────────────────────────────
 
     #[tokio::test]
     async fn data_frame_has_0x01_prefix() {
-        let mut channel = EncryptedChannel::new(&TEST_KEY, TEST_FRAME_SIZE);
-        let mut buf = Vec::new();
-        channel.write_frame(&mut buf, b"hello").await.unwrap();
+        let (mut client, _) = pair(&TEST_KEY);
+        let buf = write(&mut client, b"hello").await;
         assert_eq!(buf[0], 0x01, "DATA frame must start with 0x01");
     }
 
     #[tokio::test]
     async fn key_rotate_frame_is_61_bytes_starting_0x02() {
-        let mut channel = EncryptedChannel::new(&TEST_KEY, TEST_FRAME_SIZE);
-        let rotation_nonce = [0xABu8; 32];
+        let (_, mut server) = pair(&TEST_KEY);
         let mut buf = Vec::new();
-        channel
-            .send_key_rotate(&mut buf, &rotation_nonce)
+        server
+            .send_key_rotate(&mut buf, &[0xABu8; 32])
             .await
             .unwrap();
         assert_eq!(
             buf.len(),
             KEY_ROTATE_FRAME_LEN,
-            "KEY_ROTATE frame must be exactly 61 bytes"
+            "KEY_ROTATE frame must be 61 bytes"
         );
         assert_eq!(buf[0], 0x02, "KEY_ROTATE frame must start with 0x02");
     }
 
     #[tokio::test]
     async fn key_rotate_tampered_payload_returns_aead_failure() {
-        let mut channel = EncryptedChannel::new(&TEST_KEY, TEST_FRAME_SIZE);
-        let rotation_nonce = [0xABu8; 32];
+        let (mut client, mut server) = pair(&TEST_KEY);
         let mut buf = Vec::new();
-        channel
-            .send_key_rotate(&mut buf, &rotation_nonce)
+        server
+            .send_key_rotate(&mut buf, &[0xABu8; 32])
             .await
             .unwrap();
-
         // Flip a byte in the encrypted payload (after [type=1B][gcm_nonce=12B])
         buf[14] ^= 0xFF;
 
-        let mut reader = EncryptedChannel::new(&TEST_KEY, TEST_FRAME_SIZE);
-        let mut cursor = std::io::Cursor::new(buf);
-        let err = reader.read_frame(&mut cursor).await.unwrap_err();
-        assert!(
-            matches!(err, FrameError::AeadFailure),
-            "tampered KEY_ROTATE must cause AeadFailure, got: {err:?}"
-        );
+        let before = snapshot(&client);
+        let err = client.read_frame(&mut Cursor::new(buf)).await.unwrap_err();
+        assert!(matches!(err, FrameError::AeadFailure), "got: {err:?}");
+        assert_eq!(snapshot(&client), before);
     }
 
     #[tokio::test]
     async fn read_frame_data_roundtrip() {
-        let mut channel = EncryptedChannel::new(&TEST_KEY, TEST_FRAME_SIZE);
+        let (mut client, mut server) = pair(&TEST_KEY);
         let payload = b"test payload for roundtrip";
-        let mut buf = Vec::new();
-        channel.write_frame(&mut buf, payload).await.unwrap();
-
-        let mut cursor = std::io::Cursor::new(buf);
-        match channel.read_frame(&mut cursor).await.unwrap() {
-            FrameResult::Data(data) => assert_eq!(data, payload),
-            FrameResult::KeyRotate(_) => panic!("expected Data, got KeyRotate"),
-        }
+        let wire = write(&mut client, payload).await;
+        assert_eq!(read_data(&mut server, &wire).await, payload);
+        let wire = write(&mut server, payload).await;
+        assert_eq!(read_data(&mut client, &wire).await, payload);
     }
 
     #[tokio::test]
     async fn read_frame_key_rotate_roundtrip() {
-        // Sender and receiver share the same key — receiver must decrypt nonce correctly.
-        let mut sender = EncryptedChannel::new(&TEST_KEY, TEST_FRAME_SIZE);
-        let mut receiver = EncryptedChannel::new(&TEST_KEY, TEST_FRAME_SIZE);
+        let (mut client, mut server) = pair(&TEST_KEY);
         let rotation_nonce = [0x7Fu8; 32];
         let mut buf = Vec::new();
-        sender
+        server
             .send_key_rotate(&mut buf, &rotation_nonce)
             .await
             .unwrap();
-
-        let mut cursor = std::io::Cursor::new(buf);
-        match receiver.read_frame(&mut cursor).await.unwrap() {
+        match client.read_frame(&mut Cursor::new(buf)).await.unwrap() {
             FrameResult::KeyRotate(received) => assert_eq!(received, rotation_nonce),
             FrameResult::Data(_) => panic!("expected KeyRotate, got Data"),
         }
+        assert_eq!(client.key_rotate_recv_seq, 1);
     }
 
     #[tokio::test]
     async fn read_frame_unknown_type_0x00_returns_error() {
-        let mut channel = EncryptedChannel::new(&TEST_KEY, TEST_FRAME_SIZE);
-        let buf = vec![0x00u8]; // INVALID type
-        let mut cursor = std::io::Cursor::new(buf);
-        let err = channel
-            .read_frame(&mut cursor)
+        let (mut client, _) = pair(&TEST_KEY);
+        let err = client
+            .read_frame(&mut Cursor::new(vec![0x00u8]))
             .await
             .unwrap_err()
             .to_string();
@@ -407,111 +521,311 @@ mod tests {
 
     #[tokio::test]
     async fn read_frame_reserved_type_returns_error() {
-        let mut channel = EncryptedChannel::new(&TEST_KEY, TEST_FRAME_SIZE);
-        let buf = vec![0x99u8]; // RESERVED
-        let mut cursor = std::io::Cursor::new(buf);
-        let err = channel
-            .read_frame(&mut cursor)
+        let (mut client, _) = pair(&TEST_KEY);
+        let err = client
+            .read_frame(&mut Cursor::new(vec![0x99u8]))
             .await
             .unwrap_err()
             .to_string();
         assert!(err.contains("unknown frame type"), "got: {err}");
     }
 
+    // ── Per-direction keys ──────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn reflected_data_frame_is_rejected() {
+        for role in [ChannelRole::Client, ChannelRole::Server] {
+            let mut ch = EncryptedChannel::new(&TEST_KEY, role, TEST_FRAME_SIZE);
+            let wire = write(&mut ch, b"reflect me").await;
+            let before = snapshot(&ch);
+            let err = ch.read_frame(&mut Cursor::new(wire)).await.unwrap_err();
+            assert!(matches!(err, FrameError::AeadFailure), "{role:?}: {err:?}");
+            assert_eq!(snapshot(&ch), before, "{role:?}: state changed");
+        }
+    }
+
+    #[tokio::test]
+    async fn first_frame_differs_per_direction_and_only_peer_decrypts() {
+        let (mut client, mut server) = pair(&TEST_KEY);
+        let c_wire = write(&mut client, b"same plaintext").await;
+        let s_wire = write(&mut server, b"same plaintext").await;
+        // Same header (seq 0, epoch 0 nonce), different ciphertext+tag.
+        assert_eq!(c_wire[..25], s_wire[..25]);
+        assert_ne!(c_wire[25..], s_wire[25..]);
+
+        // Each side rejects a frame of its own direction...
+        let err = client
+            .read_frame(&mut Cursor::new(&c_wire))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FrameError::AeadFailure), "got: {err:?}");
+        let err = server
+            .read_frame(&mut Cursor::new(&s_wire))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FrameError::AeadFailure), "got: {err:?}");
+        // ...and accepts the peer's.
+        assert_eq!(read_data(&mut server, &c_wire).await, b"same plaintext");
+        assert_eq!(read_data(&mut client, &s_wire).await, b"same plaintext");
+    }
+
+    #[test]
+    fn traffic_keys_differ_from_each_other_and_from_session_key() {
+        let (c2s, s2c) = traffic_keys(&TEST_KEY);
+        assert_ne!(*c2s, *s2c);
+        assert_ne!(*c2s, TEST_KEY);
+        assert_ne!(*s2c, TEST_KEY);
+        let (client, server) = pair(&TEST_KEY);
+        assert_eq!(*client.send_key, *c2s);
+        assert_eq!(*client.recv_key, *s2c);
+        assert_eq!(*server.send_key, *s2c);
+        assert_eq!(*server.recv_key, *c2s);
+    }
+
+    #[tokio::test]
+    async fn key_rotate_from_wrong_direction_is_rejected() {
+        let (mut client, mut server) = pair(&TEST_KEY);
+        // A server KEY_ROTATE reflected back to the server.
+        let mut buf = Vec::new();
+        server
+            .send_key_rotate(&mut buf, &[0x11u8; 32])
+            .await
+            .unwrap();
+        let before = snapshot(&server);
+        let err = server.read_frame(&mut Cursor::new(&buf)).await.unwrap_err();
+        assert!(matches!(err, FrameError::AeadFailure), "got: {err:?}");
+        assert_eq!(snapshot(&server), before);
+
+        // A client-written KEY_ROTATE fed to the client.
+        let mut buf = Vec::new();
+        client
+            .send_key_rotate(&mut buf, &[0x22u8; 32])
+            .await
+            .unwrap();
+        let before = snapshot(&client);
+        let err = client.read_frame(&mut Cursor::new(&buf)).await.unwrap_err();
+        assert!(matches!(err, FrameError::AeadFailure), "got: {err:?}");
+        assert_eq!(snapshot(&client), before);
+    }
+
+    /// Builds a DATA frame correctly encrypted under `ch`'s send key but carrying `nonce`.
+    fn frame_with_nonce(ch: &EncryptedChannel, seq: u64, nonce: [u8; 12], pt: &[u8]) -> Vec<u8> {
+        let mut buf = pt.to_vec();
+        let tag = ch
+            .send_cipher
+            .encrypt_in_place_detached(
+                Nonce::from_slice(&nonce),
+                &frame_aad(FRAME_DATA, seq),
+                &mut buf,
+            )
+            .unwrap();
+        let mut wire = vec![FRAME_DATA];
+        wire.extend_from_slice(&((buf.len() + TAG_LEN) as u32).to_be_bytes());
+        wire.extend_from_slice(&seq.to_be_bytes());
+        wire.extend_from_slice(&nonce);
+        wire.extend_from_slice(&buf);
+        wire.extend_from_slice(tag.as_slice());
+        wire
+    }
+
+    #[tokio::test]
+    async fn carried_nonce_not_matching_seq_and_epoch_is_rejected() {
+        let (client, mut server) = pair(&TEST_KEY);
+        // Wrong epoch (1 while the receiver is at 0), and wrong seq bytes.
+        for nonce in [data_nonce(0, 1), data_nonce(5, 0)] {
+            let wire = frame_with_nonce(&client, 0, nonce, b"forged nonce");
+            let before = snapshot(&server);
+            let err = server.read_frame(&mut Cursor::new(wire)).await.unwrap_err();
+            assert!(
+                matches!(&err, FrameError::Invalid(m) if m.contains("nonce mismatch")),
+                "got: {err:?}"
+            );
+            assert_eq!(snapshot(&server), before);
+        }
+        // Control: the same construction with the expected nonce is accepted.
+        let wire = frame_with_nonce(&client, 0, data_nonce(0, 0), b"ok");
+        assert_eq!(read_data(&mut server, &wire).await, b"ok");
+    }
+
+    // ── Frame type authentication ───────────────────────────────────────────
+
+    #[tokio::test]
+    async fn data_frame_retagged_as_key_rotate_is_rejected() {
+        // A 32-byte DATA payload has exactly the KEY_ROTATE body layout, and its seq (0)
+        // equals the receiver's KEY_ROTATE counter (0): only the AAD can tell them apart.
+        let (mut client, mut server) = pair(&TEST_KEY);
+        let data = write(&mut server, &[0x77u8; 32]).await;
+        let mut retagged = vec![FRAME_KEY_ROTATE];
+        retagged.extend_from_slice(&data[13..]);
+        assert_eq!(retagged.len(), KEY_ROTATE_FRAME_LEN);
+
+        let before = snapshot(&client);
+        let err = client
+            .read_frame(&mut Cursor::new(retagged))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FrameError::AeadFailure), "got: {err:?}");
+        assert_eq!(snapshot(&client), before);
+    }
+
+    #[tokio::test]
+    async fn key_rotate_frame_retagged_as_data_is_rejected() {
+        // KEY_ROTATE whose GCM nonce equals the DATA nonce for seq 0 at epoch 0, so the
+        // nonce check passes and only the AAD can tell the frame types apart.
+        let (mut client, mut server) = pair(&TEST_KEY);
+        let mut kr = Vec::new();
+        server
+            .write_key_rotate(&mut kr, &[0x77u8; 32], data_nonce(0, 0))
+            .await
+            .unwrap();
+        let mut retagged = vec![FRAME_DATA];
+        retagged.extend_from_slice(&((ROTATION_NONCE_LEN + TAG_LEN) as u32).to_be_bytes());
+        retagged.extend_from_slice(&0u64.to_be_bytes());
+        retagged.extend_from_slice(&kr[1..]);
+
+        let before = snapshot(&client);
+        let err = client
+            .read_frame(&mut Cursor::new(retagged))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FrameError::AeadFailure), "got: {err:?}");
+        assert_eq!(snapshot(&client), before);
+    }
+
+    // ── Failed writes ───────────────────────────────────────────────────────
+
+    /// Accepts every byte, then fails the flush once.
+    struct FlushFailsOnce(Vec<u8>, bool);
+
+    impl AsyncWrite for FlushFailsOnce {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.0.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if std::mem::replace(&mut self.1, false) {
+                return std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_write_never_reuses_its_sequence_number() {
+        let (mut client, mut server) = pair(&TEST_KEY);
+        let mut sink = FlushFailsOnce(Vec::new(), true);
+        let err = client
+            .write_frame(&mut sink, b"first plaintext")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FrameError::Io(_)), "got: {err:?}");
+        let failed = std::mem::take(&mut sink.0);
+        assert_eq!(
+            client.send_seq, 1,
+            "the failed frame's seq must be consumed"
+        );
+
+        client
+            .write_frame(&mut sink, b"OTHER plaintext")
+            .await
+            .unwrap();
+        let retry = sink.0;
+        assert_eq!(u64::from_be_bytes(failed[5..13].try_into().unwrap()), 0);
+        assert_eq!(u64::from_be_bytes(retry[5..13].try_into().unwrap()), 1);
+        assert_ne!(
+            failed[13..25],
+            retry[13..25],
+            "nonce reused after a failed write"
+        );
+        // The peer can still read the retry (seq 1 bootstraps the epoch).
+        assert_eq!(read_data(&mut server, &retry).await, b"OTHER plaintext");
+    }
+
     // ── rotate_key tests ────────────────────────────────────────────────────
 
     #[tokio::test]
     async fn rotate_key_produces_different_ciphertext() {
-        let mut channel = EncryptedChannel::new(&TEST_KEY, TEST_FRAME_SIZE);
+        let (mut client, mut server) = pair(&TEST_KEY);
         let plaintext = b"same plaintext";
+        let before = write(&mut client, plaintext).await;
 
-        // Cifrar antes de rotar
-        let mut buf_before = Vec::new();
-        channel
-            .write_frame(&mut buf_before, plaintext)
-            .await
-            .unwrap();
-
-        // Rotar la clave
         let nonce = [0x11u8; 32];
-        channel.rotate_key(&nonce);
+        client.rotate_key(&nonce);
+        server.rotate_key(&nonce);
 
-        // Cifrar el mismo plaintext con la nueva clave
-        let mut buf_after = Vec::new();
-        channel
-            .write_frame(&mut buf_after, plaintext)
-            .await
-            .unwrap();
-
-        // Los ciphertexts deben ser distintos (claves distintas)
-        // (Nota: nonces aleatorios ya los hacen distintos; este test verifica que rotate_key cambia el cipher)
-        // Verificar que la nueva clave puede descifrar su propio frame
-        let mut cursor = std::io::Cursor::new(buf_after);
-        match channel.read_frame(&mut cursor).await.unwrap() {
-            FrameResult::Data(data) => assert_eq!(data, plaintext),
-            FrameResult::KeyRotate(_) => panic!("expected Data"),
-        }
+        let after = write(&mut client, plaintext).await;
+        assert_ne!(
+            before[25..],
+            after[25..],
+            "rotation must change the ciphertext"
+        );
+        assert_eq!(read_data(&mut server, &after).await, plaintext);
     }
 
     #[tokio::test]
     async fn rotate_key_is_deterministic_same_nonce() {
-        // Dos canales con la misma clave inicial, rotados con el mismo nonce,
-        // deben poder descifrar frames del otro.
-        let key = [0x55u8; 32];
+        let (mut client, mut server) = pair(&[0x55u8; 32]);
         let nonce = [0x33u8; 32];
+        client.rotate_key(&nonce);
+        server.rotate_key(&nonce);
+        assert_eq!(*client.send_key, *server.recv_key);
+        assert_eq!(*client.recv_key, *server.send_key);
 
-        let mut channel_a = EncryptedChannel::new(&key, TEST_FRAME_SIZE);
-        let mut channel_b = EncryptedChannel::new(&key, TEST_FRAME_SIZE);
-
-        channel_a.rotate_key(&nonce);
-        channel_b.rotate_key(&nonce);
-
-        // channel_a cifra, channel_b descifra
-        let plaintext = b"deterministic ratchet test";
-        let mut buf = Vec::new();
-        channel_a.write_frame(&mut buf, plaintext).await.unwrap();
-
-        let mut cursor = std::io::Cursor::new(buf);
-        match channel_b.read_frame(&mut cursor).await.unwrap() {
-            FrameResult::Data(data) => assert_eq!(data, plaintext),
-            FrameResult::KeyRotate(_) => panic!("expected Data"),
-        }
+        let wire = write(&mut client, b"deterministic ratchet test").await;
+        assert_eq!(
+            read_data(&mut server, &wire).await,
+            b"deterministic ratchet test"
+        );
     }
 
     #[tokio::test]
     async fn hkdf_ratchet_chain_two_rotations() {
-        // Verificar que dos rotaciones encadenadas producen claves distintas en cada paso.
-        let key = [0x01u8; 32];
-        let nonce1 = [0xAAu8; 32];
-        let nonce2 = [0xBBu8; 32];
+        let (mut client, mut server) = pair(&[0x01u8; 32]);
+        let mut prev_keys = vec![*client.send_key, *client.recv_key];
 
-        let mut ch_server = EncryptedChannel::new(&key, TEST_FRAME_SIZE);
-        let mut ch_client = EncryptedChannel::new(&key, TEST_FRAME_SIZE);
+        for (i, nonce) in [[0xAAu8; 32], [0xBBu8; 32]].iter().enumerate() {
+            // Frames of the epoch about to end, kept to replay after rotation.
+            let old_c = write(&mut client, b"old epoch c2s").await;
+            let old_s = write(&mut server, b"old epoch s2c").await;
 
-        // Primera rotacion
-        ch_server.rotate_key(&nonce1);
-        ch_client.rotate_key(&nonce1);
+            server.rotate_key(nonce);
+            client.rotate_key(nonce);
+            assert_eq!(client.epoch, i as u32 + 1);
+            assert_eq!(server.epoch, i as u32 + 1);
+            assert!(!prev_keys.contains(&*client.send_key));
+            assert!(!prev_keys.contains(&*client.recv_key));
+            prev_keys.extend([*client.send_key, *client.recv_key]);
 
-        let msg1 = b"after first rotation";
-        let mut buf1 = Vec::new();
-        ch_server.write_frame(&mut buf1, msg1).await.unwrap();
-        let mut c1 = std::io::Cursor::new(buf1);
-        match ch_client.read_frame(&mut c1).await.unwrap() {
-            FrameResult::Data(d) => assert_eq!(d, msg1),
-            _ => panic!("expected Data after first rotation"),
-        }
+            // Previous-epoch frames are rejected (before any frame of the new epoch
+            // bootstraps recv_seq) without touching state.
+            for (rx, old) in [(&mut server, &old_c), (&mut client, &old_s)] {
+                let before = snapshot(rx);
+                let err = rx.read_frame(&mut Cursor::new(old)).await.unwrap_err();
+                assert!(
+                    matches!(&err, FrameError::Invalid(m) if m.contains("nonce mismatch")),
+                    "got: {err:?}"
+                );
+                assert_eq!(snapshot(rx), before);
+            }
 
-        // Segunda rotacion
-        ch_server.rotate_key(&nonce2);
-        ch_client.rotate_key(&nonce2);
-
-        let msg2 = b"after second rotation";
-        let mut buf2 = Vec::new();
-        ch_server.write_frame(&mut buf2, msg2).await.unwrap();
-        let mut c2 = std::io::Cursor::new(buf2);
-        match ch_client.read_frame(&mut c2).await.unwrap() {
-            FrameResult::Data(d) => assert_eq!(d, msg2),
-            _ => panic!("expected Data after second rotation"),
+            // Both directions interoperate in the new epoch.
+            let c = write(&mut client, b"c2s after rotation").await;
+            assert_eq!(read_data(&mut server, &c).await, b"c2s after rotation");
+            let s = write(&mut server, b"s2c after rotation").await;
+            assert_eq!(read_data(&mut client, &s).await, b"s2c after rotation");
         }
     }
 
@@ -519,19 +833,16 @@ mod tests {
 
     #[tokio::test]
     async fn seq_increments_monotonically() {
-        // Escribir 2 frames — primer frame seq=0, segundo seq=1 en wire.
-        let mut channel = EncryptedChannel::new(&TEST_KEY, TEST_FRAME_SIZE);
+        let (mut channel, _) = pair(&TEST_KEY);
         let mut buf = Vec::new();
 
         channel.write_frame(&mut buf, b"frame-0").await.unwrap();
-        // seq esta en bytes 5..13 (despues de type[1] + len[4])
+        // seq is at bytes 5..13 (after type[1] + len[4])
         let seq0 = u64::from_be_bytes(buf[1 + 4..1 + 4 + 8].try_into().unwrap());
         assert_eq!(seq0, 0, "first frame must have seq=0");
         assert_eq!(channel.send_seq, 1, "send_seq must be 1 after first write");
 
         channel.write_frame(&mut buf, b"frame-1").await.unwrap();
-        // El segundo frame empieza despues del primero
-        // Primero encontrar el offset del segundo frame:
         // frame 0 = 1+4+8+12+len bytes; len = plaintext(7) + TAG_LEN(16) = 23
         let frame0_len = 1 + 4 + 8 + 12 + (7 + TAG_LEN);
         let seq1 = u64::from_be_bytes(
@@ -545,20 +856,14 @@ mod tests {
 
     #[tokio::test]
     async fn replay_frame_rejected() {
-        // Escribir un frame (seq=0), leerlo una vez, releerlo → Replay.
-        let mut writer = EncryptedChannel::new(&TEST_KEY, TEST_FRAME_SIZE);
-        let mut reader = EncryptedChannel::new(&TEST_KEY, TEST_FRAME_SIZE);
+        let (mut writer, mut reader) = pair(&TEST_KEY);
+        let wire = write(&mut writer, b"secret").await;
 
-        let mut wire = Vec::new();
-        writer.write_frame(&mut wire, b"secret").await.unwrap();
-
-        // Primera lectura: debe ser Ok
-        let mut cursor = std::io::Cursor::new(wire.clone());
-        reader.read_frame(&mut cursor).await.unwrap();
-
-        // Segunda lectura del mismo frame: debe ser Replay
-        let mut cursor2 = std::io::Cursor::new(wire.clone());
-        let err = reader.read_frame(&mut cursor2).await.unwrap_err();
+        read_data(&mut reader, &wire).await;
+        let err = reader
+            .read_frame(&mut Cursor::new(&wire))
+            .await
+            .unwrap_err();
         assert!(
             matches!(
                 err,
@@ -573,131 +878,101 @@ mod tests {
 
     #[tokio::test]
     async fn post_rotation_seq_resets() {
-        let mut ch = EncryptedChannel::new(&TEST_KEY, TEST_FRAME_SIZE);
-
-        // Escribir 3 frames (seq 0, 1, 2)
+        let (mut ch, _) = pair(&TEST_KEY);
         let mut buf = Vec::new();
         ch.write_frame(&mut buf, b"a").await.unwrap();
         ch.write_frame(&mut buf, b"b").await.unwrap();
         ch.write_frame(&mut buf, b"c").await.unwrap();
         assert_eq!(ch.send_seq, 3);
 
-        // Rotar clave — debe resetear ambos contadores
         ch.rotate_key(&[0xDEu8; 32]);
         assert_eq!(ch.send_seq, 0, "send_seq must reset to 0 after rotate_key");
         assert_eq!(ch.recv_seq, 0, "recv_seq must reset to 0 after rotate_key");
 
-        // El siguiente frame escrito debe tener seq=0
-        let mut buf2 = Vec::new();
-        ch.write_frame(&mut buf2, b"post-rotate").await.unwrap();
+        let buf2 = write(&mut ch, b"post-rotate").await;
         let seq = u64::from_be_bytes(buf2[1 + 4..1 + 4 + 8].try_into().unwrap());
         assert_eq!(seq, 0, "first frame after rotation must have seq=0");
     }
 
     #[tokio::test]
-    async fn tampered_seq_returns_aead_failure() {
-        // Escribir un frame, flipear un byte del seq field → AeadFailure
-        let mut writer = EncryptedChannel::new(&TEST_KEY, TEST_FRAME_SIZE);
-        let mut reader = EncryptedChannel::new(&TEST_KEY, TEST_FRAME_SIZE);
-
-        let mut wire = Vec::new();
-        writer.write_frame(&mut wire, b"tamper-me").await.unwrap();
-
-        // Flipear el primer byte del seq (offset 5 = 1+4)
+    async fn tampered_seq_is_rejected() {
+        // Flipping the seq changes both the AAD and the expected nonce: the nonce check
+        // rejects it before decryption.
+        let (mut writer, mut reader) = pair(&TEST_KEY);
+        let mut wire = write(&mut writer, b"tamper-me").await;
         wire[5] ^= 0xFF;
-
-        let mut cursor = std::io::Cursor::new(wire);
-        let err = reader.read_frame(&mut cursor).await.unwrap_err();
+        let before = snapshot(&reader);
+        let err = reader.read_frame(&mut Cursor::new(wire)).await.unwrap_err();
         assert!(
-            matches!(err, FrameError::AeadFailure),
-            "tampered seq must cause AeadFailure, got: {err:?}"
+            matches!(&err, FrameError::Invalid(m) if m.contains("nonce mismatch")),
+            "got: {err:?}"
         );
+        assert_eq!(snapshot(&reader), before);
+    }
+
+    #[tokio::test]
+    async fn tampered_seq_and_nonce_returns_aead_failure() {
+        // Rewriting seq and nonce consistently still fails: seq is authenticated as AAD.
+        let (mut writer, mut reader) = pair(&TEST_KEY);
+        let mut wire = write(&mut writer, b"tamper-me").await;
+        wire[5] ^= 0xFF;
+        wire[13] ^= 0xFF;
+        let err = reader.read_frame(&mut Cursor::new(wire)).await.unwrap_err();
+        assert!(matches!(err, FrameError::AeadFailure), "got: {err:?}");
     }
 
     #[tokio::test]
     async fn key_rotate_replay_is_rejected() {
-        // El mismo KEY_ROTATE frame enviado dos veces al receiver debe fallar la segunda vez.
-        // El contador key_rotate_recv_seq avanza tras el primer decrypt, haciendo que el
-        // segundo intento use AAD distinto → AeadFailure.
-        let mut sender = EncryptedChannel::new(&TEST_KEY, TEST_FRAME_SIZE);
-        let rotation_nonce = [0xCCu8; 32];
+        let (mut receiver, mut sender) = pair(&TEST_KEY);
         let mut buf = Vec::new();
         sender
-            .send_key_rotate(&mut buf, &rotation_nonce)
+            .send_key_rotate(&mut buf, &[0xCCu8; 32])
             .await
             .unwrap();
 
-        let mut receiver = EncryptedChannel::new(&TEST_KEY, TEST_FRAME_SIZE);
-
-        // Primera lectura: debe ser Ok
-        let mut cursor1 = std::io::Cursor::new(buf.clone());
-        receiver.read_frame(&mut cursor1).await.unwrap();
-
-        // Segunda lectura del mismo frame: AAD del receiver es ahora seq=1, pero el frame
-        // fue cifrado con seq=0 → AeadFailure
-        let mut cursor2 = std::io::Cursor::new(buf.clone());
-        let err = receiver.read_frame(&mut cursor2).await.unwrap_err();
-        assert!(
-            matches!(err, FrameError::AeadFailure),
-            "replayed KEY_ROTATE must cause AeadFailure, got: {err:?}"
-        );
+        receiver.read_frame(&mut Cursor::new(&buf)).await.unwrap();
+        // The receiver's AAD is now seq=1, the frame was sealed with seq=0.
+        let before = snapshot(&receiver);
+        let err = receiver
+            .read_frame(&mut Cursor::new(&buf))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FrameError::AeadFailure), "got: {err:?}");
+        assert_eq!(snapshot(&receiver), before);
     }
 
     #[tokio::test]
     async fn normal_sequential_receive() {
-        // Canal A escribe 3 frames, canal B los lee en orden — todo Ok, recv_seq == 2.
-        let mut chan_a = EncryptedChannel::new(&TEST_KEY, TEST_FRAME_SIZE);
-        let mut chan_b = EncryptedChannel::new(&TEST_KEY, TEST_FRAME_SIZE);
-
+        let (mut chan_a, mut chan_b) = pair(&TEST_KEY);
         let mut wire = Vec::new();
         chan_a.write_frame(&mut wire, b"msg-0").await.unwrap();
         chan_a.write_frame(&mut wire, b"msg-1").await.unwrap();
         chan_a.write_frame(&mut wire, b"msg-2").await.unwrap();
 
-        let mut cursor = std::io::Cursor::new(wire);
+        let mut cursor = Cursor::new(wire);
         chan_b.read_frame(&mut cursor).await.unwrap();
         chan_b.read_frame(&mut cursor).await.unwrap();
         chan_b.read_frame(&mut cursor).await.unwrap();
-
         assert_eq!(
             chan_b.recv_seq, 2,
-            "recv_seq must be 2 after reading 3 frames (seq 0,1,2)"
+            "recv_seq must be 2 after reading seq 0,1,2"
         );
     }
 
     #[tokio::test]
     async fn out_of_order_recv_seq_nonzero_rejected() {
-        // Distincto de replay_frame_rejected (que cubre el bootstrap seq=0).
-        // Este test cubre el caso general: recv_seq ya avanzó a 2, y llega seq=1 → Replay.
-        let mut writer = EncryptedChannel::new(&TEST_KEY, TEST_FRAME_SIZE);
-        let mut reader = EncryptedChannel::new(&TEST_KEY, TEST_FRAME_SIZE);
+        let (mut writer, mut reader) = pair(&TEST_KEY);
+        let wire0 = write(&mut writer, b"msg-0").await;
+        let wire1 = write(&mut writer, b"msg-1").await;
+        let wire2 = write(&mut writer, b"msg-2").await;
 
-        // Escribir 3 frames en buffers separados para poder reenviar uno individualmente.
-        let mut wire0 = Vec::new();
-        let mut wire1 = Vec::new();
-        let mut wire2 = Vec::new();
-        writer.write_frame(&mut wire0, b"msg-0").await.unwrap(); // seq=0
-        writer.write_frame(&mut wire1, b"msg-1").await.unwrap(); // seq=1
-        writer.write_frame(&mut wire2, b"msg-2").await.unwrap(); // seq=2
-
-        // Leer los 3 en orden — recv_seq debe quedar en 2
-        reader
-            .read_frame(&mut std::io::Cursor::new(&wire0))
-            .await
-            .unwrap();
-        reader
-            .read_frame(&mut std::io::Cursor::new(&wire1))
-            .await
-            .unwrap();
-        reader
-            .read_frame(&mut std::io::Cursor::new(&wire2))
-            .await
-            .unwrap();
+        read_data(&mut reader, &wire0).await;
+        read_data(&mut reader, &wire1).await;
+        read_data(&mut reader, &wire2).await;
         assert_eq!(reader.recv_seq, 2);
 
-        // Reenviar seq=1 — 1 <= 2 → Replay { received: 1, last_seen: 2 }
         let err = reader
-            .read_frame(&mut std::io::Cursor::new(wire1))
+            .read_frame(&mut Cursor::new(wire1))
             .await
             .unwrap_err();
         assert!(

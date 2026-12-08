@@ -9,13 +9,19 @@
  *
  *   - len     = ciphertext.length + 16 (tag is included in the count)
  *   - seq     = monotonically increasing BigInt counter
- *   - nonce   = deterministic: seq padded to 12B (EC-7)
- *               layout: [0x00 0x00 0x00 0x00][seq as 8B BE]
- *   - AAD     = seq as 8B BE (authenticated but not encrypted)
+ *   - nonce   = deterministic (EC-7): [seq as 8B BE][epoch as 4B BE]
+ *   - AAD     = 0x01 || seq as 8B BE (frame type and seq authenticated, not encrypted)
  *
  * KEY_ROTATE frame layout (61 bytes total):
  *   [0x02][12B GCM nonce][32B encrypted rotation nonce][16B GCM tag]
- *   - AAD = key_rotate_recv_seq as 8B BE
+ *   - AAD = 0x02 || key_rotate_recv_seq as 8B BE
+ *
+ * Key schedule (matches channel.rs): the handshake session key is never used
+ * directly. Two traffic keys are derived with HKDF-SHA256 expand (session key
+ * as PRK): "latticeshield-v1-traffic-c2s" (browser to bridge) and
+ * "latticeshield-v1-traffic-s2c" (bridge to browser). The browser is the
+ * client: it sends with c2s and receives with s2c. KEY_ROTATE ratchets each
+ * direction separately and increments the epoch carried in nonce bytes 8..12.
  */
 
 import { FRAME_DATA, FRAME_KEY_ROTATE, KEY_ROTATE_FRAME_LEN } from "./types";
@@ -28,44 +34,83 @@ export const MAX_U64 = (1n << 64n) - 1n;
 // ── Session key type ──────────────────────────────────────────────────────────
 
 /**
- * A session key pair: one AES-GCM key for encrypt/decrypt, and a companion
- * HKDF key imported from the same raw bytes for key derivation during rotation.
+ * One traffic direction: an AES-GCM key for encrypt/decrypt and a companion
+ * HKDF key imported from the same raw bytes for the rotation ratchet.
  *
- * Web Crypto requires the baseKey for HKDF.deriveKey to have algorithm.name
- * === 'HKDF'. Since an AES-GCM CryptoKey cannot be used as HKDF base material,
- * we import the same 32 raw bytes twice — once as AES-GCM, once as HKDF.
- * Both are non-extractable (EC-2). The raw bytes are zeroized after import.
+ * Web Crypto requires the baseKey for HKDF to have algorithm.name === 'HKDF',
+ * so the same 32 raw bytes are imported twice. Both are non-extractable (EC-2)
+ * and the raw bytes are zeroized after import.
  */
-export interface SessionKey {
-  /** AES-256-GCM key for encodeFrame / decodeFrame. Non-extractable. */
+export interface DirectionKey {
+  /** AES-256-GCM key. Non-extractable. */
   aes: CryptoKey;
-  /**
-   * HKDF base key for key derivation during KEY_ROTATE. Non-extractable.
-   * Algorithm: HKDF. keyUsages: ['deriveKey'].
-   */
+  /** HKDF base key for the KEY_ROTATE ratchet. Non-extractable. */
   hkdf: CryptoKey;
+}
+
+/** Side of the connection. The browser SDK is always the client. */
+export type ChannelRole = "client" | "server";
+
+/** Per-direction traffic keys plus the current key epoch. */
+export interface SessionKey {
+  role: ChannelRole;
+  /** Key for frames this side sends (c2s for the client). */
+  send: DirectionKey;
+  /** Key for frames this side receives (s2c for the client). */
+  recv: DirectionKey;
+  /** Key epoch: 0 at session start, +1 on every KEY_ROTATE. Nonce bytes 8..12. */
+  epoch: number;
+}
+
+const TRAFFIC_INFO_C2S = "latticeshield-v1-traffic-c2s";
+const TRAFFIC_INFO_S2C = "latticeshield-v1-traffic-s2c";
+const ROTATION_INFO_C2S = "latticeshield-v1-key-rotation-c2s";
+const ROTATION_INFO_S2C = "latticeshield-v1-key-rotation-s2c";
+
+/** Imports 32 raw bytes as a DirectionKey and zeroizes them. */
+async function importDirectionKey(raw: Uint8Array): Promise<DirectionKey> {
+  const [aes, hkdf] = await Promise.all([
+    crypto.subtle.importKey(
+      "raw",
+      raw as Uint8Array<ArrayBuffer>,
+      { name: "AES-GCM", length: 256 },
+      false, // non-extractable (EC-2)
+      ["encrypt", "decrypt"],
+    ),
+    crypto.subtle.importKey(
+      "raw",
+      raw as Uint8Array<ArrayBuffer>,
+      { name: "HKDF" },
+      false, // non-extractable (EC-2)
+      ["deriveKey", "deriveBits"],
+    ),
+  ]);
+  raw.fill(0);
+  return { aes, hkdf };
 }
 
 // ── Nonce helpers ─────────────────────────────────────────────────────────────
 
 /**
- * Derives a deterministic 12-byte AES-GCM nonce from a u64 sequence number.
+ * Derives the deterministic 12-byte AES-GCM nonce for a DATA frame.
  *
- * Layout: [seq as 8B big-endian (bytes 0-7)][0x00 0x00 0x00 0x00 (epoch=0, bytes 8-11)]
+ * Layout: [seq as 8B big-endian (bytes 0-7)][epoch as 4B big-endian (bytes 8-11)]
  *
  * Matches the Rust EncryptedChannel wire format: nonce[0..8] = seq_be, nonce[8..12] = epoch_be.
- * epoch is always 0 on session start; the JS SDK does not track epoch across KEY_ROTATE.
  * This matches EC-7 (deterministic nonce derived from seq) and avoids the
  * birthday problem that random nonces would introduce with AES-GCM.
  */
-export function seqToNonce(seq: bigint): Uint8Array {
+export function seqToNonce(seq: bigint, epoch: number): Uint8Array {
   if (seq < 0n || seq > MAX_U64) {
     throw new RangeError(`seq out of u64 range: ${seq}`);
   }
+  if (!Number.isInteger(epoch) || epoch < 0 || epoch > 0xffffffff) {
+    throw new RangeError(`epoch out of u32 range: ${epoch}`);
+  }
   const nonce = new Uint8Array(12);
   const view = new DataView(nonce.buffer);
-  // Bytes 0-7: seq as 8B big-endian (matches Rust nonce layout)
   view.setBigUint64(0, seq, false);
+  view.setUint32(8, epoch, false);
   return nonce;
 }
 
@@ -82,14 +127,26 @@ export function seqToAad(seq: bigint): Uint8Array {
   return aad;
 }
 
+/**
+ * GCM associated data for a frame: the frame type byte followed by the counter
+ * (DATA seq or KEY_ROTATE counter) as 8B BE. Binding the type stops a DATA frame
+ * being accepted as KEY_ROTATE or the reverse. Matches Rust `frame_aad`.
+ */
+export function frameAad(frameType: number, counter: bigint): Uint8Array {
+  const aad = new Uint8Array(9);
+  aad[0] = frameType;
+  aad.set(seqToAad(counter), 1);
+  return aad;
+}
+
 // ── DATA frame encode ─────────────────────────────────────────────────────────
 
 /**
- * Encrypts `plaintext` with AES-256-GCM and encodes it as a v3 DATA frame.
+ * Encrypts `plaintext` under the send key and encodes it as a v3 DATA frame.
  *
  * The caller is responsible for incrementing `send_seq` after each call.
  *
- * @param key       SessionKey (uses key.aes for encryption)
+ * @param key       SessionKey (uses key.send.aes and key.epoch)
  * @param seq       Current send sequence number (BigInt)
  * @param plaintext Plaintext bytes to encrypt
  * @returns Full wire frame: [0x01][4B len][8B seq][12B nonce][ct+16B tag]
@@ -99,8 +156,8 @@ export async function encodeFrame(
   seq: bigint,
   plaintext: Uint8Array,
 ): Promise<Uint8Array> {
-  const nonce = seqToNonce(seq);
-  const aad = seqToAad(seq);
+  const nonce = seqToNonce(seq, key.epoch);
+  const aad = frameAad(FRAME_DATA, seq);
 
   // AES-256-GCM: returns ciphertext || 16B tag as a single buffer
   // Cast to Uint8Array<ArrayBuffer> — crypto.subtle expects ArrayBuffer-backed views
@@ -112,7 +169,7 @@ export async function encodeFrame(
         additionalData: aad as Uint8Array<ArrayBuffer>,
         tagLength: 128,
       },
-      key.aes,
+      key.send.aes,
       plaintext as Uint8Array<ArrayBuffer>,
     ),
   );
@@ -151,8 +208,9 @@ export async function encodeFrame(
  *   - Tag byte is 0x01
  *   - Frame is large enough to contain the declared payload
  *   - seq > recv_seq (replay protection — throws on violation)
+ *   - the carried nonce equals seqToNonce(seq, key.epoch)
  *
- * @param key       SessionKey (uses key.aes for decryption)
+ * @param key       SessionKey (uses key.recv.aes and key.epoch)
  * @param buf       Raw wire bytes (exactly one frame)
  * @param recvSeq   Current recv_seq counter value
  * @param recvInitialized  Whether any frame has been received yet (false = bootstrap)
@@ -204,8 +262,8 @@ export async function decodeFrame(
     );
   }
 
-  // Verify nonce matches deterministic derivation (EC-7)
-  const expectedNonce = seqToNonce(seq);
+  // Verify nonce matches deterministic derivation (EC-7), including the epoch
+  const expectedNonce = seqToNonce(seq, key.epoch);
   for (let i = 0; i < 12; i++) {
     if (nonce[i] !== expectedNonce[i]) {
       throw new Error(
@@ -214,7 +272,7 @@ export async function decodeFrame(
     }
   }
 
-  const aad = seqToAad(seq);
+  const aad = frameAad(FRAME_DATA, seq);
 
   const plaintext = new Uint8Array(
     await crypto.subtle.decrypt(
@@ -224,7 +282,7 @@ export async function decodeFrame(
         additionalData: aad as Uint8Array<ArrayBuffer>,
         tagLength: 128,
       },
-      key.aes,
+      key.recv.aes,
       ctWithTag as Uint8Array<ArrayBuffer>,
     ),
   );
@@ -267,30 +325,65 @@ export function parseKeyRotateFrame(buf: Uint8Array): {
 
 // ── KEY_ROTATE processing ─────────────────────────────────────────────────────
 
+/** `next = HKDF-SHA256(ikm = current, salt = rotationNonce, info)`. */
+async function ratchet(
+  current: DirectionKey,
+  rotationNonce: Uint8Array,
+  info: string,
+): Promise<DirectionKey> {
+  const raw = new Uint8Array(
+    await crypto.subtle.deriveBits(
+      {
+        name: "HKDF",
+        hash: "SHA-256",
+        salt: rotationNonce as Uint8Array<ArrayBuffer>,
+        info: new TextEncoder().encode(info) as Uint8Array<ArrayBuffer>,
+      },
+      current.hkdf,
+      256,
+    ),
+  );
+  return importDirectionKey(raw); // zeroizes raw
+}
+
 /**
- * Processes a KEY_ROTATE frame: decrypts the rotation nonce, then derives
- * the new session key via HKDF-SHA256.
- *
- * AAD = key_rotate_recv_seq as 8B BE (EC-8 compliance).
- *
- * HKDF parameters match Rust channel.rs rotate_key() exactly:
- *   Hkdf::<Sha256>::new(Some(rotation_nonce), self.key_bytes.as_ref())
- *   i.e. IKM = current_key_bytes, salt = rotation_nonce (32B)
- *        info = "latticeshield-v1-key-rotation"
- *
- * Web Crypto requires the HKDF base key to have algorithm.name === 'HKDF'.
- * We use currentKey.hkdf (imported from the same raw bytes as currentKey.aes
- * at session init) as base material — the raw bytes are never exposed (EC-2).
+ * Ratchets both direction keys and increments the epoch. Matches Rust
+ * EncryptedChannel::rotate_key():
+ *   next_c2s = HKDF(ikm=c2s, salt=rotation_nonce, info="latticeshield-v1-key-rotation-c2s")
+ *   next_s2c = HKDF(ikm=s2c, salt=rotation_nonce, info="latticeshield-v1-key-rotation-s2c")
+ */
+export async function rotateSessionKey(
+  key: SessionKey,
+  rotationNonce: Uint8Array,
+): Promise<SessionKey> {
+  if (rotationNonce.length !== 32) {
+    throw new Error(`rotation nonce must be 32 bytes, got ${rotationNonce.length}`);
+  }
+  const [sendInfo, recvInfo] =
+    key.role === "client"
+      ? [ROTATION_INFO_C2S, ROTATION_INFO_S2C]
+      : [ROTATION_INFO_S2C, ROTATION_INFO_C2S];
+  const [send, recv] = await Promise.all([
+    ratchet(key.send, rotationNonce, sendInfo),
+    ratchet(key.recv, rotationNonce, recvInfo),
+  ]);
+  return { role: key.role, send, recv, epoch: (key.epoch + 1) >>> 0 };
+}
+
+/**
+ * Processes a KEY_ROTATE frame: decrypts the rotation nonce under the receive
+ * key (AAD = 0x02 || key_rotate_recv_seq as 8B BE, EC-8), then ratchets both direction
+ * keys and increments the epoch (see rotateSessionKey).
  *
  * After this function returns the new SessionKey, the caller MUST:
  *   - Replace the session key reference
  *   - Reset send_seq = 0n, recv_seq = 0n, recv_initialized = false
  *   - Increment key_rotate_recv_seq
  *
- * @param currentKey        Current SessionKey (uses currentKey.aes to decrypt, currentKey.hkdf for derivation)
+ * @param currentKey        Current SessionKey
  * @param frame             Raw KEY_ROTATE frame bytes (61B)
  * @param keyRotateRecvSeq  Current key_rotate_recv_seq counter
- * @returns New SessionKey
+ * @returns New SessionKey (epoch + 1)
  */
 export async function processKeyRotate(
   currentKey: SessionKey,
@@ -299,10 +392,8 @@ export async function processKeyRotate(
 ): Promise<SessionKey> {
   const { nonce, ciphertextWithTag } = parseKeyRotateFrame(frame);
 
-  // AAD = key_rotate_recv_seq as 8B BE
-  const aad = seqToAad(keyRotateRecvSeq);
+  const aad = frameAad(FRAME_KEY_ROTATE, keyRotateRecvSeq);
 
-  // Decrypt the rotation nonce with the current AES-GCM session key
   const rotationNonceBytes = new Uint8Array(
     await crypto.subtle.decrypt(
       {
@@ -311,111 +402,71 @@ export async function processKeyRotate(
         additionalData: aad as Uint8Array<ArrayBuffer>,
         tagLength: 128,
       },
-      currentKey.aes,
+      currentKey.recv.aes,
       ciphertextWithTag as Uint8Array<ArrayBuffer>,
     ),
   );
 
-  if (rotationNonceBytes.length !== 32) {
-    throw new Error(
-      `rotation nonce must be 32 bytes, got ${rotationNonceBytes.length}`,
-    );
+  try {
+    return await rotateSessionKey(currentKey, rotationNonceBytes);
+  } finally {
+    rotationNonceBytes.fill(0);
   }
-
-  // Derive new AES-256-GCM key via HKDF-SHA256.
-  //
-  // Matches Rust rotate_key() exactly:
-  //   HKDF(ikm=current_key_bytes, salt=rotation_nonce, info="latticeshield-v1-key-rotation")
-  //
-  // currentKey.hkdf is a non-extractable CryptoKey with algorithm.name='HKDF'
-  // imported from the same raw bytes as currentKey.aes — this lets Web Crypto
-  // use the session key as HKDF IKM without ever exposing the raw bytes (EC-2).
-  const info = new TextEncoder().encode("latticeshield-v1-key-rotation");
-  const newAesKey = await crypto.subtle.deriveKey(
-    {
-      name: "HKDF",
-      hash: "SHA-256",
-      salt: rotationNonceBytes as Uint8Array<ArrayBuffer>,
-      info: info as Uint8Array<ArrayBuffer>,
-    },
-    currentKey.hkdf,
-    { name: "AES-GCM", length: 256 },
-    false, // non-extractable (EC-2)
-    ["encrypt", "decrypt"],
-  );
-
-  // Derive the companion HKDF key for the new session key (needed for future rotations).
-  // We derive 32B of HKDF output as raw bytes, then immediately import as HKDF key.
-  // This mirrors the raw bytes that would have been the new AES key material.
-  const newKeyRaw = new Uint8Array(
-    await crypto.subtle.deriveBits(
-      {
-        name: "HKDF",
-        hash: "SHA-256",
-        salt: rotationNonceBytes as Uint8Array<ArrayBuffer>,
-        info: info as Uint8Array<ArrayBuffer>,
-      },
-      currentKey.hkdf,
-      256, // 32 bytes
-    ),
-  );
-
-  const newHkdfKey = await crypto.subtle.importKey(
-    "raw",
-    newKeyRaw as Uint8Array<ArrayBuffer>,
-    { name: "HKDF" },
-    false, // non-extractable (EC-2)
-    ["deriveKey", "deriveBits"],
-  );
-
-  // Zeroize derived raw bytes and rotation nonce
-  newKeyRaw.fill(0);
-  rotationNonceBytes.fill(0);
-
-  return { aes: newAesKey, hkdf: newHkdfKey };
 }
 
 // ── Session key import ────────────────────────────────────────────────────────
 
+/** HKDF-SHA256 expand to 32 bytes: T(1) = HMAC(PRK, info || 0x01). */
+async function hkdfExpand32(prk: CryptoKey, info: string): Promise<Uint8Array> {
+  const label = new TextEncoder().encode(info);
+  const msg = new Uint8Array(label.length + 1);
+  msg.set(label);
+  msg[label.length] = 0x01;
+  return new Uint8Array(
+    await crypto.subtle.sign("HMAC", prk, msg as Uint8Array<ArrayBuffer>),
+  );
+}
+
 /**
- * Imports raw session key bytes as a non-extractable SessionKey pair.
+ * Derives the two traffic keys from the raw session key and imports them as a
+ * non-extractable SessionKey for `role` (default: client, the browser side).
  *
- * Imports the same 32 bytes twice:
- *   - As AES-256-GCM (for encrypt/decrypt in encodeFrame/decodeFrame)
- *   - As HKDF base key (for key derivation in processKeyRotate)
+ * c2s = HKDF-SHA256-Expand(PRK = session key, info = "latticeshield-v1-traffic-c2s", 32)
+ * s2c = HKDF-SHA256-Expand(PRK = session key, info = "latticeshield-v1-traffic-s2c", 32)
  *
- * Both keys are non-extractable (EC-2). The input buffer is zeroized
- * immediately after import (EC-3).
+ * The input buffer and the derived raw keys are zeroized after import (EC-3).
  *
  * @param keyBytes  32-byte session key from WASM handshake
- * @returns Non-extractable SessionKey
+ * @param role      Side this key schedule plays
  */
 export async function importSessionKey(
   keyBytes: Uint8Array,
+  role: ChannelRole = "client",
 ): Promise<SessionKey> {
   if (keyBytes.length !== 32) {
     throw new Error(`session key must be 32 bytes, got ${keyBytes.length}`);
   }
 
-  const [aes, hkdf] = await Promise.all([
-    crypto.subtle.importKey(
-      "raw",
-      keyBytes as Uint8Array<ArrayBuffer>,
-      { name: "AES-GCM", length: 256 },
-      false, // non-extractable (EC-2)
-      ["encrypt", "decrypt"],
-    ),
-    crypto.subtle.importKey(
-      "raw",
-      keyBytes as Uint8Array<ArrayBuffer>,
-      { name: "HKDF" },
-      false, // non-extractable (EC-2)
-      ["deriveKey", "deriveBits"],
-    ),
-  ]);
-
+  const prk = await crypto.subtle.importKey(
+    "raw",
+    keyBytes as Uint8Array<ArrayBuffer>,
+    { name: "HMAC", hash: "SHA-256" },
+    false, // non-extractable (EC-2)
+    ["sign"],
+  );
   // Zeroize the raw bytes immediately after import (EC-3)
   keyBytes.fill(0);
 
-  return { aes, hkdf };
+  const [c2sRaw, s2cRaw] = await Promise.all([
+    hkdfExpand32(prk, TRAFFIC_INFO_C2S),
+    hkdfExpand32(prk, TRAFFIC_INFO_S2C),
+  ]);
+  const [c2s, s2c] = await Promise.all([
+    importDirectionKey(c2sRaw),
+    importDirectionKey(s2cRaw),
+  ]);
+
+  return role === "client"
+    ? { role, send: c2s, recv: s2c, epoch: 0 }
+    : { role, send: s2c, recv: c2s, epoch: 0 };
 }

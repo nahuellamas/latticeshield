@@ -15,7 +15,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use latticeshield_crypto::{
-    generate_keypair, EncryptedChannel, FrameResult, ServerHandshake, CLIENT_RESPONSE_LEN,
+    generate_keypair, ChannelRole, EncryptedChannel, FrameResult, ServerHandshake,
+    CLIENT_RESPONSE_LEN,
 };
 
 use latticeshield_client::client_session;
@@ -97,7 +98,7 @@ async fn server_handshake(
         .complete_from_wire(&client_resp_buf)
         .expect("complete_from_wire");
 
-    EncryptedChannel::new(session_key.as_bytes(), 65536)
+    EncryptedChannel::new(session_key.as_bytes(), ChannelRole::Server, 65536)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

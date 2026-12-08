@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use latticeshield_crypto::{
-    channel::{EncryptedChannel, FrameResult},
+    channel::{ChannelRole, EncryptedChannel, FrameResult},
     handshake::{HandshakeError, ServerHandshake, SessionKey, CLIENT_RESPONSE_SIGNED_LEN},
 };
 use rand_core::OsRng;
@@ -134,7 +134,7 @@ async fn handle_admin_connection(
         Ok(Ok(key)) => key,
     };
 
-    let mut channel = EncryptedChannel::new(session_key.as_bytes(), 64 * 1024);
+    let mut channel = EncryptedChannel::new(session_key.as_bytes(), ChannelRole::Server, 64 * 1024);
 
     // Read one command frame
     let frame_bytes = match channel.read_frame(&mut stream).await {

@@ -10,8 +10,10 @@
 //!   - Trigger por bytes: max_bytes_per_key
 //!   - Trigger manual: watch::Receiver de rotate_tx (POST /rotate)
 //!
-//! En cada rotacion: se genera un nonce aleatorio de 32B, se envia KEY_ROTATE al
-//! cliente, y se deriva la nueva clave via HKDF-SHA256(current_key, nonce, info).
+//! On each rotation a random 32-byte nonce is generated and sent to the client in a
+//! KEY_ROTATE frame; both sides then ratchet each direction key separately:
+//! HKDF-SHA256(ikm = that direction's key, salt = nonce,
+//! info = "latticeshield-v1-key-rotation-c2s" / "-s2c").
 
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
@@ -33,7 +35,7 @@ use tracing::{debug, info, warn};
 use crate::config::ValidConfig;
 use crate::identity::{ClientVerifyingIdentity, ServerIdentity};
 use crate::metrics::{ActiveGuard, MetricsActiveGuard, MetricsState};
-use latticeshield_crypto::channel::{EncryptedChannel, FrameResult};
+use latticeshield_crypto::channel::{ChannelRole, EncryptedChannel, FrameResult};
 
 /// Estado compartido que se pasa a cada handler de sesion.
 pub struct SessionContext {
@@ -158,7 +160,11 @@ where
 
     let _guard = ActiveGuard::new();
     let _ms_guard = MetricsActiveGuard::new(&ctx.metrics_state);
-    let mut channel = EncryptedChannel::new(session_key.as_bytes(), config.max_frame_size);
+    let mut channel = EncryptedChannel::new(
+        session_key.as_bytes(),
+        ChannelRole::Server,
+        config.max_frame_size,
+    );
 
     // ── 3. Conexion al backend ───────────────────────────────────────────────
 
@@ -262,8 +268,9 @@ where
 
 /// Genera un nonce aleatorio, envia KEY_ROTATE al cliente y rota la clave local.
 ///
-/// Usa HKDF-SHA256(ikm=current_key, salt=nonce, info="latticeshield-v1-key-rotation").
-/// La clave anterior es zeroizada automaticamente por Zeroizing<T>.
+/// Each direction key is ratcheted separately with HKDF-SHA256(ikm = that direction's
+/// key, salt = nonce, info = "latticeshield-v1-key-rotation-c2s" / "-s2c").
+/// The previous keys are zeroized automatically by Zeroizing<T>.
 async fn do_rotate(
     channel: &mut EncryptedChannel,
     writer: &mut (impl AsyncWrite + Unpin),
