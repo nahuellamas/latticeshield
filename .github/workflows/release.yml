@@ -27,11 +27,11 @@ jobs:
             cross: true
             sha256_cmd: sha256sum
           - target: x86_64-apple-darwin
-            runner: macos-14
+            runner: macos-15
             cross: false
             sha256_cmd: shasum -a 256
           - target: aarch64-apple-darwin
-            runner: macos-14
+            runner: macos-15
             cross: false
             sha256_cmd: shasum -a 256
 
