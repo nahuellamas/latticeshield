@@ -25,6 +25,19 @@
 //! the previous keys. Both DATA counters (send_seq, recv_seq) reset to 0 in rotate_key().
 //! The KEY_ROTATE counters (key_rotate_send_seq, key_rotate_recv_seq) persist across
 //! rotations to prevent cross-epoch replay.
+//!
+//! Protocol v2 ([`EncryptedChannel::new_v2`]): the two traffic keys come from the v2
+//! key schedule (`handshake_v2::Session::into_traffic_keys`) and are used as they are.
+//! Rotation uses the suite hash (HKDF-SHA256 for 0x0001, HKDF-SHA384 for 0x0002) with
+//! `info = "latticeshield-v2 key rotation c2s" (or "s2c") || suite_id (u16 BE)`; the
+//! record format, nonces, AAD, counters and rotation trigger are the ones above. A v1
+//! and a v2 channel never share keys, so they never read each other's frames.
+//!
+//! Rule for the transport: after a v2 handshake without client authentication the
+//! server has no proof yet that the client holds the session keys (a tampered M1 still
+//! yields a server session). The first client record that authenticates under the
+//! c2s key is that proof; a server must not act on the session (route traffic, log
+//! the client as connected, send application data) before it.
 
 use aes_gcm::{
     aead::{AeadInPlace, KeyInit},
@@ -33,9 +46,12 @@ use aes_gcm::{
 use anyhow::Context;
 use hkdf::Hkdf;
 use rand_core::{OsRng, RngCore};
-use sha2::Sha256;
+use sha2::{Sha256, Sha384};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
+
+use crate::schedule::TrafficKey;
+use crate::suite::{HashAlgorithm, SuiteId};
 
 const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
@@ -48,6 +64,9 @@ const TRAFFIC_INFO_C2S: &[u8] = b"latticeshield-v1-traffic-c2s";
 const TRAFFIC_INFO_S2C: &[u8] = b"latticeshield-v1-traffic-s2c";
 const ROTATION_INFO_C2S: &[u8] = b"latticeshield-v1-key-rotation-c2s";
 const ROTATION_INFO_S2C: &[u8] = b"latticeshield-v1-key-rotation-s2c";
+/// v2 rotation labels, followed in `info` by the suite id (u16 BE).
+const V2_ROTATION_INFO_C2S: &[u8] = b"latticeshield-v2 key rotation c2s";
+const V2_ROTATION_INFO_S2C: &[u8] = b"latticeshield-v2 key rotation s2c";
 
 /// Total wire size of a KEY_ROTATE frame:
 /// [0x02][12B GCM nonce][32B encrypted rotation nonce + 16B GCM tag] = 61 bytes
@@ -75,11 +94,43 @@ pub fn traffic_keys(session_key: &[u8; 32]) -> (Zeroizing<[u8; 32]>, Zeroizing<[
     (c2s, s2c)
 }
 
-/// `next = HKDF-SHA256(ikm = current, salt = rotation nonce, info)`.
-fn ratchet(current: &[u8; 32], nonce: &[u8; 32], info: &[u8]) -> Zeroizing<[u8; 32]> {
-    let hkdf = Hkdf::<Sha256>::new(Some(nonce), current);
+/// How [`EncryptedChannel::rotate_key`] derives the next key of a direction.
+#[derive(Clone, Copy)]
+enum Ratchet {
+    /// HKDF-SHA256 with the v1 labels.
+    V1,
+    /// HKDF with the suite hash, v2 labels and the suite id.
+    V2(SuiteId),
+}
+
+/// `next = HKDF(ikm = current, salt = rotation nonce, info)` for direction c2s or s2c.
+fn ratchet(kind: Ratchet, current: &[u8; 32], nonce: &[u8; 32], c2s: bool) -> Zeroizing<[u8; 32]> {
     let mut next = Zeroizing::new([0u8; 32]);
-    hkdf.expand(info, next.as_mut()).expect("HKDF expand");
+    match kind {
+        Ratchet::V1 => {
+            let info = if c2s {
+                ROTATION_INFO_C2S
+            } else {
+                ROTATION_INFO_S2C
+            };
+            Hkdf::<Sha256>::new(Some(nonce), current).expand(info, next.as_mut())
+        }
+        Ratchet::V2(suite) => {
+            let label = if c2s {
+                V2_ROTATION_INFO_C2S
+            } else {
+                V2_ROTATION_INFO_S2C
+            };
+            let info: [&[u8]; 2] = [label, &suite.to_wire_bytes()];
+            match suite.params().hash {
+                HashAlgorithm::Sha256 => Hkdf::<Sha256>::new(Some(nonce), current)
+                    .expand_multi_info(&info, next.as_mut()),
+                HashAlgorithm::Sha384 => Hkdf::<Sha384>::new(Some(nonce), current)
+                    .expand_multi_info(&info, next.as_mut()),
+            }
+        }
+    }
+    .expect("HKDF expand");
     next
 }
 
@@ -126,6 +177,7 @@ pub enum FrameResult {
 
 pub struct EncryptedChannel {
     role: ChannelRole,
+    ratchet: Ratchet,
     send_cipher: Aes256Gcm,
     recv_cipher: Aes256Gcm,
     /// Current send-direction key bytes, needed for the HKDF ratchet in rotate_key().
@@ -152,12 +204,42 @@ impl EncryptedChannel {
     /// Builds the channel for `role` from the handshake session key.
     pub fn new(session_key: &[u8; 32], role: ChannelRole, max_frame_size: usize) -> Self {
         let (c2s, s2c) = traffic_keys(session_key);
+        Self::with_keys(role, Ratchet::V1, c2s, s2c, max_frame_size)
+    }
+
+    /// Builds the channel for `role` from the protocol v2 traffic keys of a session of
+    /// `suite` (`handshake_v2::Session::into_traffic_keys`); rotation uses the suite hash.
+    pub fn new_v2(
+        suite: SuiteId,
+        role: ChannelRole,
+        c2s: TrafficKey,
+        s2c: TrafficKey,
+        max_frame_size: usize,
+    ) -> Self {
+        let copy = |k: TrafficKey| Zeroizing::new(*k.as_bytes());
+        Self::with_keys(
+            role,
+            Ratchet::V2(suite),
+            copy(c2s),
+            copy(s2c),
+            max_frame_size,
+        )
+    }
+
+    fn with_keys(
+        role: ChannelRole,
+        ratchet: Ratchet,
+        c2s: Zeroizing<[u8; 32]>,
+        s2c: Zeroizing<[u8; 32]>,
+        max_frame_size: usize,
+    ) -> Self {
         let (send_key, recv_key) = match role {
             ChannelRole::Client => (c2s, s2c),
             ChannelRole::Server => (s2c, c2s),
         };
         Self {
             role,
+            ratchet,
             send_cipher: Aes256Gcm::new((&*send_key).into()),
             recv_cipher: Aes256Gcm::new((&*recv_key).into()),
             send_key,
@@ -360,15 +442,13 @@ impl EncryptedChannel {
     /// `next_c2s = HKDF-SHA256(ikm=c2s, salt=nonce, info="latticeshield-v1-key-rotation-c2s")`
     /// `next_s2c = HKDF-SHA256(ikm=s2c, salt=nonce, info="latticeshield-v1-key-rotation-s2c")`
     ///
+    /// A v2 channel uses the suite hash and the v2 labels instead (module docs).
     /// The superseded keys are zeroized when `send_key` / `recv_key` are replaced.
     /// DATA counters reset to 0 and the epoch increments; the KEY_ROTATE counters persist.
     pub fn rotate_key(&mut self, nonce: &[u8; 32]) {
-        let (send_info, recv_info) = match self.role {
-            ChannelRole::Client => (ROTATION_INFO_C2S, ROTATION_INFO_S2C),
-            ChannelRole::Server => (ROTATION_INFO_S2C, ROTATION_INFO_C2S),
-        };
-        let new_send = ratchet(&self.send_key, nonce, send_info);
-        let new_recv = ratchet(&self.recv_key, nonce, recv_info);
+        let send_c2s = self.role == ChannelRole::Client;
+        let new_send = ratchet(self.ratchet, &self.send_key, nonce, send_c2s);
+        let new_recv = ratchet(self.ratchet, &self.recv_key, nonce, !send_c2s);
 
         self.send_cipher = Aes256Gcm::new((&*new_send).into());
         self.recv_cipher = Aes256Gcm::new((&*new_recv).into());

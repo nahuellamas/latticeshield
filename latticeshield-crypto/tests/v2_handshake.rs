@@ -616,15 +616,20 @@ fn one_bit_flip_in_m2_and_m3_fails_on_the_detecting_side() {
                 0x01,
                 len_flip(&[&[3u8][..], &(body as u32).to_be_bytes()].concat()),
             ),
-            ("key id", HEADER_LEN, 0x01, ClientAuthenticationFailed),
             (
-                "key id",
+                "ciphertext over the key id",
+                HEADER_LEN,
+                0x01,
+                ClientAuthenticationFailed,
+            ),
+            (
+                "ciphertext over the key id",
                 HEADER_LEN + KEY_ID_LEN - 1,
                 0x80,
                 ClientAuthenticationFailed,
             ),
             (
-                "signature",
+                "ciphertext over the signature",
                 HEADER_LEN + KEY_ID_LEN + 2000,
                 0x40,
                 ClientAuthenticationFailed,
@@ -1086,8 +1091,13 @@ fn invalid_configurations_are_refused_at_construction() {
     use SignatureAlgorithm::{MlDsa65 as K65, MlDsa87 as K87};
     let k87 = |t| key(K87, t).verifying_key();
     let k65 = |t| key(K65, t).verifying_key();
+    let dummy = |a| {
+        SigningKey::from_seed(a, b"latticeshield-v2-dummy-client-vk")
+            .unwrap()
+            .verifying_key()
+    };
     type BadServer = (&'static str, Vec<SuiteId>, Option<Vec<VerifyingKey>>);
-    let bad_servers: [BadServer; 4] = [
+    let bad_servers: [BadServer; 6] = [
         ("no allowed suite", vec![], None),
         ("no allowed suite of the signing key", vec![S1], None),
         ("client auth with an empty list", vec![S2], Some(vec![])),
@@ -1095,6 +1105,16 @@ fn invalid_configurations_are_refused_at_construction() {
             "client auth with only other-algorithm keys",
             vec![S1, S2],
             Some(vec![k65(2)]),
+        ),
+        (
+            "accepted list with the dummy key",
+            vec![S2],
+            Some(vec![dummy(K87)]),
+        ),
+        (
+            "dummy key among other accepted keys",
+            vec![S1, S2],
+            Some(vec![k87(2), dummy(K87), k65(3)]),
         ),
     ];
     for (case, suites, keys) in bad_servers {
