@@ -16,6 +16,13 @@ This is the security engine of LatticeShield — like the lock-and-key mechanism
 
 latticeshield-crypto is the foundation that all other crates depend on. latticeshield-bridge (the server gateway) and latticeshield-client (the user-side agent) both import this crate to perform handshakes (that means: the initial negotiation where two parties agree on how to encrypt the conversation), verify identities, and encrypt traffic. It has no network code of its own — it is a pure math library that the other crates call into.
 
+## Protocol v2 Building Blocks (Not Yet in Use)
+
+Two new modules prepare the next version of the handshake. Nothing in the bridge, the client or the current protocol calls them yet.
+
+- `suite` is the list of supported cipher suites, meaning the fixed combinations of algorithms both sides agree to use: `0x0001` (X25519 + ML-KEM-768, ML-DSA-65, SHA-256) and `0x0002` (P-384 + ML-KEM-1024, ML-DSA-87, SHA-384, the default). It is the single table every key, ciphertext and signature size comes from.
+- `kex` (key exchange) creates the temporary keys for one suite and derives the two shared secrets, one classical (X25519 or P-384) and one post-quantum (ML-KEM). It rejects malformed or weak keys from the other side before using them.
+
 ## What Changed in This Release
 
 - Every digital signature the bridge produces now carries a label that says "this signature belongs to LatticeShield version 1." This is called domain separation — it means a signature made by LatticeShield cannot be mistaken for, or accepted by, a different system that happens to use the same type of signature math with no label. Before this change the label was empty, which left a gap where signatures from different systems or products could theoretically be confused. The label is `latticeshield-v1`. This is a breaking change — bridges and clients must be upgraded together (version 0.3.0).

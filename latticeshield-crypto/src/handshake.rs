@@ -57,7 +57,7 @@ pub const CLIENT_RESPONSE_SIGNED_LEN: usize = CLIENT_RESPONSE_LEN + SIGNATURE_LE
 /// Lets ml-kem (rand_core 0.10) draw randomness from the caller's rand_core 0.6
 /// CSPRNG. It only forwards bytes and adds no state: every byte comes straight
 /// from the wrapped RNG, in the order requested.
-struct ForwardRng<'a, R: CryptoRngCore + ?Sized>(&'a mut R);
+pub(crate) struct ForwardRng<'a, R: CryptoRngCore + ?Sized>(pub(crate) &'a mut R);
 
 impl<R: CryptoRngCore + ?Sized> rand_core_10::TryRng for ForwardRng<'_, R> {
     type Error = core::convert::Infallible;
