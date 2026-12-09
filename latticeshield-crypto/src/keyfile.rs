@@ -1,17 +1,18 @@
 //! Protocol v2 key file format (L21) and SHA-384 verifying-key fingerprint.
 //!
-//! Layout: `magic "LSK2" (4 B) | kind u8 | algorithm id u8 | raw key bytes`.
+//! Layout: `magic "LSK2" (4 B) | kind u8 | algorithm id u8 | body`.
 //! Kinds: `0x01` signing key, `0x02` verifying key. Algorithm ids: `0x01`
-//! ML-DSA-65, `0x02` ML-DSA-87. Headerless (v1) files are rejected; the v1
+//! ML-DSA-65, `0x02` ML-DSA-87. The body of a signing-key file is the 32-byte
+//! FIPS 204 key generation seed (both algorithms); the signing key is expanded
+//! from it on load, so every accepted file gives a consistent key pair. The body
+//! of a verifying-key file is the encoded verifying key. Headerless (v1) files are rejected; the v1
 //! functions in `signing` are unchanged.
 
 use sha2::{Digest, Sha384};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::sig::{
-    check_key_pair, signing_key_len, verifying_key_len, SigError, SigningKey, VerifyingKey,
-};
+use crate::sig::{verifying_key_len, SigningKey, VerifyingKey, SEED_LEN};
 use crate::suite::SignatureAlgorithm;
 
 pub const MAGIC: [u8; 4] = *b"LSK2";
@@ -93,7 +94,7 @@ fn parse(bytes: &[u8], expected: KeyKind) -> Result<(SignatureAlgorithm, &[u8]),
         return Err(KeyFileError::WrongKind { expected, found });
     }
     let len = match expected {
-        KeyKind::Signing => signing_key_len(alg),
+        KeyKind::Signing => SEED_LEN,
         KeyKind::Verifying => verifying_key_len(alg),
     };
     if body.len() != len {
@@ -102,18 +103,22 @@ fn parse(bytes: &[u8], expected: KeyKind) -> Result<(SignatureAlgorithm, &[u8]),
     Ok((alg, body))
 }
 
+/// The returned signing-key file holds the secret seed; it is a
+/// `Zeroizing<Vec<u8>>`, wiped when dropped (copies the caller makes are not).
 pub fn encode_signing_key(key: &SigningKey) -> Zeroizing<Vec<u8>> {
-    Zeroizing::new(encode(KeyKind::Signing, key.algorithm(), key.as_bytes()))
+    Zeroizing::new(encode(KeyKind::Signing, key.algorithm(), key.seed()))
 }
 
 pub fn encode_verifying_key(key: &VerifyingKey) -> Vec<u8> {
     encode(KeyKind::Verifying, key.algorithm(), key.as_bytes())
 }
 
+/// `bytes` holds the secret seed; the caller must wipe that buffer after use
+/// (the returned key keeps its own zeroized copy).
 pub fn decode_signing_key(bytes: &[u8]) -> Result<SigningKey, KeyFileError> {
     let (alg, body) = parse(bytes, KeyKind::Signing)?;
     // `parse` checked the length; a divergence still reports the body length.
-    SigningKey::from_bytes(alg, body).map_err(|_| body_length_error(signing_key_len(alg), body))
+    SigningKey::from_seed(alg, body).map_err(|_| body_length_error(SEED_LEN, body))
 }
 
 pub fn decode_verifying_key(bytes: &[u8]) -> Result<VerifyingKey, KeyFileError> {
@@ -121,18 +126,21 @@ pub fn decode_verifying_key(bytes: &[u8]) -> Result<VerifyingKey, KeyFileError> 
     VerifyingKey::from_bytes(alg, body).map_err(|_| body_length_error(verifying_key_len(alg), body))
 }
 
-/// Decodes a signing-key file and its verifying-key file and runs
-/// [`check_key_pair`], so a loaded pair is always consistent.
+/// Decodes a signing-key file and its verifying-key file and checks that the
+/// verifying key derived from the seed equals the one in the file, byte for byte.
+/// `signing` holds the secret seed; the caller must wipe that buffer after use.
 pub fn decode_key_pair(
     signing: &[u8],
     verifying: &[u8],
 ) -> Result<(SigningKey, VerifyingKey), KeyFileError> {
     let sk = decode_signing_key(signing)?;
     let vk = decode_verifying_key(verifying)?;
-    check_key_pair(&sk, &vk).map_err(|e| match e {
-        SigError::AlgorithmMismatch => KeyFileError::AlgorithmMismatch,
-        _ => KeyFileError::KeyPairMismatch,
-    })?;
+    if sk.algorithm() != vk.algorithm() {
+        return Err(KeyFileError::AlgorithmMismatch);
+    }
+    if sk.verifying_key() != vk {
+        return Err(KeyFileError::KeyPairMismatch);
+    }
     Ok((sk, vk))
 }
 

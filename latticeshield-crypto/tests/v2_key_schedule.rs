@@ -334,3 +334,46 @@ fn kex_then_schedule_gives_equal_keys_on_both_sides() {
         assert_eq!(c.confirmation().verify(&th, &mac), Ok(()));
     }
 }
+
+#[test]
+fn confirmation_mac_rejects_every_bit_flip_truncation_and_extension() {
+    // Regression pins from the T4.1c verification (existing behaviour).
+    let fail = Err(ScheduleError::ConfirmationFailed);
+    for v in Vector::all() {
+        let inp = Inputs::from(&v);
+        let ks = inp.derive().unwrap();
+        let ck = ks.confirmation();
+        let mac = ck.mac(&inp.th).unwrap();
+        for bit in 0..mac.len() * 8 {
+            let mut bad = mac.clone();
+            bad[bit / 8] ^= 1 << (bit % 8);
+            assert_eq!(ck.verify(&inp.th, &bad), fail, "bit {bit}");
+        }
+        for n in 0..mac.len() {
+            assert_eq!(ck.verify(&inp.th, &mac[..n]), fail, "length {n}");
+        }
+        for extra in [&[0u8][..], &[0xff], &mac[..]] {
+            let longer = [&mac[..], extra].concat();
+            assert_eq!(ck.verify(&inp.th, &longer), fail, "+{}", extra.len());
+        }
+        assert_eq!(ck.verify(&inp.th, &mac), Ok(()));
+    }
+}
+
+#[test]
+fn confirmation_mac_of_the_other_suite_is_rejected() {
+    // Regression pin: each suite's key rejects the other suite's MAC, whole or cut to length.
+    let fail = Err(ScheduleError::ConfirmationFailed);
+    let vs = Vector::all();
+    let (a, b) = (Inputs::from(&vs[0]), Inputs::from(&vs[1]));
+    let (ka, kb) = (a.derive().unwrap(), b.derive().unwrap());
+    let mac_a = ka.confirmation().mac(&a.th).unwrap();
+    let mac_b = kb.confirmation().mac(&b.th).unwrap();
+    assert_eq!(ka.confirmation().verify(&a.th, &mac_b), fail);
+    assert_eq!(ka.confirmation().verify(&a.th, &mac_b[..mac_a.len()]), fail);
+    let padded = [&mac_a[..], &[0u8; 16][..]].concat();
+    assert_eq!(kb.confirmation().verify(&b.th, &mac_a), fail);
+    assert_eq!(kb.confirmation().verify(&b.th, &padded), fail);
+    // Same transcript bytes, other suite: SHA-384 th cut to 32 bytes under suite 1.
+    assert_eq!(ka.confirmation().verify(&b.th[..32], &mac_b[..32]), fail);
+}
