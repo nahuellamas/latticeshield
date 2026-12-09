@@ -9,6 +9,10 @@ All notable changes to LatticeShield will be documented in this file.
 - `latticeshield-crypto` gained the protocol v2 suite registry (`0x0001`
   X25519 + ML-KEM-768, `0x0002` P-384 + ML-KEM-1024) and its key exchange
   building blocks; they are not yet used by the protocol.
+- `latticeshield-crypto` gained v2 signatures (ML-DSA-65 and ML-DSA-87 with
+  per-role context strings) and the v2 key file format (header with magic,
+  kind and algorithm id; SHA-384 fingerprint); they are not yet used by the
+  protocol.
 
 ### Fixed
 

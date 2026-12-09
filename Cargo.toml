@@ -25,7 +25,7 @@ ml-kem       = { version = "0.3.5", features = ["zeroize"] }
 # Usando libcrux-ml-dsa como alternativa auditada hasta que RustCrypto publique 0.1.0 stable.
 # 0.0.12 fixes libcrux-secrets RUSTSEC-2026-0212 and libcrux-sha3 RUSTSEC-2026-0207/0208.
 # 0.0.9 fija el bug de use_hint en el backend AVX2 (GHSA-fhvh-vw7h-9xf3). Usamos backend portable.
-libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65", "mldsa87"] }
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 # P-384 ECDH for v2 suite 0x0002 (uncompressed SEC1 keys, validated on parse).
 p384         = { version = "0.14", default-features = false, features = ["ecdh"] }

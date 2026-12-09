@@ -22,6 +22,8 @@ Two new modules prepare the next version of the handshake. Nothing in the bridge
 
 - `suite` is the list of supported cipher suites, meaning the fixed combinations of algorithms both sides agree to use: `0x0001` (X25519 + ML-KEM-768, ML-DSA-65, SHA-256) and `0x0002` (P-384 + ML-KEM-1024, ML-DSA-87, SHA-384, the default). It is the single table every key, ciphertext and signature size comes from.
 - `kex` (key exchange) creates the temporary keys for one suite and derives the two shared secrets, one classical (X25519 or P-384) and one post-quantum (ML-KEM). It rejects malformed or weak keys from the other side before using them.
+- `sig` signs and verifies with ML-DSA-65 or ML-DSA-87, the algorithm each suite requires. Every signature carries a label naming its role (server hello, client authentication, cloud command), so a signature made for one role is never accepted for another.
+- `keyfile` stores keys with a short header (`LSK2`, the key kind and the algorithm), so a key of the wrong kind or algorithm is refused with a clear error. Old key files without the header are refused with a message to regenerate them. A key's fingerprint is the SHA-384 hash of its key file.
 
 ## What Changed in This Release
 
