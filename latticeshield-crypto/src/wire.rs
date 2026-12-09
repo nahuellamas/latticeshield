@@ -7,7 +7,8 @@
 //!
 //! Integers are big-endian. Every message is one frame:
 //! `type u8 | length u32 | body`, with `length` the body length. Types:
-//! `0x01` ClientHello (M1), `0x02` ServerHello (M2), `0x03` ClientAuth (M3).
+//! `0x01` ClientHello (M1), `0x02` ServerHello (M2), `0x03` ClientAuth (M3),
+//! `0x04` Error.
 //! A header announcing more than [`MessageType::max_body_len`] is rejected
 //! before any body byte is read.
 //!
@@ -21,12 +22,17 @@
 //!   kem_ciphertext | client_auth_required u8 (0 or 1) | signature | confirmation_mac`.
 //!   The suite must be known; every field has its registry length.
 //! - M3 body: `signature` only, of the length of the suite chosen in M2.
+//! - Error body: `reason u8`, exactly one byte, no free text. Sent instead of the
+//!   next message on a fatal handshake error, then the connection closes. It is
+//!   not part of any transcript; unknown reason codes decode to
+//!   [`ErrorReason::Unknown`].
 //!
 //! Transcript: `th = H(M1 frame || M2 frame up to, not including, the signature)`
 //! over the received bytes, frame headers included, with the suite hash. The
 //! server signs `th` and the confirmation MAC is computed over `th`. The client
 //! authentication signature covers `H(M1 frame || full M2 frame)`, so it also
-//! binds the server signature and MAC.
+//! binds the server signature and MAC. Both hash functions check that their
+//! inputs are an M1 frame and an M2 frame (or its signed prefix) before hashing.
 //!
 //! Every accepted byte string has exactly one encoding: `encode` refuses a value
 //! whose bytes would not decode back to the same value.
@@ -46,6 +52,7 @@ pub enum MessageType {
     ClientHello,
     ServerHello,
     ClientAuth,
+    Error,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
@@ -89,6 +96,8 @@ pub enum WireError {
     NotCanonical,
     #[error("transcript input is {actual} bytes, expected {expected}")]
     TranscriptLength { expected: usize, actual: usize },
+    #[error("frame header announces {actual} body bytes, expected {expected}")]
+    FrameLength { expected: usize, actual: usize },
 }
 
 fn key_share_len(p: &SuiteParams) -> usize {
@@ -122,14 +131,20 @@ impl MessageType {
             MessageType::ClientHello => 0x01,
             MessageType::ServerHello => 0x02,
             MessageType::ClientAuth => 0x03,
+            MessageType::Error => 0x04,
         }
     }
 
     pub fn from_wire_id(id: u8) -> Result<Self, WireError> {
-        [Self::ClientHello, Self::ServerHello, Self::ClientAuth]
-            .into_iter()
-            .find(|t| t.wire_id() == id)
-            .ok_or(WireError::UnknownMessageType(id))
+        [
+            Self::ClientHello,
+            Self::ServerHello,
+            Self::ClientAuth,
+            Self::Error,
+        ]
+        .into_iter()
+        .find(|t| t.wire_id() == id)
+        .ok_or(WireError::UnknownMessageType(id))
     }
 
     /// Largest legal body of this type over every known suite.
@@ -140,6 +155,7 @@ impl MessageType {
             }
             MessageType::ServerHello => max_over(server_hello_body_len),
             MessageType::ClientAuth => max_over(|p| p.signature_len),
+            MessageType::Error => 1,
         }
     }
 }
@@ -487,21 +503,114 @@ impl ClientAuth {
     }
 }
 
-/// Suite of an M2 frame prefix, read from its suite id field.
+/// Reason carried by an error frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorReason {
+    NoAcceptableSuite,
+    UnsupportedVersion,
+    MalformedMessage,
+    AuthenticationFailed,
+    ClientAuthRequired,
+    /// A code this build does not know (never a known code).
+    Unknown(u8),
+}
+
+impl ErrorReason {
+    const KNOWN: [ErrorReason; 5] = [
+        Self::NoAcceptableSuite,
+        Self::UnsupportedVersion,
+        Self::MalformedMessage,
+        Self::AuthenticationFailed,
+        Self::ClientAuthRequired,
+    ];
+
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::NoAcceptableSuite => 0x01,
+            Self::UnsupportedVersion => 0x02,
+            Self::MalformedMessage => 0x03,
+            Self::AuthenticationFailed => 0x04,
+            Self::ClientAuthRequired => 0x05,
+            Self::Unknown(c) => c,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Self {
+        Self::KNOWN
+            .into_iter()
+            .find(|r| r.code() == code)
+            .unwrap_or(Self::Unknown(code))
+    }
+}
+
+/// Error frame: `0x04 | length 1 | reason`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ErrorFrame {
+    pub reason: ErrorReason,
+}
+
+impl ErrorFrame {
+    pub fn decode(frame: &[u8]) -> Result<Self, WireError> {
+        Self::decode_body(frame_body(frame, MessageType::Error)?)
+    }
+
+    pub fn decode_body(body: &[u8]) -> Result<Self, WireError> {
+        let mut r = Reader(body);
+        let reason = ErrorReason::from_code(r.u8()?);
+        r.finish()?;
+        Ok(Self { reason })
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, WireError> {
+        let f = frame(MessageType::Error, vec![self.reason.code()])?;
+        canonical(self, f, Self::decode)
+    }
+}
+
+/// Checks that `m2` starts like an M2 frame (type, announced length, version,
+/// known suite) and returns the suite it claims.
 fn m2_suite(m2: &[u8]) -> Result<SuiteId, WireError> {
-    let id = m2
-        .get(HEADER_LEN + 1..HEADER_LEN + 3)
+    let head = m2
+        .first_chunk::<{ HEADER_LEN + 3 }>()
         .ok_or(WireError::Truncated)?;
-    let id = u16::from_be_bytes([id[0], id[1]]);
-    SuiteId::from_wire_id(id).map_err(|_| WireError::UnknownSuite(id))
+    let actual = MessageType::from_wire_id(head[0])?;
+    if actual != MessageType::ServerHello {
+        return Err(WireError::UnexpectedMessageType {
+            expected: MessageType::ServerHello,
+            actual,
+        });
+    }
+    if head[HEADER_LEN] != PROTOCOL_VERSION {
+        return Err(WireError::UnsupportedVersion(head[HEADER_LEN]));
+    }
+    let id = u16::from_be_bytes([head[HEADER_LEN + 1], head[HEADER_LEN + 2]]);
+    let suite = SuiteId::from_wire_id(id).map_err(|_| WireError::UnknownSuite(id))?;
+    let expected = server_hello_body_len(suite.params());
+    let announced = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+    if announced != expected {
+        return Err(WireError::FrameLength {
+            expected,
+            actual: announced,
+        });
+    }
+    Ok(suite)
 }
 
 fn hash_parts(suite: SuiteId, expected: usize, m1: &[u8], m2: &[u8]) -> Result<Vec<u8>, WireError> {
+    ClientHello::decode(m1)?;
     if m2.len() != expected {
         return Err(WireError::TranscriptLength {
             expected,
             actual: m2.len(),
         });
+    }
+    if expected == server_hello_signed_len(suite) {
+        match m2[expected - 1] {
+            0 | 1 => {}
+            v => return Err(WireError::InvalidFlag(v)),
+        }
+    } else {
+        ServerHello::decode(m2)?;
     }
     fn run<D: Digest>(m1: &[u8], m2: &[u8]) -> Vec<u8> {
         D::new()
@@ -516,8 +625,9 @@ fn hash_parts(suite: SuiteId, expected: usize, m1: &[u8], m2: &[u8]) -> Result<V
     })
 }
 
-/// `th = H(M1 frame || M2 frame up to the signature)`, over the bytes as
-/// received (already accepted by the decoders). The suite is read from M2.
+/// `th = H(M1 frame || M2 frame up to the signature)`, over the exact bytes sent
+/// or received. `m1_frame` must decode as a ClientHello and `m2_signed_part`
+/// must be an M2 prefix of the suite it names; anything else is an error.
 pub fn transcript_hash(m1_frame: &[u8], m2_signed_part: &[u8]) -> Result<Vec<u8>, WireError> {
     let suite = m2_suite(m2_signed_part)?;
     hash_parts(
@@ -529,6 +639,7 @@ pub fn transcript_hash(m1_frame: &[u8], m2_signed_part: &[u8]) -> Result<Vec<u8>
 }
 
 /// Input of the client authentication signature: `H(M1 frame || full M2 frame)`.
+/// Both frames must decode.
 pub fn client_auth_hash(m1_frame: &[u8], m2_frame: &[u8]) -> Result<Vec<u8>, WireError> {
     let suite = m2_suite(m2_frame)?;
     let len = HEADER_LEN + server_hello_body_len(suite.params());
