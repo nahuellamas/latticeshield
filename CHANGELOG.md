@@ -4,6 +4,20 @@ All notable changes to LatticeShield will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- `install.sh` checks authentication only for the host verification uses
+  (`gh auth status --hostname github.com`); a stale login on another host
+  (for example GitHub Enterprise) no longer skips a verification that works.
+- A `gh` that cannot be executed or does not identify itself as GitHub CLI
+  (`gh --version` must print `gh version ...`) now gets its own warning,
+  "gh is installed but could not be run", with the hint to reinstall `gh`,
+  instead of "does not support --source-ref"; it warns and continues, or
+  aborts under `LATTICESHIELD_REQUIRE_ATTESTATION=1`.
+- Clarification: `LATTICESHIELD_REQUIRE_ATTESTATION=1` aborts before any
+  release asset is downloaded; the latest-release lookup itself still happens
+  first.
+
 ## [0.4.0] - 2026-12-08
 
 > **Breaking changes**: the encrypted channel is not wire-compatible with

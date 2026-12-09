@@ -130,6 +130,18 @@ verify_checksum() {
     fi
 }
 
+# gh_on_path: a file named gh exists in PATH (command -v skips one that is
+# not executable).
+gh_on_path() {
+    gp_rest="${PATH}:"
+    while [ -n "${gp_rest}" ]; do
+        gp_dir="${gp_rest%%:*}"
+        gp_rest="${gp_rest#*:}"
+        [ -f "${gp_dir:-.}/gh" ] && return 0
+    done
+    return 1
+}
+
 # Decides, before any download, whether attestations are verified: sets
 # ATTEST to "verify" or "skip", or aborts.
 attestation_precheck() {
@@ -144,16 +156,22 @@ attestation_precheck() {
         warn "${tag} predates build provenance attestations (first attested release: v${MIN_ATTESTED_VERSION}); skipping attestation verification."
         return 0
     fi
-    # Attestation cannot be verified when gh is missing, lacks --source-ref, or
-    # is not authenticated: warn and continue on checksums, or abort before any
-    # download with LATTICESHIELD_REQUIRE_ATTESTATION=1.
-    if ! command -v gh >/dev/null 2>&1; then
+    # Attestation cannot be verified when gh is missing, cannot run, lacks
+    # --source-ref, or is not authenticated for github.com: warn and
+    # continue on checksums, or abort before any release asset is downloaded
+    # with LATTICESHIELD_REQUIRE_ATTESTATION=1.
+    if ! command -v gh >/dev/null 2>&1 && ! gh_on_path; then
         reason="GitHub CLI (gh) not found"
         fix="install gh (https://cli.github.com) and run 'gh auth login'"
+    elif ! command -v gh >/dev/null 2>&1 \
+        || ! gh_version=$(gh --version 2>/dev/null) \
+        || ! printf '%s\n' "${gh_version}" | grep -q '^gh version'; then
+        reason="gh is installed but could not be run"
+        fix="reinstall gh (https://cli.github.com)"
     elif ! gh attestation verify --help 2>/dev/null | grep -q -- '--source-ref'; then
         reason="The installed gh does not support --source-ref for 'gh attestation verify'"
         fix="update gh (https://cli.github.com)"
-    elif ! gh auth status >/dev/null 2>&1; then
+    elif ! gh auth status --hostname github.com >/dev/null 2>&1; then
         reason="gh is not authenticated"
         fix="run 'gh auth login'"
     else
