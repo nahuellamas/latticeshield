@@ -33,6 +33,12 @@ All notable changes to LatticeShield will be documented in this file.
   error frame, validated transcript hash inputs, the Python generators of the
   wire and key schedule vectors and shared handshake transcripts; they are
   not yet used by the protocol.
+- `latticeshield-crypto` gained the v2 record layer:
+  `EncryptedChannel::new_v2` builds a channel from the two v2 traffic keys,
+  with the v1 record format and key rotation using the suite hash and v2
+  labels, plus shared JSON vectors and their Python generator. A server
+  configuration that accepts the public dummy client key is refused. The v1
+  channel is unchanged; none of this is used by the protocol yet.
 
 ### Fixed
 

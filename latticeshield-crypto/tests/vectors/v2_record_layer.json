@@ -1,0 +1,116 @@
+{
+  "description": "Protocol v2 record layer vectors (T4.2c), shared by the Rust crate and the JS SDK. Traffic keys: those of v2_key_schedule.json. Record (DATA frame): 0x01 | len u32 BE (plaintext + 16) | seq u64 BE | nonce | AES-256-GCM ciphertext | 16-byte tag, nonce = seq u64 BE || epoch u32 BE, AAD = 0x01 || seq u64 BE. Rotation (epoch 0 to 1, both directions with the same rotation_nonce): next = HKDF-<suite hash>(ikm = current key, salt = rotation_nonce, info = rotation_info || suite_id u16 BE), 32 bytes.",
+  "method": "gen_v2_record_layer.py: HKDF with Python hashlib/hmac, AES-256-GCM with Node crypto; independent of the Rust code.",
+  "suites": [
+    {
+      "suite_id": "0001",
+      "hash": "SHA-256",
+      "traffic_key_c2s": "a6ce0aab8c4600abf04212a06944a5054b8a6ea0bdac543b63b24f3582a340fb",
+      "rotation_nonce": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+      "traffic_key_s2c": "a947fbf87ef1d9b21234879d98812dce6ed03f1bb5e5a8f070e6f27b849bbb82",
+      "rotation_info_c2s": "latticeshield-v2 key rotation c2s",
+      "rotated_key_c2s": "1136e058e6286af83740289438382503ad86a367ae33463ba8aa6b866c0cf5d5",
+      "rotation_info_s2c": "latticeshield-v2 key rotation s2c",
+      "rotated_key_s2c": "9804dfe70d54cc0adf9a90ec3de512edc4b0921b7549e178086ae302a6895a33",
+      "records": [
+        {
+          "dir": "c2s",
+          "epoch": 0,
+          "seq": 0,
+          "plaintext": "68656c6c6f",
+          "record": "01000000150000000000000000000000000000000000000000a80fc9964d648754eb70a417635648cadf19eb78d5"
+        },
+        {
+          "dir": "c2s",
+          "epoch": 0,
+          "seq": 1,
+          "plaintext": "616761696e",
+          "record": "01000000150000000000000001000000000000000100000000d20e45863836950acc67ec7789d72db12496de6c46"
+        },
+        {
+          "dir": "s2c",
+          "epoch": 0,
+          "seq": 0,
+          "plaintext": "77656c636f6d65",
+          "record": "0100000017000000000000000000000000000000000000000083b54894ceea8d039103e31a0af27ef1926107e744fb9e"
+        },
+        {
+          "dir": "s2c",
+          "epoch": 0,
+          "seq": 1,
+          "plaintext": "6f6b",
+          "record": "01000000120000000000000001000000000000000100000000bf8a03096fc934ef50adf769fdf344a5db2e"
+        },
+        {
+          "dir": "c2s",
+          "epoch": 1,
+          "seq": 0,
+          "plaintext": "726f7461746564",
+          "record": "010000001700000000000000000000000000000000000000018b53435851a49c72050ad19cab7363000306bfbd839f76"
+        },
+        {
+          "dir": "s2c",
+          "epoch": 1,
+          "seq": 0,
+          "plaintext": "726f746174656420746f6f",
+          "record": "010000001b00000000000000000000000000000000000000017f52fedd85d1eea36aba6d86bf399d13c35a6310c80a16a290a141"
+        }
+      ]
+    },
+    {
+      "suite_id": "0002",
+      "hash": "SHA-384",
+      "traffic_key_c2s": "93b1b722e7d1c8916fb8b24b7f00ccb91484d2b5d885711040e9ff1361a10614",
+      "rotation_nonce": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+      "traffic_key_s2c": "0eff00772f82e11047504f960d5c49b8c1c096720b1523f752647f82d95a6d8b",
+      "rotation_info_c2s": "latticeshield-v2 key rotation c2s",
+      "rotated_key_c2s": "f248585052e1c6450df6e4192151a8eeecde1aca577571c1ad1532024966f34a",
+      "rotation_info_s2c": "latticeshield-v2 key rotation s2c",
+      "rotated_key_s2c": "6d8c04b51ea4f8fd2a262a58b7640806d9a4452a4bfa5f5cb60b356c3a8f3024",
+      "records": [
+        {
+          "dir": "c2s",
+          "epoch": 0,
+          "seq": 0,
+          "plaintext": "68656c6c6f",
+          "record": "010000001500000000000000000000000000000000000000004641974686e4e9cf143633b69a08d6d55cfdd4841f"
+        },
+        {
+          "dir": "c2s",
+          "epoch": 0,
+          "seq": 1,
+          "plaintext": "616761696e",
+          "record": "01000000150000000000000001000000000000000100000000aec3c8c67eb2aca82ab62211269d89a20d06340d8a"
+        },
+        {
+          "dir": "s2c",
+          "epoch": 0,
+          "seq": 0,
+          "plaintext": "77656c636f6d65",
+          "record": "01000000170000000000000000000000000000000000000000e5e50bea8824d485a40684ddd5f9d67490c101f091b755"
+        },
+        {
+          "dir": "s2c",
+          "epoch": 0,
+          "seq": 1,
+          "plaintext": "6f6b",
+          "record": "01000000120000000000000001000000000000000100000000fe42964c7a87daa32e2c82a776b5a563677c"
+        },
+        {
+          "dir": "c2s",
+          "epoch": 1,
+          "seq": 0,
+          "plaintext": "726f7461746564",
+          "record": "01000000170000000000000000000000000000000000000001c9529183c090dcc82fcd9339a6473eb1c29ee9973e0405"
+        },
+        {
+          "dir": "s2c",
+          "epoch": 1,
+          "seq": 0,
+          "plaintext": "726f746174656420746f6f",
+          "record": "010000001b0000000000000000000000000000000000000001912a464b8b8a475455bedb634deeee7d4c92c6d50de36cdd7ab752"
+        }
+      ]
+    }
+  ]
+}
