@@ -891,7 +891,11 @@ fn shared_transcript_vectors_are_reproduced() {
         let a = run(&c, &s, 1000 + i as u64);
         let m3 = a.m3.unwrap();
         let fields = [
+            // suite_id first (readers split on it), long fields next, m3 last after
+            // short ones, so a change to m3 diffs without the long lines as context.
             ("suite_id", hex(&suite.to_wire_bytes())),
+            ("m1", hex(&a.m1)),
+            ("m2", hex(&a.m2)),
             (
                 "server_verifying_key",
                 hex(s.signing_key.verifying_key().as_bytes()),
@@ -900,9 +904,6 @@ fn shared_transcript_vectors_are_reproduced() {
                 "client_verifying_key",
                 hex(c.client_key.as_ref().unwrap().verifying_key().as_bytes()),
             ),
-            ("m1", hex(&a.m1)),
-            ("m2", hex(&a.m2)),
-            ("m3", hex(&m3)),
             ("transcript_hash", hex(a.client.transcript_hash())),
             (
                 "client_auth_hash",
@@ -916,6 +917,7 @@ fn shared_transcript_vectors_are_reproduced() {
                 "traffic_key_s2c",
                 hex(a.client.server_to_client().as_bytes()),
             ),
+            ("m3", hex(&m3)),
         ];
         out.push_str("    {\n");
         let body: Vec<String> = fields

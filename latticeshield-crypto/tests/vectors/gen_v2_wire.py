@@ -50,12 +50,13 @@ def vectors(suite_id, hash_label, hash_name, ecdh, ek, ct, sig, mac):
     signed = m2[: 5 + len(signed_body)]
     return {
         "suite_id": "%04x" % suite_id,
-        "hash": hash_label,
         "m1": m1.hex(),
         "m2": m2.hex(),
-        "m3": m3.hex(),
+        "hash": hash_label,
         "transcript_hash": hashlib.new(hash_name, m1 + signed).hexdigest(),
         "client_auth_hash": hashlib.new(hash_name, m1 + m2).hexdigest(),
+        # Last, after short fields, so a change to m3 diffs without m1/m2 as context.
+        "m3": m3.hex(),
     }
 
 
