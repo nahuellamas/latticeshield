@@ -261,6 +261,11 @@ impl KeySchedule {
     pub fn confirmation(&self) -> &ConfirmationKey {
         &self.confirm
     }
+
+    /// `(c2s, s2c)`, dropping (and wiping) the confirmation key.
+    pub fn into_traffic_keys(self) -> (TrafficKey, TrafficKey) {
+        (self.c2s, self.s2c)
+    }
 }
 
 macro_rules! redacted_debug {

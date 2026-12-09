@@ -1,18 +1,20 @@
 //! Protocol v2 wire messages and transcript hash (L21) through the public `wire` API.
 //!
 //! `tests/vectors/v2_wire.json` is meant to be shared with the JS SDK. Its frames
-//! and hashes were computed with Python 3 `struct`/`hashlib` from the layout in
-//! `src/wire.rs`, independently of this crate; see its "method" field.
+//! and hashes are produced by `tests/vectors/gen_v2_wire.py` (Python 3
+//! `struct`/`hashlib`, standard library only) from the wire layout, independently
+//! of this crate; see its "method" field.
 
 use latticeshield_crypto::suite::SuiteId;
 use latticeshield_crypto::wire::{
     client_auth_hash, server_hello_signed_len, transcript_hash, ClientAuth, ClientHello,
-    FrameHeader, MessageType, Offer, ServerHello, WireError, HEADER_LEN, MAX_OFFERED_SUITES,
+    ErrorFrame, ErrorReason, FrameHeader, MessageType, Offer, ServerHello, WireError, HEADER_LEN,
+    MAX_OFFERED_SUITES,
 };
 
-// `tests/vectors/v2_wire.json` is a tracked file of this repository, added in the
-// commit before the wire module, with values computed independently (Python
-// `struct`/`hashlib`), and shared with the JS SDK. Completeness is asserted below.
+// `tests/vectors/v2_wire.json` is a tracked file of this repository, written by
+// `tests/vectors/gen_v2_wire.py` and shared with the JS SDK. Completeness is
+// asserted below.
 const VECTORS: &str = include_str!("vectors/v2_wire.json");
 const BOTH: [SuiteId; 2] = SuiteId::ALL;
 
@@ -216,7 +218,7 @@ fn round_trips_with_unknown_offer_and_flag_false() {
 
 #[test]
 fn header_rejects_unknown_type_and_oversized_length_before_the_body() {
-    for t in [0u8, 4, 0xff] {
+    for t in [0u8, 5, 0xff] {
         assert_eq!(
             FrameHeader::decode([t, 0, 0, 0, 1]),
             Err(WireError::UnknownMessageType(t))
@@ -226,6 +228,7 @@ fn header_rejects_unknown_type_and_oversized_length_before_the_body() {
         MessageType::ClientHello,
         MessageType::ServerHello,
         MessageType::ClientAuth,
+        MessageType::Error,
     ] {
         let max = msg_type.max_body_len();
         let mut h = [msg_type.wire_id(), 0, 0, 0, 0];
@@ -251,6 +254,7 @@ fn header_rejects_unknown_type_and_oversized_length_before_the_body() {
             MessageType::ClientAuth => {
                 assert_eq!(ClientAuth::decode(SuiteId::P384MlKem1024, &h), Err(err))
             }
+            MessageType::Error => assert_eq!(ErrorFrame::decode(&h), Err(err)),
         }
     }
     assert_eq!(MessageType::ServerHello.max_body_len(), 6376);
@@ -479,8 +483,16 @@ fn check_canonical(input: &[u8]) -> usize {
     }
     if let Ok(h) = ServerHello::decode(input) {
         assert_eq!(h.encode().unwrap(), input);
-        let _ = transcript_hash(input, &input[..server_hello_signed_len(h.suite)]).unwrap();
-        assert!(client_auth_hash(input, input).is_ok());
+        let e1 = m1(vec![known(h.suite)]).encode().unwrap();
+        let signed = &input[..server_hello_signed_len(h.suite)];
+        assert!(transcript_hash(&e1, signed).is_ok());
+        assert!(client_auth_hash(&e1, input).is_ok());
+        // An M2 is never hashed as the M1.
+        assert!(transcript_hash(input, signed).is_err());
+        accepted += 1;
+    }
+    if let Ok(e) = ErrorFrame::decode(input) {
+        assert_eq!(e.encode().unwrap(), input);
         accepted += 1;
     }
     for suite in BOTH {
@@ -574,7 +586,8 @@ fn transcript_binds_every_signed_byte_and_nothing_else() {
         for i in 0..e1.len() {
             let mut x = e1.clone();
             x[i] ^= 0x01;
-            assert_ne!(transcript_hash(&x, &e2[..n]).unwrap(), th, "m1 byte {i}");
+            // A flip either changes the hash or makes M1 invalid, which is refused.
+            assert_ne!(transcript_hash(&x, &e2[..n]), Ok(th.clone()), "m1 byte {i}");
         }
         for i in 0..n {
             let mut x = e2[..n].to_vec();
@@ -619,4 +632,246 @@ fn transcript_binds_every_signed_byte_and_nothing_else() {
         transcript_hash(&a, &b2[..1161]).unwrap(),
         transcript_hash(&a, &c2[..1706]).unwrap()
     );
+}
+
+#[test]
+fn exact_maximum_client_hello_is_accepted_and_one_byte_more_is_refused_from_the_header() {
+    let p = SuiteId::P384MlKem1024.params();
+    let share_len = p.ecdh_public_key_len + p.kem_encapsulation_key_len;
+    // Largest legal M1: eight suites, one known and seven unknown, every share at the largest size.
+    let mut offers = vec![known(SuiteId::P384MlKem1024)];
+    offers.extend((0..7).map(|i| Offer::Unknown {
+        id: 0x0100 + i,
+        key_share: fill(10 + i as usize, share_len),
+    }));
+    let f = m1(offers).encode().unwrap();
+    let max = MessageType::ClientHello.max_body_len();
+    assert_eq!(f.len(), HEADER_LEN + max);
+    assert_eq!(ClientHello::decode(&f).unwrap().encode().unwrap(), f);
+    // One more byte in the last share: the header alone is refused.
+    let mut over = with_len(&f, max as u32 + 1);
+    over.push(0);
+    let err = WireError::BodyTooLong {
+        msg_type: MessageType::ClientHello,
+        len: max + 1,
+        max,
+    };
+    assert_eq!(FrameHeader::decode(over[..5].try_into().unwrap()), Err(err));
+    assert_eq!(ClientHello::decode(&over), Err(err));
+    assert_eq!(ClientHello::decode(&over[..5]), Err(err));
+}
+
+/// Every value of one byte at `pos`; returns the values that decode.
+fn sweep(frame: &[u8], pos: usize, decode: impl Fn(&[u8]) -> Result<(), WireError>) -> Vec<u8> {
+    (0..=255u8)
+        .filter(|&v| {
+            let mut x = frame.to_vec();
+            x[pos] = v;
+            decode(&x).is_ok()
+        })
+        .collect()
+}
+
+#[test]
+fn single_byte_sweep_of_structural_fields() {
+    for suite in BOTH {
+        let id = suite.to_wire_bytes();
+        let f1 = m1(vec![known(suite)]).encode().unwrap();
+        let d1 = |b: &[u8]| ClientHello::decode(b).map(|_| ());
+        // type, length (4), version, count, share length (2).
+        for pos in [0, 1, 2, 3, 4, 5, 6, 41, 42] {
+            assert_eq!(
+                sweep(&f1, pos, d1),
+                vec![f1[pos]],
+                "m1 {suite:?} byte {pos}"
+            );
+        }
+        // Suite id: any unknown id is kept opaque; the other known id has the wrong share length.
+        assert_eq!(sweep(&f1, 7, d1).len(), 256);
+        let other = BOTH.into_iter().find(|s| *s != suite).unwrap();
+        let low: Vec<u8> = (0..=255u8)
+            .filter(|v| *v != other.to_wire_bytes()[1])
+            .collect();
+        assert_eq!(sweep(&f1, 8, d1), low);
+        let f2 = m2(suite).encode().unwrap();
+        let d2 = |b: &[u8]| ServerHello::decode(b).map(|_| ());
+        let flag = server_hello_signed_len(suite) - 1;
+        for pos in [0, 1, 2, 3, 4, 5] {
+            assert_eq!(
+                sweep(&f2, pos, d2),
+                vec![f2[pos]],
+                "m2 {suite:?} byte {pos}"
+            );
+        }
+        // The suite id bytes accept only ids whose layout has this length: the original.
+        assert_eq!(sweep(&f2, 6, d2), vec![id[0]]);
+        assert_eq!(sweep(&f2, 7, d2), vec![id[1]]);
+        assert_eq!(sweep(&f2, flag, d2), vec![0, 1]);
+        let f3 = m3(suite).encode().unwrap();
+        let d3 = |b: &[u8]| ClientAuth::decode(suite, b).map(|_| ());
+        for pos in 0..HEADER_LEN {
+            assert_eq!(
+                sweep(&f3, pos, d3),
+                vec![f3[pos]],
+                "m3 {suite:?} byte {pos}"
+            );
+        }
+    }
+    let fe = ErrorFrame {
+        reason: ErrorReason::MalformedMessage,
+    }
+    .encode()
+    .unwrap();
+    let de = |b: &[u8]| ErrorFrame::decode(b).map(|_| ());
+    for pos in 0..HEADER_LEN {
+        assert_eq!(sweep(&fe, pos, de), vec![fe[pos]], "error byte {pos}");
+    }
+    assert_eq!(sweep(&fe, HEADER_LEN, de).len(), 256);
+}
+
+#[test]
+fn error_frame_round_trip_reasons_unknown_truncation_and_trailing_byte() {
+    let known = [
+        (ErrorReason::NoAcceptableSuite, 1),
+        (ErrorReason::UnsupportedVersion, 2),
+        (ErrorReason::MalformedMessage, 3),
+        (ErrorReason::AuthenticationFailed, 4),
+        (ErrorReason::ClientAuthRequired, 5),
+    ];
+    for (reason, code) in known {
+        let f = ErrorFrame { reason }.encode().unwrap();
+        assert_eq!(f, [4, 0, 0, 0, 1, code]);
+        assert_eq!(ErrorFrame::decode(&f), Ok(ErrorFrame { reason }));
+        assert_eq!(reason.code(), code);
+        assert_eq!(ErrorReason::from_code(code), reason);
+        // An Unknown carrying a known code has no canonical encoding.
+        assert_eq!(
+            ErrorFrame {
+                reason: ErrorReason::Unknown(code)
+            }
+            .encode(),
+            Err(WireError::NotCanonical)
+        );
+    }
+    for code in [0u8, 6, 0x7f, 0xff] {
+        let f = [4, 0, 0, 0, 1, code];
+        let reason = ErrorReason::Unknown(code);
+        assert_eq!(ErrorFrame::decode(&f), Ok(ErrorFrame { reason }));
+        assert_eq!(ErrorFrame { reason }.encode().unwrap(), f);
+    }
+    let f = [4u8, 0, 0, 0, 1, 3];
+    for n in 0..f.len() {
+        assert_eq!(
+            ErrorFrame::decode(&f[..n]),
+            Err(WireError::Truncated),
+            "{n}"
+        );
+    }
+    assert_eq!(
+        ErrorFrame::decode(&[4, 0, 0, 0, 0]),
+        Err(WireError::Truncated)
+    );
+    assert_eq!(
+        ErrorFrame::decode(&[4, 0, 0, 0, 1, 3, 0]),
+        Err(WireError::TrailingBytes)
+    );
+    assert_eq!(
+        ErrorFrame::decode(&[4, 0, 0, 0, 2, 3, 0]),
+        Err(WireError::BodyTooLong {
+            msg_type: MessageType::Error,
+            len: 2,
+            max: 1
+        })
+    );
+    assert_eq!(
+        ClientHello::decode(&f),
+        Err(WireError::UnexpectedMessageType {
+            expected: MessageType::ClientHello,
+            actual: MessageType::Error
+        })
+    );
+}
+
+#[test]
+fn hash_helpers_refuse_inputs_of_the_wrong_kind() {
+    for suite in BOTH {
+        let e1 = m1(vec![known(suite)]).encode().unwrap();
+        let e2 = m2(suite).encode().unwrap();
+        let n = server_hello_signed_len(suite);
+        let signed = &e2[..n];
+        let unexpected = |expected, actual| WireError::UnexpectedMessageType { expected, actual };
+        // Swapped arguments.
+        assert_eq!(
+            transcript_hash(signed, &e1),
+            Err(unexpected(
+                MessageType::ServerHello,
+                MessageType::ClientHello
+            ))
+        );
+        assert_eq!(
+            client_auth_hash(&e2, &e1),
+            Err(unexpected(
+                MessageType::ServerHello,
+                MessageType::ClientHello
+            ))
+        );
+        assert_eq!(
+            transcript_hash(&e1, &e1[..n.min(e1.len())]),
+            Err(unexpected(
+                MessageType::ServerHello,
+                MessageType::ClientHello
+            ))
+        );
+        // M1 that is not a ClientHello frame.
+        assert_eq!(
+            transcript_hash(&e2, signed),
+            Err(unexpected(
+                MessageType::ClientHello,
+                MessageType::ServerHello
+            ))
+        );
+        let mut bad1 = e1.clone();
+        bad1[5] = 3;
+        assert_eq!(
+            transcript_hash(&bad1, signed),
+            Err(WireError::UnsupportedVersion(3))
+        );
+        assert_eq!(
+            client_auth_hash(&bad1, &e2),
+            Err(WireError::UnsupportedVersion(3))
+        );
+        // Wrong type byte, wrong version byte, wrong header length in M2.
+        for (pos, value, err) in [
+            (
+                0,
+                3,
+                unexpected(MessageType::ServerHello, MessageType::ClientAuth),
+            ),
+            (0, 9, WireError::UnknownMessageType(9)),
+            (5, 1, WireError::UnsupportedVersion(1)),
+        ] {
+            let mut x = e2.clone();
+            x[pos] = value;
+            assert_eq!(transcript_hash(&e1, &x[..n]), Err(err));
+            assert_eq!(client_auth_hash(&e1, &x), Err(err));
+        }
+        let body = e2.len() - HEADER_LEN;
+        for len in [n - HEADER_LEN, body - 1, body + 1] {
+            let x = with_len(&e2, len as u32);
+            let err = WireError::FrameLength {
+                expected: body,
+                actual: len,
+            };
+            assert_eq!(transcript_hash(&e1, &x[..n]), Err(err));
+            assert_eq!(client_auth_hash(&e1, &x), Err(err));
+        }
+        // Invalid flag in the signed part; trailing byte after the full M2.
+        let mut x = e2.clone();
+        x[n - 1] = 2;
+        assert_eq!(
+            transcript_hash(&e1, &x[..n]),
+            Err(WireError::InvalidFlag(2))
+        );
+        assert_eq!(client_auth_hash(&e1, &x), Err(WireError::InvalidFlag(2)));
+    }
 }

@@ -1,5 +1,6 @@
 pub mod channel;
 pub mod handshake;
+pub mod handshake_v2;
 pub mod kex;
 pub mod keyfile;
 pub mod schedule;
