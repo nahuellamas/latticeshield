@@ -1,9 +1,8 @@
 //! Protocol v2 signatures (ML-DSA-65 and ML-DSA-87) through the public `sig` API.
 
 use latticeshield_crypto::sig::{
-    check_key_pair, generate, sign, signing_key_len, verify, SigError, Signature, SigningKey,
-    VerifyingKey, CLIENT_AUTH_CONTEXT, CLOUD_COMMAND_CONTEXT, MAX_CONTEXT_LEN,
-    SERVER_HELLO_CONTEXT,
+    generate, sign, verify, SigError, Signature, SigningKey, VerifyingKey, CLIENT_AUTH_CONTEXT,
+    CLOUD_COMMAND_CONTEXT, MAX_CONTEXT_LEN, SEED_LEN, SERVER_HELLO_CONTEXT,
 };
 use latticeshield_crypto::suite::{SignatureAlgorithm, SuiteId};
 use rand_core::{CryptoRng, OsRng, RngCore};
@@ -92,21 +91,20 @@ fn real_sizes_equal_the_registry() {
             "{alg:?}"
         );
         assert_eq!(sig.as_bytes().len(), params(alg).signature_len, "{alg:?}");
-        assert_eq!(sk.as_bytes().len(), signing_key_len(alg), "{alg:?}");
+        assert_eq!(sk.seed().len(), SEED_LEN, "{alg:?}");
         assert_eq!(
             (sk.algorithm(), vk.algorithm(), sig.algorithm()),
             (alg, alg, alg)
         );
     }
-    assert_eq!(signing_key_len(SignatureAlgorithm::MlDsa65), 4032);
-    assert_eq!(signing_key_len(SignatureAlgorithm::MlDsa87), 4896);
+    assert_eq!(SEED_LEN, 32);
 }
 
 #[test]
 fn round_trip_through_bytes_verifies_for_every_algorithm() {
     for alg in ALGS {
         let (sk, vk) = generate(alg, &mut OsRng);
-        let sk = SigningKey::from_bytes(alg, sk.as_bytes()).unwrap();
+        let sk = SigningKey::from_seed(alg, sk.seed()).unwrap();
         let vk = VerifyingKey::from_bytes(alg, vk.as_bytes()).unwrap();
         for ctx in [
             SERVER_HELLO_CONTEXT,
@@ -189,13 +187,23 @@ fn cross_algorithm_inputs_are_rejected() {
         VerifyingKey::from_bytes(SignatureAlgorithm::MlDsa87, vk65.as_bytes()).map(|_| ()),
         len(2592, 1952)
     );
-    assert_eq!(
-        SigningKey::from_bytes(SignatureAlgorithm::MlDsa87, sk65.as_bytes()).map(|_| ()),
-        len(4896, 4032)
-    );
-    assert_eq!(
-        SigningKey::from_bytes(SignatureAlgorithm::MlDsa65, &[]).map(|_| ()),
-        len(4032, 0)
+    // A seed is 32 bytes for both algorithms; the old expanded lengths are refused.
+    for alg in ALGS {
+        for n in [0, 31, 33, 4032, 4896] {
+            assert_eq!(
+                SigningKey::from_seed(alg, &vec![7u8; n]).map(|_| ()),
+                len(32, n),
+                "{alg:?} {n}"
+            );
+        }
+    }
+    // The same seed gives different keys under the two algorithms.
+    let sk = SigningKey::from_seed(SignatureAlgorithm::MlDsa87, sk65.seed()).unwrap();
+    assert_eq!(sk.algorithm(), SignatureAlgorithm::MlDsa87);
+    assert_eq!(sk.verifying_key().algorithm(), SignatureAlgorithm::MlDsa87);
+    assert_ne!(
+        sk.verifying_key().as_bytes(),
+        sk87.verifying_key().as_bytes()
     );
 }
 
@@ -219,49 +227,31 @@ fn context_longer_than_255_bytes_is_rejected() {
 }
 
 #[test]
-fn matching_key_pair_passes_the_consistency_check() {
+fn signing_key_rebuilt_from_its_seed_is_the_same_key() {
     for alg in ALGS {
         let (sk, vk) = generate(alg, &mut OsRng);
-        assert_eq!(check_key_pair(&sk, &vk), Ok(()), "{alg:?}");
+        assert_eq!(sk.verifying_key(), vk, "{alg:?}");
+        let again = SigningKey::from_seed(alg, sk.seed()).unwrap();
+        assert_eq!((again.algorithm(), again.seed()), (alg, sk.seed()));
+        assert_eq!(again.verifying_key(), vk);
+        let sig = sign(&again, MSG, SERVER_HELLO_CONTEXT, &mut OsRng).unwrap();
+        assert_eq!(verify(&vk, MSG, SERVER_HELLO_CONTEXT, &sig), Ok(()));
     }
 }
 
 #[test]
-fn keys_from_different_generations_fail_the_consistency_check() {
+fn generate_takes_the_seed_from_the_rng() {
     for alg in ALGS {
-        let (sk, _) = generate(alg, &mut OsRng);
-        let (_, vk) = generate(alg, &mut OsRng);
-        assert_eq!(check_key_pair(&sk, &vk), Err(SigError::KeyPairMismatch));
+        let seed = [0x5au8; 32];
+        let mut rng = ScriptedRng::new(&[&seed]);
+        let (sk, vk) = generate(alg, &mut rng);
+        assert_eq!(rng.remaining(), 0);
+        assert_eq!(sk.seed(), &seed[..]);
+        assert_eq!(
+            SigningKey::from_seed(alg, &seed).unwrap().verifying_key(),
+            vk
+        );
     }
-}
-
-#[test]
-fn garbage_signing_keys_fail_the_consistency_check() {
-    for alg in ALGS {
-        let (_, vk) = generate(alg, &mut OsRng);
-        for b in [0x00u8, 0xff, 0x55] {
-            let sk = SigningKey::from_bytes(alg, &vec![b; signing_key_len(alg)]).unwrap();
-            assert_eq!(
-                check_key_pair(&sk, &vk),
-                Err(SigError::KeyPairMismatch),
-                "{alg:?} 0x{b:02x}"
-            );
-        }
-    }
-}
-
-#[test]
-fn mixed_algorithms_fail_the_consistency_check() {
-    let (sk65, vk65) = generate(SignatureAlgorithm::MlDsa65, &mut OsRng);
-    let (sk87, vk87) = generate(SignatureAlgorithm::MlDsa87, &mut OsRng);
-    assert_eq!(
-        check_key_pair(&sk65, &vk87),
-        Err(SigError::AlgorithmMismatch)
-    );
-    assert_eq!(
-        check_key_pair(&sk87, &vk65),
-        Err(SigError::AlgorithmMismatch)
-    );
 }
 
 #[test]
@@ -336,20 +326,10 @@ fn acvp_mldsa87_keygen_vector() {
     let (sk, vk) = generate(MLDSA87, &mut rng);
     assert_eq!(rng.remaining(), 0);
     assert_eq!(vk.as_bytes(), hex(KEYGEN_PK));
-    assert_eq!(sk.as_bytes(), hex(KEYGEN_SK));
-}
-
-#[test]
-fn acvp_mldsa87_deterministic_siggen_vector() {
-    // Deterministic ML-DSA is hedged signing with all-zero randomness (FIPS 204, Algorithm 2).
-    let sk = SigningKey::from_bytes(MLDSA87, &hex(SIGGEN_SK)).unwrap();
-    let mut rng = ScriptedRng::new(&[&[0u8; 32]]);
-    let ctx = hex(SIGGEN_CONTEXT);
-    let sig = sign(&sk, &hex(SIGGEN_MESSAGE), &ctx, &mut rng).unwrap();
-    assert_eq!(rng.remaining(), 0);
-    assert_eq!(sig.as_bytes(), hex(SIGGEN_SIGNATURE));
-    let vk = VerifyingKey::from_bytes(MLDSA87, &hex(SIGGEN_PK)).unwrap();
-    assert_eq!(verify(&vk, &hex(SIGGEN_MESSAGE), &ctx, &sig), Ok(()));
+    assert_eq!(sk.seed()[..], seed);
+    let from_seed = SigningKey::from_seed(MLDSA87, &seed).unwrap();
+    assert_eq!(from_seed.verifying_key().as_bytes(), hex(KEYGEN_PK));
+    // The expanded key (KEYGEN_SK) and the sigGen vector are checked in src/sig.rs unit tests.
 }
 
 #[test]
@@ -394,19 +374,9 @@ fn acvp_mldsa65_keygen_vector() {
     let (sk, vk) = generate(MLDSA65, &mut rng);
     assert_eq!(rng.remaining(), 0);
     assert_eq!(vk.as_bytes(), hex(KEYGEN65_PK));
-    assert_eq!(sk.as_bytes(), hex(KEYGEN65_SK));
-}
-
-#[test]
-fn acvp_mldsa65_deterministic_siggen_vector() {
-    let sk = SigningKey::from_bytes(MLDSA65, &hex(SIGGEN65_SK)).unwrap();
-    let mut rng = ScriptedRng::new(&[&[0u8; 32]]);
-    let ctx = hex(SIGGEN65_CONTEXT);
-    let sig = sign(&sk, &hex(SIGGEN65_MESSAGE), &ctx, &mut rng).unwrap();
-    assert_eq!(rng.remaining(), 0);
-    assert_eq!(sig.as_bytes(), hex(SIGGEN65_SIGNATURE));
-    let vk = VerifyingKey::from_bytes(MLDSA65, &hex(SIGGEN65_PK)).unwrap();
-    assert_eq!(verify(&vk, &hex(SIGGEN65_MESSAGE), &ctx, &sig), Ok(()));
+    assert_eq!(sk.seed()[..], hex(KEYGEN65_SEED));
+    let from_seed = SigningKey::from_seed(MLDSA65, &hex(KEYGEN65_SEED)).unwrap();
+    assert_eq!(from_seed.verifying_key().as_bytes(), hex(KEYGEN65_PK));
 }
 
 #[test]

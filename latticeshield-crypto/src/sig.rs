@@ -2,7 +2,10 @@
 //! API keyed by [`SignatureAlgorithm`]. Every signature carries a context
 //! string; v2 uses one per role. Backend: `libcrux-ml-dsa`, portable (L8).
 //!
-//! Verifying-key and signature sizes come from the suite registry.
+//! Verifying-key and signature sizes come from the suite registry. A signing key
+//! is held and exported as its 32-byte FIPS 204 key generation seed (`xi`); the
+//! expanded signing key and the verifying key are always computed from it, so a
+//! [`SigningKey`] and its [`SigningKey::verifying_key`] always belong together.
 
 use libcrux_ml_dsa::{
     ml_dsa_65, ml_dsa_87, KEY_GENERATION_RANDOMNESS_SIZE, SIGNING_RANDOMNESS_SIZE,
@@ -19,6 +22,8 @@ pub const SERVER_HELLO_CONTEXT: &[u8] = b"latticeshield-v2-server-hello";
 pub const CLIENT_AUTH_CONTEXT: &[u8] = b"latticeshield-v2-client-auth";
 /// Context of control-plane command signatures.
 pub const CLOUD_COMMAND_CONTEXT: &[u8] = b"latticeshield-v2-cloud-command";
+/// Length of the FIPS 204 key generation seed, the stored form of a signing key.
+pub const SEED_LEN: usize = KEY_GENERATION_RANDOMNESS_SIZE;
 /// Longest context FIPS 204 allows.
 pub const MAX_CONTEXT_LEN: usize = 255;
 
@@ -34,22 +39,12 @@ pub enum SigError {
     InvalidSignature,
     #[error("signing failed")]
     SigningFailed,
-    #[error("signing key and verifying key do not belong together")]
-    KeyPairMismatch,
 }
 
 fn registry(alg: SignatureAlgorithm) -> &'static SuiteParams {
     match alg {
         SignatureAlgorithm::MlDsa65 => SuiteId::X25519MlKem768.params(),
         SignatureAlgorithm::MlDsa87 => SuiteId::P384MlKem1024.params(),
-    }
-}
-
-/// Encoded signing key length of `alg` (not part of the wire, so not in the registry).
-pub fn signing_key_len(alg: SignatureAlgorithm) -> usize {
-    match alg {
-        SignatureAlgorithm::MlDsa65 => ml_dsa_65::MLDSA65SigningKey::len(),
-        SignatureAlgorithm::MlDsa87 => ml_dsa_87::MLDSA87SigningKey::len(),
     }
 }
 
@@ -76,28 +71,62 @@ fn check_context(ctx: &[u8]) -> Result<(), SigError> {
     Ok(())
 }
 
-/// Secret signing key. Zeroized on drop; deliberately not `Debug`, `Clone` or serializable.
+/// Secret signing key: the key generation seed, the signing key expanded from it
+/// and the matching verifying key. The seed and the expanded key are zeroized on
+/// drop (the copies libcrux takes by value are not, see [`SigningKey::from_seed`]);
+/// deliberately not `Debug`, `Clone` or serializable.
 pub struct SigningKey {
     alg: SignatureAlgorithm,
-    bytes: Zeroizing<Vec<u8>>,
+    seed: Zeroizing<[u8; SEED_LEN]>,
+    expanded: Zeroizing<Vec<u8>>,
+    vk: VerifyingKey,
 }
 
 impl SigningKey {
-    pub fn from_bytes(alg: SignatureAlgorithm, bytes: &[u8]) -> Result<Self, SigError> {
-        checked(signing_key_len(alg), bytes)?;
-        Ok(Self {
+    /// Rebuilds the key pair of `alg` from a 32-byte key generation seed
+    /// (FIPS 204 ML-DSA.KeyGen_internal). Every seed gives a valid pair.
+    pub fn from_seed(alg: SignatureAlgorithm, seed: &[u8]) -> Result<Self, SigError> {
+        checked(SEED_LEN, seed)?;
+        let mut s = Zeroizing::new([0u8; SEED_LEN]);
+        s.copy_from_slice(seed);
+        Ok(Self::expand(alg, s))
+    }
+
+    fn expand(alg: SignatureAlgorithm, seed: Zeroizing<[u8; SEED_LEN]>) -> Self {
+        macro_rules! keygen {
+            ($m:ident) => {{
+                // libcrux 0.0.12 takes the seed by value and has no zeroize: its copy cannot be wiped.
+                let mut kp = $m::portable::generate_key_pair(*seed);
+                let sk = Zeroizing::new(kp.signing_key.as_slice().to_vec());
+                kp.signing_key.as_mut_slice().zeroize();
+                (sk, kp.verification_key.as_slice().to_vec())
+            }};
+        }
+        let (expanded, vk) = match alg {
+            SignatureAlgorithm::MlDsa65 => keygen!(ml_dsa_65),
+            SignatureAlgorithm::MlDsa87 => keygen!(ml_dsa_87),
+        };
+        Self {
             alg,
-            bytes: Zeroizing::new(bytes.to_vec()),
-        })
+            seed,
+            expanded,
+            vk: VerifyingKey { alg, bytes: vk },
+        }
     }
 
     pub fn algorithm(&self) -> SignatureAlgorithm {
         self.alg
     }
 
-    /// Secret key bytes, for writing the key file only.
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
+    /// Secret key generation seed, for writing the key file only. Returned as a
+    /// slice so it cannot be copied out by dereference; wipe any copy you make.
+    pub fn seed(&self) -> &[u8] {
+        &self.seed[..]
+    }
+
+    /// The verifying key derived from the seed.
+    pub fn verifying_key(&self) -> VerifyingKey {
+        self.vk.clone()
     }
 }
 
@@ -149,30 +178,16 @@ impl Signature {
     }
 }
 
-/// Generates a key pair of `alg` from 32 bytes of `rng`.
+/// Generates a key pair of `alg` from a 32-byte seed read from `rng`.
 pub fn generate(
     alg: SignatureAlgorithm,
     rng: &mut impl CryptoRngCore,
 ) -> (SigningKey, VerifyingKey) {
-    let mut seed = Zeroizing::new([0u8; KEY_GENERATION_RANDOMNESS_SIZE]);
+    let mut seed = Zeroizing::new([0u8; SEED_LEN]);
     rng.fill_bytes(seed.as_mut());
-    macro_rules! keygen {
-        ($m:ident) => {{
-            // libcrux 0.0.12 takes the seed by value and has no zeroize: its copy cannot be wiped.
-            let mut kp = $m::portable::generate_key_pair(*seed);
-            let sk = Zeroizing::new(kp.signing_key.as_slice().to_vec());
-            kp.signing_key.as_mut_slice().zeroize();
-            (sk, kp.verification_key.as_slice().to_vec())
-        }};
-    }
-    let (sk, vk) = match alg {
-        SignatureAlgorithm::MlDsa65 => keygen!(ml_dsa_65),
-        SignatureAlgorithm::MlDsa87 => keygen!(ml_dsa_87),
-    };
-    (
-        SigningKey { alg, bytes: sk },
-        VerifyingKey { alg, bytes: vk },
-    )
+    let sk = SigningKey::expand(alg, seed);
+    let vk = sk.verifying_key();
+    (sk, vk)
 }
 
 /// Pure, hedged ML-DSA signature of `msg` under context `ctx`.
@@ -197,10 +212,10 @@ fn sign_with_randomness(
     macro_rules! sign_with {
         ($m:ident, $key:ident) => {{
             let mut raw = Zeroizing::new([0u8; $m::$key::len()]);
-            if raw.len() != key.bytes.len() {
+            if raw.len() != key.expanded.len() {
                 return Err(SigError::SigningFailed);
             }
-            raw.copy_from_slice(&key.bytes);
+            raw.copy_from_slice(&key.expanded);
             let mut sk = $m::$key::new(*raw);
             // libcrux 0.0.12 takes the randomness by value and has no zeroize: its copy cannot be wiped.
             let sig = $m::portable::sign(&sk, msg, ctx, **randomness);
@@ -214,20 +229,6 @@ fn sign_with_randomness(
     }
     .map_err(|_| SigError::SigningFailed)?;
     Signature::from_bytes(key.alg, &bytes)
-}
-
-/// Pairwise consistency: signs a fixed message with a fixed context and
-/// verifies it, so a corrupt or mismatched signing key is caught at load time.
-pub fn check_key_pair(sk: &SigningKey, vk: &VerifyingKey) -> Result<(), SigError> {
-    if sk.alg != vk.alg {
-        return Err(SigError::AlgorithmMismatch);
-    }
-    const MSG: &[u8] = b"pairwise consistency";
-    const CTX: &[u8] = b"latticeshield-v2-key-check";
-    let randomness = Zeroizing::new([0u8; SIGNING_RANDOMNESS_SIZE]);
-    let sig =
-        sign_with_randomness(sk, MSG, CTX, &randomness).map_err(|_| SigError::KeyPairMismatch)?;
-    verify(vk, MSG, CTX, &sig).map_err(|_| SigError::KeyPairMismatch)
 }
 
 /// Verifies `sig` over `msg` under context `ctx`.
@@ -254,4 +255,77 @@ pub fn verify(key: &VerifyingKey, msg: &[u8], ctx: &[u8], sig: &Signature) -> Re
         }
     }
     .map_err(|_| SigError::InvalidSignature)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(dead_code)]
+    mod acvp {
+        include!("../tests/vectors/acvp_mldsa.rs");
+    }
+    use acvp::*;
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// A key from an expanded ACVP signing key (sigGen vectors publish no seed).
+    fn expanded_key(alg: SignatureAlgorithm, sk: &str, pk: &str) -> SigningKey {
+        SigningKey {
+            alg,
+            seed: Zeroizing::new([0u8; SEED_LEN]),
+            expanded: Zeroizing::new(hex(sk)),
+            vk: VerifyingKey::from_bytes(alg, &hex(pk)).unwrap(),
+        }
+    }
+
+    #[test]
+    fn acvp_keygen_seed_expands_to_the_published_signing_key() {
+        for (alg, seed, sk) in [
+            (SignatureAlgorithm::MlDsa65, KEYGEN65_SEED, KEYGEN65_SK),
+            (SignatureAlgorithm::MlDsa87, KEYGEN_SEED, KEYGEN_SK),
+        ] {
+            let key = SigningKey::from_seed(alg, &hex(seed)).unwrap();
+            assert_eq!(*key.expanded, hex(sk), "{alg:?}");
+        }
+    }
+
+    #[test]
+    fn acvp_deterministic_siggen_vectors() {
+        // Deterministic ML-DSA is hedged signing with all-zero randomness (FIPS 204, Algorithm 2).
+        let cases = [
+            (
+                SignatureAlgorithm::MlDsa65,
+                [
+                    SIGGEN65_SK,
+                    SIGGEN65_PK,
+                    SIGGEN65_MESSAGE,
+                    SIGGEN65_CONTEXT,
+                    SIGGEN65_SIGNATURE,
+                ],
+            ),
+            (
+                SignatureAlgorithm::MlDsa87,
+                [
+                    SIGGEN_SK,
+                    SIGGEN_PK,
+                    SIGGEN_MESSAGE,
+                    SIGGEN_CONTEXT,
+                    SIGGEN_SIGNATURE,
+                ],
+            ),
+        ];
+        for (alg, [sk, pk, msg, ctx, sig]) in cases {
+            let key = expanded_key(alg, sk, pk);
+            let zero = Zeroizing::new([0u8; SIGNING_RANDOMNESS_SIZE]);
+            let s = sign_with_randomness(&key, &hex(msg), &hex(ctx), &zero).unwrap();
+            assert_eq!(s.as_bytes(), hex(sig), "{alg:?}");
+            assert_eq!(verify(&key.vk, &hex(msg), &hex(ctx), &s), Ok(()));
+        }
+    }
 }

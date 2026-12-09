@@ -11,13 +11,14 @@ All notable changes to LatticeShield will be documented in this file.
   building blocks; they are not yet used by the protocol.
 - `latticeshield-crypto` gained v2 signatures (ML-DSA-65 and ML-DSA-87 with
   per-role context strings) and the v2 key file format (header with magic,
-  kind and algorithm id; SHA-384 fingerprint); they are not yet used by the
-  protocol.
+  kind and algorithm id; signing-key files hold the 32-byte ML-DSA key
+  generation seed, verifying-key files the verifying key; SHA-384
+  fingerprint); they are not yet used by the protocol.
 - `latticeshield-crypto` gained the v2 combiner and key schedule (HKDF-SHA256
   or HKDF-SHA384 per suite: two traffic keys and a confirmation MAC), shared
-  JSON vectors, and `keyfile::decode_key_pair`, which always checks that a
-  signing key matches its verifying key; they are not yet used by the
-  protocol.
+  JSON vectors, and `keyfile::decode_key_pair`, which checks that the
+  verifying key derived from the signing-key seed equals the verifying-key
+  file; they are not yet used by the protocol.
 
 ### Fixed
 
