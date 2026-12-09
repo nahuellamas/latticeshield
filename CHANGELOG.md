@@ -25,7 +25,9 @@ All notable changes to LatticeShield will be documented in this file.
   shared JSON vectors; they are not yet used by the protocol.
 - `latticeshield-crypto` gained the v2 handshake state machines
   (`handshake_v2`: sans-I/O client and server, suite negotiation, server
-  signature and confirmation MAC, optional client authentication), a typed
+  signature and confirmation MAC, optional client authentication whose
+  message names the client key by its SHA-384 fingerprint so the server
+  verifies one signature, configuration checks before anything is sent), a typed
   error frame, validated transcript hash inputs, the Python generators of the
   wire and key schedule vectors and shared handshake transcripts; they are
   not yet used by the protocol.

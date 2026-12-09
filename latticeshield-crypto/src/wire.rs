@@ -21,7 +21,10 @@
 //! - M2 body: `version u8 = 2 | suite_id u16 | server_nonce 32 | ecdh_public |
 //!   kem_ciphertext | client_auth_required u8 (0 or 1) | signature | confirmation_mac`.
 //!   The suite must be known; every field has its registry length.
-//! - M3 body: `signature` only, of the length of the suite chosen in M2.
+//! - M3 body: `key_id 48 | signature`, the signature of the length of the suite
+//!   chosen in M2. `key_id` is the SHA-384 fingerprint of the client's
+//!   verifying-key file (`keyfile::fingerprint`, as raw bytes); it only tells the
+//!   server which accepted key to verify with and is not itself authenticated.
 //! - Error body: `reason u8`, exactly one byte, no free text. Sent instead of the
 //!   next message on a fatal handshake error, then the connection closes. It is
 //!   not part of any transcript; unknown reason codes decode to
@@ -46,6 +49,8 @@ use crate::suite::{HashAlgorithm, SuiteId, SuiteParams};
 pub const PROTOCOL_VERSION: u8 = 2;
 pub const HEADER_LEN: usize = 5;
 pub const MAX_OFFERED_SUITES: usize = 8;
+/// Length of the ClientAuth key id (SHA-384 fingerprint).
+pub const KEY_ID_LEN: usize = 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MessageType {
@@ -154,7 +159,7 @@ impl MessageType {
                 2 + MAX_OFFERED_SUITES * (2 + 2 + max_over(key_share_len)) + NONCE_LEN
             }
             MessageType::ServerHello => max_over(server_hello_body_len),
-            MessageType::ClientAuth => max_over(|p| p.signature_len),
+            MessageType::ClientAuth => KEY_ID_LEN + max_over(|p| p.signature_len),
             MessageType::Error => 1,
         }
     }
@@ -482,6 +487,7 @@ impl ServerHello {
 pub struct ClientAuth {
     /// Suite chosen in M2; not carried on the wire.
     pub suite: SuiteId,
+    pub key_id: [u8; KEY_ID_LEN],
     pub signature: Vec<u8>,
 }
 
@@ -492,13 +498,22 @@ impl ClientAuth {
 
     pub fn decode_body(suite: SuiteId, body: &[u8]) -> Result<Self, WireError> {
         let mut r = Reader(body);
+        let mut key_id = [0; KEY_ID_LEN];
+        key_id.copy_from_slice(r.take(KEY_ID_LEN)?);
         let signature = r.take(suite.params().signature_len)?.to_vec();
         r.finish()?;
-        Ok(Self { suite, signature })
+        Ok(Self {
+            suite,
+            key_id,
+            signature,
+        })
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, WireError> {
-        let f = frame(MessageType::ClientAuth, self.signature.clone())?;
+        let f = frame(
+            MessageType::ClientAuth,
+            [&self.key_id[..], &self.signature].concat(),
+        )?;
         canonical(self, f, |b| Self::decode(self.suite, b))
     }
 }

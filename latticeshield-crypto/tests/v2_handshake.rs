@@ -13,8 +13,8 @@ use latticeshield_crypto::keyfile::fingerprint;
 use latticeshield_crypto::sig::{self, SigningKey, VerifyingKey, CLIENT_AUTH_CONTEXT};
 use latticeshield_crypto::suite::{SignatureAlgorithm, SuiteId};
 use latticeshield_crypto::wire::{
-    client_auth_hash, server_hello_signed_len, transcript_hash, ClientHello, ErrorFrame,
-    ErrorReason, MessageType, Offer, ServerHello, WireError, HEADER_LEN,
+    client_auth_hash, server_hello_signed_len, transcript_hash, ClientAuth, ClientHello,
+    ErrorFrame, ErrorReason, MessageType, Offer, ServerHello, WireError, HEADER_LEN, KEY_ID_LEN,
 };
 use latticeshield_crypto::ChannelRole;
 use rand_core::{CryptoRng, RngCore};
@@ -222,36 +222,43 @@ fn full_handshake_both_suites_with_and_without_client_auth() {
     }
 }
 
-/// (client offer, server allowed in preference order, server key, expected suite)
+/// (client configured suites, server allowed in preference order, server key
+/// algorithm, suites the client offers, expected suite)
 type NegotiationCase = (
     &'static [SuiteId],
     &'static [SuiteId],
     SignatureAlgorithm,
+    &'static [SuiteId],
     Option<SuiteId>,
 );
 
 #[test]
 fn negotiation_matrix() {
     use SignatureAlgorithm::{MlDsa65 as K65, MlDsa87 as K87};
-    // (client offer, server allowed in preference order, server key, expected suite)
-    let cases: [NegotiationCase; 9] = [
-        (&[S2, S1], &[S2, S1], K87, Some(S2)),
-        (&[S1, S2], &[S2, S1], K87, Some(S2)),
-        (&[S2, S1], &[S1, S2], K65, Some(S1)),
-        (&[S2, S1], &[S1, S2], K87, Some(S2)),
-        (&[S1], &[S1, S2], K65, Some(S1)),
-        (&[S2], &[S2], K87, Some(S2)),
-        (&[S1], &[S2], K87, None),
-        (&[S2], &[S2], K65, None),
-        (&[S1, S2], &[], K87, None),
+    let cases: [NegotiationCase; 7] = [
+        (&[S2, S1], &[S2, S1], K87, &[S2], Some(S2)),
+        (&[S1, S2], &[S1, S2], K87, &[S2], Some(S2)),
+        (&[S2, S1], &[S1, S2], K65, &[S1], Some(S1)),
+        (&[S1], &[S1, S2], K65, &[S1], Some(S1)),
+        (&[S2], &[S2], K87, &[S2], Some(S2)),
+        // Disjoint: the client only offers S1, the server only serves S2.
+        (&[S1], &[S1, S2], K87, &[S1], None),
+        (&[S1, S2], &[S2], K87, &[S1], None),
     ];
-    for (i, (offer, allowed, k, expected)) in cases.into_iter().enumerate() {
-        let c = client(offer, k, None);
+    for (i, (configured, allowed, k, offered, expected)) in cases.into_iter().enumerate() {
+        // The client pins a key of the algorithm of the suites it offers.
+        let c = client(configured, alg(offered[0]), None);
         let s = server(allowed, k, None);
         let mut r = rng(20 + i as u64);
         let (hs, m1) = ClientHandshake::start(&c, &mut r).unwrap();
-        let offered: Vec<_> = ClientHello::decode(&m1).unwrap().offered_suites().collect();
-        assert_eq!(offered, offer, "case {i}");
+        // The client offers (and generates shares for) only the suites of its pinned key.
+        let hello = ClientHello::decode(&m1).unwrap();
+        assert_eq!(hello.offers.len(), offered.len(), "case {i}");
+        assert_eq!(
+            hello.offered_suites().collect::<Vec<_>>(),
+            offered,
+            "case {i}"
+        );
         match (server_respond(&s, &m1, &mut r), expected) {
             (Ok(resp), Some(suite)) => {
                 assert_eq!(
@@ -289,15 +296,34 @@ fn negotiation_matrix() {
     );
     let resp = server_respond(&s, &hello.encode().unwrap(), &mut r).unwrap();
     assert_eq!(ServerHello::decode(&resp.server_hello).unwrap().suite, S2);
-    // The client rejects a chosen suite whose algorithm does not match its pinned key.
-    let c = client(&[S1, S2], SignatureAlgorithm::MlDsa65, None);
-    let s = server(&[S2], SignatureAlgorithm::MlDsa87, None);
-    let mut r = rng(41);
-    let (hs, m1) = ClientHandshake::start(&c, &mut r).unwrap();
-    let resp = server_respond(&s, &m1, &mut r).unwrap();
-    let e = hs.finish(&resp.server_hello, &mut r).unwrap_err();
-    assert_eq!(e, HandshakeError::SuiteRejected(S2.wire_id()));
-    assert_eq!(reason(&e), Some(ErrorReason::NoAcceptableSuite));
+}
+
+/// An M1 offering both suites, merged from two clients (one per key algorithm).
+fn m1_offering_both(seed: u64) -> Vec<u8> {
+    let mut r = rng(seed);
+    let c1 = client(&[S1], SignatureAlgorithm::MlDsa65, None);
+    let c2 = client(&[S2], SignatureAlgorithm::MlDsa87, None);
+    let mut hello = ClientHello::decode(&ClientHandshake::start(&c2, &mut r).unwrap().1).unwrap();
+    let other = ClientHello::decode(&ClientHandshake::start(&c1, &mut r).unwrap().1).unwrap();
+    hello.offers.extend(other.offers);
+    hello.encode().unwrap()
+}
+
+#[test]
+fn a_server_with_one_signing_key_selects_only_the_suite_of_that_key() {
+    // Each suite has its own signature algorithm, so a server holding a single
+    // signing key can only ever select the one suite that matches that key, whatever
+    // its allowed list says and whatever the client offers.
+    for (k, only) in [
+        (SignatureAlgorithm::MlDsa65, S1),
+        (SignatureAlgorithm::MlDsa87, S2),
+    ] {
+        for allowed in [[S1, S2], [S2, S1]] {
+            let s = server(&allowed, k, None);
+            let resp = server_respond(&s, &m1_offering_both(45), &mut rng(46)).unwrap();
+            assert_eq!(ServerHello::decode(&resp.server_hello).unwrap().suite, only);
+        }
+    }
 }
 
 /// Re-encodes `m2` with another suite id and fields resized to that suite.
@@ -313,16 +339,18 @@ fn rewrite_suite(m2: &[u8], suite: SuiteId) -> Vec<u8> {
 }
 
 #[test]
-fn downgrade_is_detected_by_the_client() {
-    // Client offers [S2, S1] and pins an ML-DSA-65 key; the attacker strips S2 from M1.
-    let c = client(&[S2, S1], SignatureAlgorithm::MlDsa65, None);
-    let s = server(&[S2, S1], SignatureAlgorithm::MlDsa65, None);
+fn m1_tampering_and_rewritten_suite_are_detected_by_the_client() {
+    // An attacker edits the offer in M1 (here: adds an unknown suite) and the server
+    // answers it; the client detects the change because the server signature covers
+    // the transcript of the M1 the server received, not the one the client sent.
+    let (c, s) = pair(S1, false);
     let mut r = rng(50);
     let (hs, m1) = ClientHandshake::start(&c, &mut r).unwrap();
     let mut hello = ClientHello::decode(&m1).unwrap();
-    hello
-        .offers
-        .retain(|o| !matches!(o, Offer::Known { suite, .. } if *suite == S2));
+    hello.offers.push(Offer::Unknown {
+        id: 0x0003,
+        key_share: vec![0; 4],
+    });
     let resp = server_respond(&s, &hello.encode().unwrap(), &mut r).unwrap();
     assert_eq!(ServerHello::decode(&resp.server_hello).unwrap().suite, S1);
     let e = hs.finish(&resp.server_hello, &mut r).unwrap_err();
@@ -338,7 +366,8 @@ fn downgrade_is_detected_by_the_client() {
         client_finish(&c1, 51, &rewrite_suite(&m2, S2)),
         Err(HandshakeError::SuiteRejected(S2.wire_id()))
     );
-    // ... or to an offered suite whose algorithm the pinned key does not have.
+    // ... or to a configured suite whose algorithm the pinned key does not have
+    // (the client never offered it).
     let c = client(&[S2, S1], SignatureAlgorithm::MlDsa65, None);
     let s = server(&[S1], SignatureAlgorithm::MlDsa65, None);
     let mut r = rng(52);
@@ -581,18 +610,37 @@ fn one_bit_flip_in_m2_and_m3_fails_on_the_detecting_side() {
                 "length",
                 4,
                 0x01,
-                len_flip(&[&[3u8][..], &(p.signature_len as u32).to_be_bytes()].concat()),
+                len_flip(
+                    &[
+                        &[3u8][..],
+                        &((KEY_ID_LEN + p.signature_len) as u32).to_be_bytes(),
+                    ]
+                    .concat(),
+                ),
             ),
-            ("signature", HEADER_LEN, 0x01, ClientAuthenticationFailed),
+            // A flipped key id names no accepted key: rejected without verification.
+            ("key id", HEADER_LEN, 0x01, ClientAuthenticationFailed),
+            (
+                "key id",
+                HEADER_LEN + KEY_ID_LEN - 1,
+                0x80,
+                ClientAuthenticationFailed,
+            ),
             (
                 "signature",
-                HEADER_LEN + 2000,
+                HEADER_LEN + KEY_ID_LEN,
+                0x01,
+                ClientAuthenticationFailed,
+            ),
+            (
+                "signature",
+                HEADER_LEN + KEY_ID_LEN + 2000,
                 0x40,
                 ClientAuthenticationFailed,
             ),
             (
                 "signature",
-                HEADER_LEN + p.signature_len - 1,
+                HEADER_LEN + KEY_ID_LEN + p.signature_len - 1,
                 0x01,
                 ClientAuthenticationFailed,
             ),
@@ -733,8 +781,6 @@ fn authentication_failures() {
             panic!()
         };
         assert_eq!(st.finish(&m3).unwrap_err(), ClientAuthenticationFailed);
-        // The M3 signature covers the client-auth hash under the client-auth context.
-        let _ = client_auth_hash(&m1, &resp.server_hello).unwrap();
     }
 }
 
@@ -839,7 +885,7 @@ fn hex(b: &[u8]) -> String {
 
 #[test]
 fn shared_transcript_vectors_are_reproduced() {
-    let mut out = String::from("{\n  \"description\": \"Protocol v2 handshakes (L21) generated by the Rust implementation (latticeshield-crypto tests/v2_handshake.rs) with a fixed-seed RNG; a regression and interop fixture for the JS SDK, not an independent proof. One complete handshake per suite with client authentication: m1, m2, m3 frames, transcript_hash = H(m1 || m2 up to the signature), client_auth_hash = H(m1 || m2), the derived traffic keys, and the verifying keys that check the server signature (context latticeshield-v2-server-hello over transcript_hash) and the client signature (context latticeshield-v2-client-auth over client_auth_hash).\",\n  \"suites\": [\n");
+    let mut out = String::from("{\n  \"description\": \"Protocol v2 handshakes (L21) generated by the Rust implementation (latticeshield-crypto tests/v2_handshake.rs) with a fixed-seed RNG; a regression and interop fixture for the JS SDK, not an independent proof. One complete handshake per suite with client authentication: m1, m2, m3 frames (m3 body = key_id, the 48-byte SHA-384 fingerprint of the client verifying-key file, then the signature), transcript_hash = H(m1 || m2 up to the signature), client_auth_hash = H(m1 || m2), the derived traffic keys, and the verifying keys that check the server signature (context latticeshield-v2-server-hello over transcript_hash) and the client signature (context latticeshield-v2-client-auth over client_auth_hash).\",\n  \"suites\": [\n");
     for (i, suite) in BOTH.into_iter().enumerate() {
         let (c, s) = pair(suite, true);
         let a = run(&c, &s, 1000 + i as u64);
@@ -895,6 +941,14 @@ fn shared_transcript_vectors_are_reproduced() {
             &sig,
         )
         .unwrap();
+        // M3 = key_id (fingerprint of the client key) | signature over the
+        // client-auth hash under the client-auth context.
+        let client_vk = c.client_key.as_ref().unwrap().verifying_key();
+        assert_eq!(m3[HEADER_LEN..HEADER_LEN + KEY_ID_LEN], key_id(&client_vk));
+        let m3_sig =
+            sig::Signature::from_bytes(alg(suite), &m3[HEADER_LEN + KEY_ID_LEN..]).unwrap();
+        let cah = client_auth_hash(&a.m1, &a.m2).unwrap();
+        sig::verify(&client_vk, &cah, CLIENT_AUTH_CONTEXT, &m3_sig).unwrap();
     }
     out.push_str("  ]\n}\n");
     let path = concat!(
@@ -905,4 +959,171 @@ fn shared_transcript_vectors_are_reproduced() {
         std::fs::write(path, &out).unwrap();
     }
     assert_eq!(std::fs::read_to_string(path).unwrap(), out);
+}
+
+/// Raw key id: the SHA-384 fingerprint of the verifying-key file.
+fn key_id(vk: &VerifyingKey) -> [u8; KEY_ID_LEN] {
+    let h = fingerprint(vk);
+    let v: Vec<u8> = (0..h.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+        .collect();
+    v.try_into().unwrap()
+}
+
+/// M3 with an arbitrary key id, signed by `signer` over the right client-auth hash.
+fn crafted_m3(
+    suite: SuiteId,
+    m1: &[u8],
+    m2: &[u8],
+    id: [u8; KEY_ID_LEN],
+    signer: &SigningKey,
+) -> Vec<u8> {
+    let h = client_auth_hash(m1, m2).unwrap();
+    let signature = sig::sign(signer, &h, CLIENT_AUTH_CONTEXT, &mut rng(999)).unwrap();
+    ClientAuth {
+        suite,
+        key_id: id,
+        signature: signature.as_bytes().to_vec(),
+    }
+    .encode()
+    .unwrap()
+}
+
+#[test]
+fn server_looks_the_client_key_up_by_id_and_verifies_once() {
+    for suite in BOTH {
+        let a = alg(suite);
+        let o = alg(SuiteId::ALL.into_iter().find(|x| *x != suite).unwrap());
+        let (ka, kb) = (key(a, 2), key(a, 3));
+        let other_alg = key(o, 4);
+        let mut accepted: Vec<VerifyingKey> = (20..36).map(|t| key(a, t).verifying_key()).collect();
+        accepted.extend([
+            ka.verifying_key(),
+            kb.verifying_key(),
+            other_alg.verifying_key(),
+        ]);
+        let s = server(&[suite], a, Some(accepted));
+        let c = client(&[suite], a, None);
+        let state = |seed| {
+            let mut r = rng(seed);
+            let (_, m1) = ClientHandshake::start(&c, &mut r).unwrap();
+            let resp = server_respond(&s, &m1, &mut r).unwrap();
+            let ServerNext::AwaitClientAuth(st) = resp.next else {
+                panic!("client auth not requested")
+            };
+            (m1, resp.server_hello, st)
+        };
+        // Two accepted keys, each authenticates under its own id.
+        for k in [&ka, &kb] {
+            let (m1, m2, st) = state(300);
+            let session = st
+                .finish(&crafted_m3(suite, &m1, &m2, key_id(&k.verifying_key()), k))
+                .unwrap();
+            assert_eq!(session.peer_key(), Some(&k.verifying_key()));
+            assert_eq!(
+                session.peer_fingerprint(),
+                Some(fingerprint(&k.verifying_key()))
+            );
+        }
+        // Proof by structure that an unknown id runs no verification: the signature
+        // is valid under an accepted key (ka), yet the M3 is rejected, so the server
+        // did not search the accepted keys by trying signatures.
+        for id in [[0u8; KEY_ID_LEN], key_id(&key(a, 99).verifying_key())] {
+            let (m1, m2, st) = state(301);
+            assert_eq!(
+                st.finish(&crafted_m3(suite, &m1, &m2, id, &ka))
+                    .unwrap_err(),
+                HandshakeError::ClientAuthenticationFailed
+            );
+        }
+        // Exactly one verification: the id of kb with a valid signature by ka is
+        // rejected, so only kb, the key the id names, was tried.
+        let (m1, m2, st) = state(302);
+        assert_eq!(
+            st.finish(&crafted_m3(
+                suite,
+                &m1,
+                &m2,
+                key_id(&kb.verifying_key()),
+                &ka
+            ))
+            .unwrap_err(),
+            HandshakeError::ClientAuthenticationFailed
+        );
+        // The id of an accepted key of the other algorithm is rejected.
+        let (m1, m2, st) = state(303);
+        assert_eq!(
+            st.finish(&crafted_m3(
+                suite,
+                &m1,
+                &m2,
+                key_id(&other_alg.verifying_key()),
+                &ka
+            ))
+            .unwrap_err(),
+            HandshakeError::ClientAuthenticationFailed
+        );
+        // The honest client sends its own id.
+        let (c2, _) = pair(suite, true);
+        let mut r = rng(304);
+        let (hs, m1) = ClientHandshake::start(&c2, &mut r).unwrap();
+        let resp = server_respond(&s, &m1, &mut r).unwrap();
+        let m3 = hs
+            .finish(&resp.server_hello, &mut r)
+            .unwrap()
+            .client_auth
+            .unwrap();
+        let decoded = ClientAuth::decode(suite, &m3).unwrap();
+        assert_eq!(decoded.key_id, key_id(&ka.verifying_key()));
+        let ServerNext::AwaitClientAuth(st) = resp.next else {
+            panic!()
+        };
+        assert_eq!(
+            st.finish(&m3).unwrap().peer_key(),
+            Some(&ka.verifying_key())
+        );
+    }
+}
+
+#[test]
+fn invalid_configurations_are_refused_without_a_frame() {
+    use SignatureAlgorithm::{MlDsa65 as K65, MlDsa87 as K87};
+    let mut r = rng(400);
+    let (_, m1) = ClientHandshake::start(&client(&[S2], K87, None), &mut r).unwrap();
+    let k87 = |t| key(K87, t).verifying_key();
+    let k65 = |t| key(K65, t).verifying_key();
+    let bad_servers = [
+        ("no allowed suite", server(&[], K87, None)),
+        (
+            "no allowed suite of the signing key",
+            server(&[S1], K87, None),
+        ),
+        (
+            "client auth with an empty list",
+            server(&[S2], K87, Some(vec![])),
+        ),
+        (
+            "client auth with only other-algorithm keys",
+            server(&[S1, S2], K87, Some(vec![k65(2)])),
+        ),
+    ];
+    for (case, s) in &bad_servers {
+        // Refused before M1 is even read: a valid M1 and garbage give the same error.
+        for input in [&m1[..], &[][..], &[9, 9][..]] {
+            let e = server_respond(s, input, &mut r).unwrap_err();
+            assert_eq!(e, HandshakeError::InvalidConfig, "{case}");
+            assert_eq!(e.error_reason(), None, "{case}");
+            assert_eq!(e.error_frame(), None, "{case}");
+        }
+    }
+    // Control: the same shapes with a matching key are valid.
+    let ok = server(&[S1, S2], K87, Some(vec![k65(2), k87(2)]));
+    assert!(server_respond(&ok, &m1, &mut r).is_ok());
+    // Client: no configured suite matches the pinned key's algorithm.
+    for (suites, pinned) in [(&[S2][..], K65), (&[S1][..], K87)] {
+        let e = ClientHandshake::start(&client(suites, pinned, None), &mut r).unwrap_err();
+        assert_eq!(e, HandshakeError::InvalidConfig);
+        assert_eq!(e.error_frame(), None);
+    }
 }

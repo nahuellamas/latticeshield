@@ -9,7 +9,7 @@ use latticeshield_crypto::suite::SuiteId;
 use latticeshield_crypto::wire::{
     client_auth_hash, server_hello_signed_len, transcript_hash, ClientAuth, ClientHello,
     ErrorFrame, ErrorReason, FrameHeader, MessageType, Offer, ServerHello, WireError, HEADER_LEN,
-    MAX_OFFERED_SUITES,
+    KEY_ID_LEN, MAX_OFFERED_SUITES,
 };
 
 // `tests/vectors/v2_wire.json` is a tracked file of this repository, written by
@@ -66,6 +66,7 @@ fn m2(suite: SuiteId) -> ServerHello {
 fn m3(suite: SuiteId) -> ClientAuth {
     ClientAuth {
         suite,
+        key_id: fill(10, KEY_ID_LEN).try_into().unwrap(),
         signature: fill(9, suite.params().signature_len),
     }
 }
@@ -151,7 +152,12 @@ fn pinned_header_layouts() {
     assert_eq!(server_hello_signed_len(SuiteId::X25519MlKem768), 1161);
     assert_eq!(server_hello_signed_len(SuiteId::P384MlKem1024), 1706);
     let f = m3(SuiteId::X25519MlKem768).encode().unwrap();
-    assert_eq!(f[..5], [3, 0, 0, 0x0c, 0xed]);
+    // M3 body = key_id 48 | signature 3309 = 3357 = 0x0d1d.
+    assert_eq!(f[..5], [3, 0, 0, 0x0d, 0x1d]);
+    assert_eq!(f[5..5 + KEY_ID_LEN], fill(10, KEY_ID_LEN));
+    assert_eq!(f[5 + KEY_ID_LEN..], fill(9, 3309));
+    let f = m3(SuiteId::P384MlKem1024).encode().unwrap();
+    assert_eq!(f.len(), HEADER_LEN + KEY_ID_LEN + 4627);
 }
 
 #[test]
@@ -258,7 +264,7 @@ fn header_rejects_unknown_type_and_oversized_length_before_the_body() {
         }
     }
     assert_eq!(MessageType::ServerHello.max_body_len(), 6376);
-    assert_eq!(MessageType::ClientAuth.max_body_len(), 4627);
+    assert_eq!(MessageType::ClientAuth.max_body_len(), KEY_ID_LEN + 4627);
     assert_eq!(
         MessageType::ClientHello.max_body_len(),
         2 + 2 * MAX_OFFERED_SUITES + 32 + MAX_OFFERED_SUITES * (2 + 1665)
