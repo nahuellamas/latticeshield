@@ -11,7 +11,8 @@ JSON file, because the labels of their original SHA-256 fills are not known,
 recomputes every derived field with hashlib/hmac (HKDF written out from
 RFC 5869), independently of the Rust code, and rewrites the file in place.
 It regenerates ikm_sha256, prk, traffic_key_c2s, traffic_key_s2c,
-confirmation_key and confirmation_mac; every other field (description, method,
+confirmation_key, confirmation_mac and client_auth_key (label 'client auth',
+32 bytes, L46); every other field (description, method,
 suite_id, hash and all inputs) is read from the file and written back as is.
 An unchanged file means the derived values are reproduced byte for byte.
 """
@@ -61,6 +62,7 @@ def derive(v):
     v["traffic_key_s2c"] = hkdf_expand(name, prk, info(b"s2c traffic"), 32).hex()
     v["confirmation_key"] = confirm.hex()
     v["confirmation_mac"] = hmac.new(confirm, th, name).hexdigest()
+    v["client_auth_key"] = hkdf_expand(name, prk, info(b"client auth"), 32).hex()
 
 
 if __name__ == "__main__":

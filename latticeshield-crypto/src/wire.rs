@@ -21,10 +21,13 @@
 //! - M2 body: `version u8 = 2 | suite_id u16 | server_nonce 32 | ecdh_public |
 //!   kem_ciphertext | client_auth_required u8 (0 or 1) | signature | confirmation_mac`.
 //!   The suite must be known; every field has its registry length.
-//! - M3 body: `key_id 48 | signature`, the signature of the length of the suite
-//!   chosen in M2. `key_id` is the SHA-384 fingerprint of the client's
-//!   verifying-key file (`keyfile::fingerprint`, as raw bytes); it only tells the
-//!   server which accepted key to verify with and is not itself authenticated.
+//! - M3 body: AES-256-GCM ciphertext of `key_id 48 | signature`, then the 16-byte
+//!   tag; [`client_auth_body_len`] bytes for the suite chosen in M2. Key: the
+//!   single-use `client auth` key of the key schedule; nonce: 12 zero bytes; AAD:
+//!   the 5-byte M3 frame header || `th`. This layer checks only the length; the
+//!   handshake decrypts and splits the plaintext. `key_id` is the SHA-384
+//!   fingerprint of the client's verifying-key file (`keyfile::fingerprint`, as
+//!   raw bytes); it tells the server which accepted key to verify with.
 //! - Error body: `reason u8`, exactly one byte, no free text. Sent instead of the
 //!   next message on a fatal handshake error, then the connection closes. It is
 //!   not part of any transcript; unknown reason codes decode to
@@ -43,7 +46,7 @@
 use sha2::{Digest, Sha256, Sha384};
 use thiserror::Error;
 
-use crate::schedule::NONCE_LEN;
+use crate::schedule::{CLIENT_AUTH_TAG_LEN, NONCE_LEN};
 use crate::suite::{HashAlgorithm, SuiteId, SuiteParams};
 
 pub const PROTOCOL_VERSION: u8 = 2;
@@ -125,6 +128,27 @@ fn max_over(f: impl Fn(&SuiteParams) -> usize) -> usize {
         .unwrap_or(0)
 }
 
+fn client_auth_len(p: &SuiteParams) -> usize {
+    KEY_ID_LEN + p.signature_len + CLIENT_AUTH_TAG_LEN
+}
+
+/// Exact M3 body length (ciphertext and tag) for `suite`.
+pub fn client_auth_body_len(suite: SuiteId) -> usize {
+    client_auth_len(suite.params())
+}
+
+/// The M3 frame header for `suite`, part of the M3 AAD.
+pub fn client_auth_header(suite: SuiteId) -> [u8; HEADER_LEN] {
+    let len = (client_auth_body_len(suite) as u32).to_be_bytes();
+    [
+        MessageType::ClientAuth.wire_id(),
+        len[0],
+        len[1],
+        len[2],
+        len[3],
+    ]
+}
+
 /// Length of the M2 frame prefix covered by the transcript hash (header included).
 pub fn server_hello_signed_len(suite: SuiteId) -> usize {
     HEADER_LEN + signed_body_len(suite.params())
@@ -159,7 +183,7 @@ impl MessageType {
                 2 + MAX_OFFERED_SUITES * (2 + 2 + max_over(key_share_len)) + NONCE_LEN
             }
             MessageType::ServerHello => max_over(server_hello_body_len),
-            MessageType::ClientAuth => KEY_ID_LEN + max_over(|p| p.signature_len),
+            MessageType::ClientAuth => max_over(client_auth_len),
             MessageType::Error => 1,
         }
     }
@@ -487,8 +511,8 @@ impl ServerHello {
 pub struct ClientAuth {
     /// Suite chosen in M2; not carried on the wire.
     pub suite: SuiteId,
-    pub key_id: [u8; KEY_ID_LEN],
-    pub signature: Vec<u8>,
+    /// Opaque: encrypted `key_id | signature` and the tag.
+    pub ciphertext: Vec<u8>,
 }
 
 impl ClientAuth {
@@ -498,22 +522,13 @@ impl ClientAuth {
 
     pub fn decode_body(suite: SuiteId, body: &[u8]) -> Result<Self, WireError> {
         let mut r = Reader(body);
-        let mut key_id = [0; KEY_ID_LEN];
-        key_id.copy_from_slice(r.take(KEY_ID_LEN)?);
-        let signature = r.take(suite.params().signature_len)?.to_vec();
+        let ciphertext = r.take(client_auth_body_len(suite))?.to_vec();
         r.finish()?;
-        Ok(Self {
-            suite,
-            key_id,
-            signature,
-        })
+        Ok(Self { suite, ciphertext })
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, WireError> {
-        let f = frame(
-            MessageType::ClientAuth,
-            [&self.key_id[..], &self.signature].concat(),
-        )?;
+        let f = frame(MessageType::ClientAuth, self.ciphertext.clone())?;
         canonical(self, f, |b| Self::decode(self.suite, b))
     }
 }

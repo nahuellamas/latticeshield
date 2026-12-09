@@ -3,16 +3,23 @@
 //! `ikm = ss_ecdh || ss_mlkem || ct_mlkem || ecdh_pk_client || ecdh_pk_server || mlkem_ek`,
 //! `prk = HKDF-Extract(salt = client_nonce || server_nonce, ikm)` and, per key,
 //! `HKDF-Expand(prk, "latticeshield-v2 " || label || suite_id (u16 BE) || th, len)`
-//! with labels `c2s traffic`, `s2c traffic` (32 bytes, AES-256-GCM) and `confirm`
-//! (hash length). The confirmation MAC is `HMAC(confirm key, th)`. The hash is
-//! the suite's; every input length comes from the suite registry.
+//! with labels `c2s traffic`, `s2c traffic`, `client auth` (32 bytes, AES-256-GCM)
+//! and `confirm` (hash length). The confirmation MAC is `HMAC(confirm key, th)`.
+//! The client-auth key encrypts exactly one message (M3) with a nonce of 12 zero
+//! bytes; [`KeySchedule::take_client_auth_key`] hands it out once and
+//! [`ClientAuthKey::seal`] / [`ClientAuthKey::open`] consume it, so the fixed
+//! nonce is never used twice under one key. The hash is the suite's; every input
+//! length comes from the suite registry.
 //!
 //! Wiping: the combiner output, the traffic keys and the confirmation key are
 //! zeroized on drop. Two intermediate states are not: the HKDF state holding the
 //! prk (`hkdf` 0.12) and the HMAC state keyed with the confirmation key while a
-//! MAC is computed or verified (`hmac` 0.12). Neither crate version implements
-//! zeroize, so these copies stay in freed memory until it is reused.
+//! MAC is computed or verified (`hmac` 0.12), and the AES key schedule built from
+//! the client-auth key (`aes-gcm` 0.10 without its `zeroize` feature). These
+//! copies stay in freed memory until it is reused.
 
+use aes_gcm::aead::{Aead, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
 use hkdf::hmac::{Hmac, Mac};
 use hkdf::Hkdf;
 use sha2::{Sha256, Sha384};
@@ -23,11 +30,14 @@ use crate::suite::{HashAlgorithm, SuiteId};
 
 pub const NONCE_LEN: usize = 32;
 pub const TRAFFIC_KEY_LEN: usize = 32;
+/// AES-256-GCM tag appended to the client-auth ciphertext.
+pub const CLIENT_AUTH_TAG_LEN: usize = 16;
 
 const PROTOCOL_LABEL: &[u8] = b"latticeshield-v2 ";
 const LABEL_C2S: &[u8] = b"c2s traffic";
 const LABEL_S2C: &[u8] = b"s2c traffic";
 const LABEL_CONFIRM: &[u8] = b"confirm";
+const LABEL_CLIENT_AUTH: &[u8] = b"client auth";
 
 /// Input named in a [`ScheduleError::WrongLength`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +61,8 @@ pub enum ScheduleError {
     },
     #[error("confirmation MAC rejected")]
     ConfirmationFailed,
+    #[error("client authentication message does not decrypt")]
+    ClientAuthDecryptionFailed,
 }
 
 /// Combiner inputs. Named fields, so two inputs of equal length (the two ECDH
@@ -171,6 +183,43 @@ impl TrafficKey {
     }
 }
 
+/// Single-use AES-256-GCM key for the ClientAuth message. Zeroized on drop, no
+/// Clone; sealing or opening consumes it.
+pub struct ClientAuthKey(Zeroizing<[u8; TRAFFIC_KEY_LEN]>);
+
+impl ClientAuthKey {
+    pub fn as_bytes(&self) -> &[u8; TRAFFIC_KEY_LEN] {
+        &self.0
+    }
+
+    fn cipher(&self) -> Aes256Gcm {
+        <Aes256Gcm as aes_gcm::KeyInit>::new(self.0.as_ref().into())
+    }
+
+    /// `plaintext` encrypted with the zero nonce and `aad`, then the 16-byte tag.
+    pub fn seal(self, aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+        let msg = Payload {
+            msg: plaintext,
+            aad,
+        };
+        self.cipher()
+            .encrypt(&Nonce::default(), msg)
+            .expect("AES-GCM accepts a message of this size")
+    }
+
+    /// Decrypts and authenticates what [`ClientAuthKey::seal`] produced.
+    pub fn open(self, aad: &[u8], ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, ScheduleError> {
+        let msg = Payload {
+            msg: ciphertext,
+            aad,
+        };
+        self.cipher()
+            .decrypt(&Nonce::default(), msg)
+            .map(Zeroizing::new)
+            .map_err(|_| ScheduleError::ClientAuthDecryptionFailed)
+    }
+}
+
 /// HMAC key for the confirmation MAC (suite hash length). This buffer is zeroized
 /// on drop, no Clone; the HMAC state built from it in [`ConfirmationKey::mac`] and
 /// [`ConfirmationKey::verify`] is not (see the module note).
@@ -210,11 +259,12 @@ impl ConfirmationKey {
     }
 }
 
-/// The three keys of L21.
+/// The keys of L21 and the client-auth key (L46).
 pub struct KeySchedule {
     c2s: TrafficKey,
     s2c: TrafficKey,
     confirm: ConfirmationKey,
+    client_auth: Option<ClientAuthKey>,
 }
 
 impl KeySchedule {
@@ -241,6 +291,7 @@ impl KeySchedule {
         let mut confirm = Zeroizing::new(vec![0u8; suite.params().hash_output_len]);
         prk.expand(&info(LABEL_CONFIRM), &mut confirm);
         Ok(Self {
+            client_auth: Some(ClientAuthKey(traffic(LABEL_CLIENT_AUTH).0)),
             c2s: traffic(LABEL_C2S),
             s2c: traffic(LABEL_S2C),
             confirm: ConfirmationKey {
@@ -262,6 +313,11 @@ impl KeySchedule {
         &self.confirm
     }
 
+    /// The client-auth key on the first call, `None` afterwards.
+    pub fn take_client_auth_key(&mut self) -> Option<ClientAuthKey> {
+        self.client_auth.take()
+    }
+
     /// `(c2s, s2c)`, dropping (and wiping) the confirmation key.
     pub fn into_traffic_keys(self) -> (TrafficKey, TrafficKey) {
         (self.c2s, self.s2c)
@@ -277,7 +333,7 @@ macro_rules! redacted_debug {
         }
     )*};
 }
-redacted_debug!(TrafficKey, ConfirmationKey, KeySchedule);
+redacted_debug!(TrafficKey, ConfirmationKey, ClientAuthKey, KeySchedule);
 
 #[cfg(test)]
 mod tests {

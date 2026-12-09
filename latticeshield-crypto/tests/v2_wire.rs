@@ -5,11 +5,12 @@
 //! `struct`/`hashlib`, standard library only) from the wire layout, independently
 //! of this crate; see its "method" field.
 
+use latticeshield_crypto::schedule::CLIENT_AUTH_TAG_LEN;
 use latticeshield_crypto::suite::SuiteId;
 use latticeshield_crypto::wire::{
-    client_auth_hash, server_hello_signed_len, transcript_hash, ClientAuth, ClientHello,
-    ErrorFrame, ErrorReason, FrameHeader, MessageType, Offer, ServerHello, WireError, HEADER_LEN,
-    KEY_ID_LEN, MAX_OFFERED_SUITES,
+    client_auth_body_len, client_auth_hash, client_auth_header, server_hello_signed_len,
+    transcript_hash, ClientAuth, ClientHello, ErrorFrame, ErrorReason, FrameHeader, MessageType,
+    Offer, ServerHello, WireError, HEADER_LEN, KEY_ID_LEN, MAX_OFFERED_SUITES,
 };
 
 // `tests/vectors/v2_wire.json` is a tracked file of this repository, written by
@@ -66,8 +67,7 @@ fn m2(suite: SuiteId) -> ServerHello {
 fn m3(suite: SuiteId) -> ClientAuth {
     ClientAuth {
         suite,
-        key_id: fill(10, KEY_ID_LEN).try_into().unwrap(),
-        signature: fill(9, suite.params().signature_len),
+        ciphertext: fill(9, client_auth_body_len(suite)),
     }
 }
 
@@ -152,12 +152,19 @@ fn pinned_header_layouts() {
     assert_eq!(server_hello_signed_len(SuiteId::X25519MlKem768), 1161);
     assert_eq!(server_hello_signed_len(SuiteId::P384MlKem1024), 1706);
     let f = m3(SuiteId::X25519MlKem768).encode().unwrap();
-    // M3 body = key_id 48 | signature 3309 = 3357 = 0x0d1d.
-    assert_eq!(f[..5], [3, 0, 0, 0x0d, 0x1d]);
-    assert_eq!(f[5..5 + KEY_ID_LEN], fill(10, KEY_ID_LEN));
-    assert_eq!(f[5 + KEY_ID_LEN..], fill(9, 3309));
+    // M3 body = AES-256-GCM(key_id 48 | signature 3309) | tag 16 = 3373 = 0x0d2d,
+    // opaque to the wire layer.
+    assert_eq!(f[..5], [3, 0, 0, 0x0d, 0x2d]);
+    assert_eq!(f[..5], client_auth_header(SuiteId::X25519MlKem768));
+    assert_eq!(f[5..], fill(9, 3373));
+    assert_eq!(client_auth_body_len(SuiteId::X25519MlKem768), 3373);
     let f = m3(SuiteId::P384MlKem1024).encode().unwrap();
-    assert_eq!(f.len(), HEADER_LEN + KEY_ID_LEN + 4627);
+    assert_eq!(
+        f.len(),
+        HEADER_LEN + KEY_ID_LEN + 4627 + CLIENT_AUTH_TAG_LEN
+    );
+    assert_eq!(f[..5], client_auth_header(SuiteId::P384MlKem1024));
+    assert_eq!(client_auth_body_len(SuiteId::P384MlKem1024), 4691);
 }
 
 #[test]
@@ -264,7 +271,10 @@ fn header_rejects_unknown_type_and_oversized_length_before_the_body() {
         }
     }
     assert_eq!(MessageType::ServerHello.max_body_len(), 6376);
-    assert_eq!(MessageType::ClientAuth.max_body_len(), KEY_ID_LEN + 4627);
+    assert_eq!(
+        MessageType::ClientAuth.max_body_len(),
+        KEY_ID_LEN + 4627 + CLIENT_AUTH_TAG_LEN
+    );
     assert_eq!(
         MessageType::ClientHello.max_body_len(),
         2 + 2 * MAX_OFFERED_SUITES + 32 + MAX_OFFERED_SUITES * (2 + 1665)
@@ -443,7 +453,9 @@ fn encoders_refuse_what_has_no_canonical_encoding() {
     assert_eq!(bad.encode(), Err(WireError::NotCanonical));
     assert_eq!(bad.encode_signed_part(), Err(WireError::NotCanonical));
     let mut bad = m3(suite);
-    bad.signature.push(0);
+    bad.ciphertext.push(0);
+    assert_eq!(bad.encode(), Err(WireError::NotCanonical));
+    bad.ciphertext.truncate(client_auth_body_len(suite) - 1);
     assert_eq!(bad.encode(), Err(WireError::NotCanonical));
     for offers in [
         vec![],

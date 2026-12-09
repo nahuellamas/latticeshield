@@ -26,8 +26,10 @@ All notable changes to LatticeShield will be documented in this file.
 - `latticeshield-crypto` gained the v2 handshake state machines
   (`handshake_v2`: sans-I/O client and server, suite negotiation, server
   signature and confirmation MAC, optional client authentication whose
-  message names the client key by its SHA-384 fingerprint so the server
-  verifies one signature, configuration checks before anything is sent), a typed
+  message is encrypted under a single-use key from the key schedule and names
+  the client key by its SHA-384 fingerprint so the server verifies one
+  signature, also for an unknown fingerprint, against a dummy key; client and
+  server configurations validated once when they are built), a typed
   error frame, validated transcript hash inputs, the Python generators of the
   wire and key schedule vectors and shared handshake transcripts; they are
   not yet used by the protocol.

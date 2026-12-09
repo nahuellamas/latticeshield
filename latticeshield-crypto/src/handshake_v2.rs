@@ -14,15 +14,17 @@
 //! version, suite (offered, allowed, and of the pinned key's algorithm, compared
 //! explicitly), key exchange, key schedule, server signature over `th` with the
 //! server-hello context, confirmation MAC. The server accepts M3 only in the
-//! state that requested it: it looks the accepted key up by the M3 key id and
-//! verifies the client signature over the client-auth hash with the client-auth
-//! context once, with that key only.
+//! state that requested it: it decrypts M3 with the single-use client-auth key
+//! (a failure is a client-authentication failure), looks the accepted key up by
+//! the key id inside and verifies the client signature over the client-auth hash
+//! with the client-auth context once, with that key only.
 //!
-//! Configurations are checked first. The client offers only the configured
-//! suites of its pinned key's algorithm and refuses to start without one. The
-//! server returns [`HandshakeError::InvalidConfig`] (no error frame) before
-//! reading M1 when no allowed suite matches its signing key, or when client
-//! authentication is on without an accepted key of that algorithm.
+//! Configurations are validated once, by [`ClientConfig::new`] and
+//! [`ServerConfig::new`], which return [`HandshakeError::InvalidConfig`] (no
+//! error frame): a client needs 1 to [`MAX_OFFERED_SUITES`] distinct suites, at
+//! least one of its pinned key's algorithm (it offers only those); a server
+//! needs an allowed suite of its signing key's algorithm and, with client
+//! authentication on, an accepted key of that algorithm.
 //!
 //! Every error names the error frame the caller should send
 //! ([`HandshakeError::error_frame`]); errors carry no secret material.
@@ -40,9 +42,9 @@ use crate::sig::{
 };
 use crate::suite::SuiteId;
 use crate::wire::{
-    client_auth_hash, server_hello_signed_len, transcript_hash, ClientAuth, ClientHello,
-    ErrorFrame, ErrorReason, MessageType, Offer, ServerHello, WireError, KEY_ID_LEN,
-    MAX_OFFERED_SUITES,
+    client_auth_hash, client_auth_header, server_hello_signed_len, transcript_hash, ClientAuth,
+    ClientHello, ErrorFrame, ErrorReason, MessageType, Offer, ServerHello, WireError, HEADER_LEN,
+    KEY_ID_LEN, MAX_OFFERED_SUITES,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
@@ -124,21 +126,113 @@ fn receive<T>(
     Ok(decode(frame)?)
 }
 
-/// Client configuration. `suites` is the offer, in preference order.
+/// Validated client configuration.
 pub struct ClientConfig {
-    pub suites: Vec<SuiteId>,
-    /// Pinned server verifying key; its algorithm limits the acceptable suites.
-    pub server_key: VerifyingKey,
-    /// Used only when the server requires client authentication.
-    pub client_key: Option<SigningKey>,
+    suites: Vec<SuiteId>,
+    server_key: VerifyingKey,
+    client_key: Option<(SigningKey, [u8; KEY_ID_LEN])>,
 }
 
-/// Server configuration. `suites` is the allowed list, in preference order.
+impl ClientConfig {
+    /// `suites` is the offer in preference order; `server_key` is the pinned
+    /// server key, whose algorithm limits the acceptable suites; `client_key` is
+    /// used only when the server requires client authentication.
+    pub fn new(
+        suites: Vec<SuiteId>,
+        server_key: VerifyingKey,
+        client_key: Option<SigningKey>,
+    ) -> Result<Self, HandshakeError> {
+        let duplicate = suites
+            .iter()
+            .enumerate()
+            .any(|(i, x)| suites[..i].contains(x));
+        let pinned = server_key.algorithm();
+        let usable = suites.iter().any(|s| s.params().signature == pinned);
+        if suites.len() > MAX_OFFERED_SUITES || duplicate || !usable {
+            return Err(HandshakeError::InvalidConfig);
+        }
+        let client_key = client_key.map(|k| {
+            let id = key_id(&k.verifying_key());
+            (k, id)
+        });
+        Ok(Self {
+            suites,
+            server_key,
+            client_key,
+        })
+    }
+}
+
+/// Public seed of the dummy verifying key (never an accepted key: its result is
+/// discarded).
+const DUMMY_SEED: &[u8; 32] = b"latticeshield-v2-dummy-client-vk";
+
+/// Accepted client keys of the signing key's algorithm with their ids, and the
+/// dummy key verified against when an id is unknown.
+struct ClientAuthPolicy {
+    accepted: Vec<([u8; KEY_ID_LEN], VerifyingKey)>,
+    dummy: VerifyingKey,
+}
+
+impl ClientAuthPolicy {
+    /// Compares every entry without stopping early, so the scan time does not
+    /// depend on where, or whether, the id is found.
+    fn find(&self, id: &[u8]) -> Option<&VerifyingKey> {
+        let mut found = None;
+        for (kid, key) in &self.accepted {
+            let diff = kid.iter().zip(id).fold(0u8, |acc, (a, b)| acc | (a ^ b));
+            if diff == 0 && found.is_none() {
+                found = Some(key);
+            }
+        }
+        found
+    }
+}
+
+/// Validated server configuration.
 pub struct ServerConfig {
-    pub suites: Vec<SuiteId>,
-    pub signing_key: SigningKey,
-    /// `Some` requires client authentication with one of these keys.
-    pub client_keys: Option<Vec<VerifyingKey>>,
+    suites: Vec<SuiteId>,
+    signing_key: SigningKey,
+    client_auth: Option<ClientAuthPolicy>,
+}
+
+impl ServerConfig {
+    /// `suites` is the allowed list in preference order; `client_keys` set to
+    /// `Some` requires client authentication with one of those keys.
+    pub fn new(
+        suites: Vec<SuiteId>,
+        signing_key: SigningKey,
+        client_keys: Option<Vec<VerifyingKey>>,
+    ) -> Result<Self, HandshakeError> {
+        let alg = signing_key.algorithm();
+        if !suites.iter().any(|s| s.params().signature == alg) {
+            return Err(HandshakeError::InvalidConfig);
+        }
+        let client_auth = match client_keys {
+            None => None,
+            Some(keys) => {
+                // The negotiated suite always has the signing key's algorithm, so
+                // keys of another algorithm can never authenticate.
+                let accepted: Vec<_> = keys
+                    .into_iter()
+                    .filter(|k| k.algorithm() == alg)
+                    .map(|k| (key_id(&k), k))
+                    .collect();
+                if accepted.is_empty() {
+                    return Err(HandshakeError::InvalidConfig);
+                }
+                let dummy = SigningKey::from_seed(alg, DUMMY_SEED)
+                    .map_err(|_| HandshakeError::Internal)?
+                    .verifying_key();
+                Some(ClientAuthPolicy { accepted, dummy })
+            }
+        };
+        Ok(Self {
+            suites,
+            signing_key,
+            client_auth,
+        })
+    }
 }
 
 /// Keys and identities of a completed handshake. Traffic keys are zeroized on
@@ -267,21 +361,14 @@ impl<'a> ClientHandshake<'a> {
         config: &'a ClientConfig,
         rng: &mut impl CryptoRngCore,
     ) -> Result<(Self, Vec<u8>), HandshakeError> {
-        let s = &config.suites;
-        let duplicate = s.iter().enumerate().any(|(i, x)| s[..i].contains(x));
-        if s.is_empty() || s.len() > MAX_OFFERED_SUITES || duplicate {
-            return Err(HandshakeError::InvalidConfig);
-        }
         // Offer (and generate shares for) only the suites the pinned key can sign.
         let pinned = config.server_key.algorithm();
-        let shares: Vec<_> = s
+        let shares: Vec<_> = config
+            .suites
             .iter()
             .filter(|suite| suite.params().signature == pinned)
             .map(|&suite| ClientKeyShare::generate(suite, rng))
             .collect();
-        if shares.is_empty() {
-            return Err(HandshakeError::InvalidConfig);
-        }
         let mut client_nonce = [0u8; NONCE_LEN];
         rng.fill_bytes(&mut client_nonce);
         let hello = ClientHello {
@@ -335,7 +422,7 @@ impl<'a> ClientHandshake<'a> {
             .complete(&m2.ecdh_public, &m2.kem_ciphertext)
             .map_err(HandshakeError::KeyExchange)?;
         let th = transcript_hash(&self.m1, &m2_frame[..server_hello_signed_len(suite)])?;
-        let keys = derive(suite, &kex, &self.hello, &m2, &th)?;
+        let mut keys = derive(suite, &kex, &self.hello, &m2, &th)?;
         let signature = Signature::from_bytes(suite.params().signature, &m2.signature)
             .map_err(|_| HandshakeError::ServerAuthenticationFailed)?;
         sig::verify(pinned, &th, SERVER_HELLO_CONTEXT, &signature)
@@ -344,17 +431,20 @@ impl<'a> ClientHandshake<'a> {
             .verify(&th, &m2.confirmation_mac)
             .map_err(|_| HandshakeError::ConfirmationFailed)?;
         let client_auth = if m2.client_auth_required {
-            let key = match &self.config.client_key {
-                Some(k) if k.algorithm() == suite.params().signature => k,
+            let (key, id) = match &self.config.client_key {
+                Some((k, id)) if k.algorithm() == suite.params().signature => (k, id),
                 _ => return Err(HandshakeError::ClientAuthUnavailable),
             };
             let h = client_auth_hash(&self.m1, m2_frame)?;
             let s = sig::sign(key, &h, CLIENT_AUTH_CONTEXT, rng)
                 .map_err(|_| HandshakeError::Internal)?;
+            let aad = [&client_auth_header(suite)[..], &th].concat();
+            let seal_key = keys
+                .take_client_auth_key()
+                .ok_or(HandshakeError::Internal)?;
             let m3 = ClientAuth {
                 suite,
-                key_id: key_id(&key.verifying_key()),
-                signature: s.as_bytes().to_vec(),
+                ciphertext: seal_key.seal(&aad, &[&id[..], s.as_bytes()].concat()),
             };
             Some(m3.encode().map_err(|_| HandshakeError::Internal)?)
         } else {
@@ -388,7 +478,7 @@ pub enum ServerNext<'a> {
 
 /// Server after sending M2 with `client_auth_required` set.
 pub struct ServerAwaitingClientAuth<'a> {
-    accepted: &'a [VerifyingKey],
+    policy: &'a ClientAuthPolicy,
     suite: SuiteId,
     keys: KeySchedule,
     th: Vec<u8>,
@@ -412,19 +502,7 @@ pub fn server_respond<'a>(
     m1_frame: &[u8],
     rng: &mut impl CryptoRngCore,
 ) -> Result<ServerResponse<'a>, HandshakeError> {
-    // The configuration is checked before anything is read or answered.
     let key_alg = config.signing_key.algorithm();
-    let servable = config
-        .suites
-        .iter()
-        .any(|s| s.params().signature == key_alg);
-    let no_client_key = config
-        .client_keys
-        .as_ref()
-        .is_some_and(|keys| !keys.iter().any(|k| k.algorithm() == key_alg));
-    if !servable || no_client_key {
-        return Err(HandshakeError::InvalidConfig);
-    }
     let hello = receive(m1_frame, ClientHello::decode)?;
     let suite = config
         .suites
@@ -442,7 +520,7 @@ pub fn server_respond<'a>(
         server_nonce,
         ecdh_public: share.ecdh_public_key().to_vec(),
         kem_ciphertext: share.ciphertext().to_vec(),
-        client_auth_required: config.client_keys.is_some(),
+        client_auth_required: config.client_auth.is_some(),
         signature: Vec::new(),
         confirmation_mac: Vec::new(),
     };
@@ -455,10 +533,10 @@ pub fn server_respond<'a>(
         .to_vec();
     m2.confirmation_mac = keys.confirmation().mac(&th).map_err(internal)?;
     let server_hello = m2.encode()?;
-    let next = match &config.client_keys {
+    let next = match &config.client_auth {
         None => ServerNext::Done(Session::new(suite, ChannelRole::Server, keys, th, None)),
-        Some(accepted) => ServerNext::AwaitClientAuth(ServerAwaitingClientAuth {
-            accepted,
+        Some(policy) => ServerNext::AwaitClientAuth(ServerAwaitingClientAuth {
+            policy,
             suite,
             keys,
             auth_hash: client_auth_hash(m1_frame, &server_hello)?,
@@ -470,26 +548,42 @@ pub fn server_respond<'a>(
 
 impl ServerAwaitingClientAuth<'_> {
     /// Checks the M3 frame (or a peer error frame) and completes the handshake.
-    pub fn finish(self, m3_frame: &[u8]) -> Result<Session, HandshakeError> {
+    pub fn finish(mut self, m3_frame: &[u8]) -> Result<Session, HandshakeError> {
         let m3 = receive(m3_frame, |f| ClientAuth::decode(self.suite, f))?;
-        let alg = self.suite.params().signature;
-        let signature = Signature::from_bytes(alg, &m3.signature)
-            .map_err(|_| HandshakeError::ClientAuthenticationFailed)?;
-        // Look the key up by id, then run exactly one verification; an unknown id
-        // or a key of another algorithm fails without any verification.
-        let peer = self
-            .accepted
-            .iter()
-            .find(|k| k.algorithm() == alg && key_id(k) == m3.key_id)
-            .ok_or(HandshakeError::ClientAuthenticationFailed)?;
-        sig::verify(peer, &self.auth_hash, CLIENT_AUTH_CONTEXT, &signature)
-            .map_err(|_| HandshakeError::ClientAuthenticationFailed)?;
-        Ok(Session::new(
-            self.suite,
-            ChannelRole::Server,
-            self.keys,
-            self.th,
-            Some(peer.clone()),
-        ))
+        let fail = HandshakeError::ClientAuthenticationFailed;
+        let open_key = self
+            .keys
+            .take_client_auth_key()
+            .ok_or(HandshakeError::Internal)?;
+        let aad = [&m3_frame[..HEADER_LEN], &self.th].concat();
+        let plain = open_key.open(&aad, &m3.ciphertext).map_err(|_| fail)?;
+        let (id, sig_bytes) = plain.split_at(KEY_ID_LEN);
+        let signature =
+            Signature::from_bytes(self.suite.params().signature, sig_bytes).map_err(|_| fail)?;
+        // Equal work: a known id is verified against its key, an unknown id against
+        // the dummy key with the result discarded, so both run exactly one
+        // verification and end in the same error and frame. This hides from a
+        // peer that completed M1/M2 whether an id is in the accepted list (and its
+        // position, see `find`). It does not hide a ciphertext that fails to
+        // decrypt (rejected before any verification), nor the outcome: success
+        // still reveals that the id and signature were good.
+        let peer = self.policy.find(id);
+        let valid = sig::verify(
+            peer.unwrap_or(&self.policy.dummy),
+            &self.auth_hash,
+            CLIENT_AUTH_CONTEXT,
+            &signature,
+        )
+        .is_ok();
+        match peer {
+            Some(peer) if valid => Ok(Session::new(
+                self.suite,
+                ChannelRole::Server,
+                self.keys,
+                self.th,
+                Some(peer.clone()),
+            )),
+            _ => Err(fail),
+        }
     }
 }
