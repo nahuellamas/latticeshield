@@ -244,3 +244,63 @@ fn errors_and_debug_carry_no_key_bytes() {
         "not a LatticeShield v2 key file (missing header); regenerate the key"
     );
 }
+
+// ── decode_key_pair: decode both files and run sig::check_key_pair ───────
+
+use latticeshield_crypto::keyfile::decode_key_pair;
+use latticeshield_crypto::sig::SigningKey;
+
+#[test]
+fn key_pair_helper_accepts_a_matching_pair() {
+    for (alg, _) in ALGS {
+        let (sk, vk) = generate(alg, &mut OsRng);
+        let (sk2, vk2) =
+            decode_key_pair(&encode_signing_key(&sk), &encode_verifying_key(&vk)).unwrap();
+        assert_eq!(
+            (sk2.as_bytes(), vk2.as_bytes()),
+            (sk.as_bytes(), vk.as_bytes())
+        );
+    }
+}
+
+#[test]
+fn key_pair_helper_rejects_a_mismatched_pair() {
+    for (alg, _) in ALGS {
+        let (sk, _) = generate(alg, &mut OsRng);
+        let (_, vk) = generate(alg, &mut OsRng);
+        let r = decode_key_pair(&encode_signing_key(&sk), &encode_verifying_key(&vk));
+        assert_eq!(r.map(|_| ()), Err(KeyFileError::KeyPairMismatch));
+    }
+}
+
+#[test]
+fn key_pair_helper_rejects_a_garbage_signing_key() {
+    for (alg, _) in ALGS {
+        let (sk, vk) = generate(alg, &mut OsRng);
+        let garbage = SigningKey::from_bytes(alg, &vec![0x55; sk.as_bytes().len()]).unwrap();
+        let r = decode_key_pair(&encode_signing_key(&garbage), &encode_verifying_key(&vk));
+        assert_eq!(r.map(|_| ()), Err(KeyFileError::KeyPairMismatch));
+    }
+}
+
+#[test]
+fn key_pair_helper_rejects_mixed_algorithms_and_bad_files() {
+    let (sk65, vk65) = generate(SignatureAlgorithm::MlDsa65, &mut OsRng);
+    let (sk87, vk87) = generate(SignatureAlgorithm::MlDsa87, &mut OsRng);
+    let mixed = Err(KeyFileError::AlgorithmMismatch);
+    let r = decode_key_pair(&encode_signing_key(&sk65), &encode_verifying_key(&vk87));
+    assert_eq!(r.map(|_| ()), mixed);
+    let r = decode_key_pair(&encode_signing_key(&sk87), &encode_verifying_key(&vk65));
+    assert_eq!(r.map(|_| ()), mixed);
+    // File errors pass through unchanged, signing file first.
+    let r = decode_key_pair(&[], &encode_verifying_key(&vk65));
+    assert_eq!(r.map(|_| ()), Err(KeyFileError::Truncated));
+    let r = decode_key_pair(&encode_signing_key(&sk65), &encode_signing_key(&sk65));
+    assert_eq!(
+        r.map(|_| ()),
+        Err(KeyFileError::WrongKind {
+            expected: KeyKind::Verifying,
+            found: KeyKind::Signing
+        })
+    );
+}

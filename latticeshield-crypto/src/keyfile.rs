@@ -9,7 +9,9 @@ use sha2::{Digest, Sha384};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::sig::{signing_key_len, verifying_key_len, SigningKey, VerifyingKey};
+use crate::sig::{
+    check_key_pair, signing_key_len, verifying_key_len, SigError, SigningKey, VerifyingKey,
+};
 use crate::suite::SignatureAlgorithm;
 
 pub const MAGIC: [u8; 4] = *b"LSK2";
@@ -35,6 +37,10 @@ pub enum KeyFileError {
     WrongKind { expected: KeyKind, found: KeyKind },
     #[error("key file body is {actual} bytes, expected {expected}")]
     WrongLength { expected: usize, actual: usize },
+    #[error("signing and verifying key files use different algorithms")]
+    AlgorithmMismatch,
+    #[error("signing key does not match the verifying key")]
+    KeyPairMismatch,
 }
 
 fn kind_id(kind: KeyKind) -> u8 {
@@ -113,6 +119,21 @@ pub fn decode_signing_key(bytes: &[u8]) -> Result<SigningKey, KeyFileError> {
 pub fn decode_verifying_key(bytes: &[u8]) -> Result<VerifyingKey, KeyFileError> {
     let (alg, body) = parse(bytes, KeyKind::Verifying)?;
     VerifyingKey::from_bytes(alg, body).map_err(|_| body_length_error(verifying_key_len(alg), body))
+}
+
+/// Decodes a signing-key file and its verifying-key file and runs
+/// [`check_key_pair`], so a loaded pair is always consistent.
+pub fn decode_key_pair(
+    signing: &[u8],
+    verifying: &[u8],
+) -> Result<(SigningKey, VerifyingKey), KeyFileError> {
+    let sk = decode_signing_key(signing)?;
+    let vk = decode_verifying_key(verifying)?;
+    check_key_pair(&sk, &vk).map_err(|e| match e {
+        SigError::AlgorithmMismatch => KeyFileError::AlgorithmMismatch,
+        _ => KeyFileError::KeyPairMismatch,
+    })?;
+    Ok((sk, vk))
 }
 
 /// SHA-384 over the encoded verifying-key file (header included, so the
