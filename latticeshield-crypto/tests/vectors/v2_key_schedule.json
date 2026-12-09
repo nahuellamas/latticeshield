@@ -1,5 +1,5 @@
 {
-  "description": "Protocol v2 combiner and key schedule vectors (L21), shared by the Rust crate and the JS SDK. ikm = ecdh_shared_secret || kem_shared_secret || kem_ciphertext || client_ecdh_public || server_ecdh_public || kem_encapsulation_key. prk = HKDF-Extract(hash, salt = client_nonce || server_nonce, ikm). info = 'latticeshield-v2 ' || label || suite_id (u16 BE) || transcript_hash, label in {'c2s traffic', 's2c traffic', 'confirm'}. Traffic keys: 32 bytes; confirmation key: hash length; confirmation_mac = HMAC(hash, confirmation_key, transcript_hash). ikm_sha256 = SHA-256(ikm) for every suite.",
+  "description": "Protocol v2 combiner and key schedule vectors (L21), shared by the Rust crate and the JS SDK. ikm = ecdh_shared_secret || kem_shared_secret || kem_ciphertext || client_ecdh_public || server_ecdh_public || kem_encapsulation_key. prk = HKDF-Extract(hash, salt = client_nonce || server_nonce, ikm). info = 'latticeshield-v2 ' || label || suite_id (u16 BE) || transcript_hash, label in {'c2s traffic', 's2c traffic', 'confirm', 'client auth'}. Traffic keys and client_auth_key (single-use AES-256-GCM key of the encrypted ClientAuth): 32 bytes; confirmation key: hash length; confirmation_mac = HMAC(hash, confirmation_key, transcript_hash). ikm_sha256 = SHA-256(ikm) for every suite.",
   "method": "Expected values computed with Python 3 hashlib/hmac (HKDF written out from RFC 5869), independent of the Rust code; inputs are SHA-256 counter-mode fills of fixed labels, not valid points or keys.",
   "suites": [
     {
@@ -19,7 +19,8 @@
       "traffic_key_c2s": "a6ce0aab8c4600abf04212a06944a5054b8a6ea0bdac543b63b24f3582a340fb",
       "traffic_key_s2c": "a947fbf87ef1d9b21234879d98812dce6ed03f1bb5e5a8f070e6f27b849bbb82",
       "confirmation_key": "8390df8bf625068ad63dd5bc58f6b33722e97be0d42dfbe72a591c9115fd6ca9",
-      "confirmation_mac": "b0358b7eb7861dffa5d05f1f541a2c9c40155af644ede83f322ea20123904627"
+      "confirmation_mac": "b0358b7eb7861dffa5d05f1f541a2c9c40155af644ede83f322ea20123904627",
+      "client_auth_key": "4d26cac8125755c60a81ceb1c9ce69002e263a7daddebe9192c2ee69a2578e55"
     },
     {
       "suite_id": "0002",
@@ -38,7 +39,8 @@
       "traffic_key_c2s": "93b1b722e7d1c8916fb8b24b7f00ccb91484d2b5d885711040e9ff1361a10614",
       "traffic_key_s2c": "0eff00772f82e11047504f960d5c49b8c1c096720b1523f752647f82d95a6d8b",
       "confirmation_key": "afe43e02159dff2761daa03bbe1f7a0bec1479780de3d34d99b893fa6d7458888ce18f8626daf8205be7e4b6096f6a4a",
-      "confirmation_mac": "47b1250d60a91cbf5a48f94fe26003cbe60555bdcfc787817fc930532259aac00386794b3e719da7a401dee3c64efc33"
+      "confirmation_mac": "47b1250d60a91cbf5a48f94fe26003cbe60555bdcfc787817fc930532259aac00386794b3e719da7a401dee3c64efc33",
+      "client_auth_key": "5da01592d5c67ceaee04d9e30d40ff1adc1475d0f982358d4605220ebb730b58"
     }
   ]
 }

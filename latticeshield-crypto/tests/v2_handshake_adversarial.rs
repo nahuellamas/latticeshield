@@ -1,13 +1,15 @@
 //! Adversarial cases for the protocol v2 handshake (L43, L44), adapted from the
 //! independent verifier's probe of T4.2b: forged and replayed server answers,
 //! the full negotiation matrix, M1 rewrites, crafted client authentication,
-//! hash helper misuse and a fixed-seed mutation sweep over M1, M2 and M3.
+//! hash helper misuse, the encrypted ClientAuth (L46) and a fixed-seed mutation
+//! sweep over M1, M2 and M3.
 
 use latticeshield_crypto::handshake_v2::{
     server_respond, ClientConfig, ClientFinished, ClientHandshake, HandshakeError,
     ServerAwaitingClientAuth, ServerConfig, ServerNext,
 };
 use latticeshield_crypto::keyfile::fingerprint;
+use latticeshield_crypto::schedule::ClientAuthKey;
 use latticeshield_crypto::sig::{
     self, SigningKey, VerifyingKey, CLIENT_AUTH_CONTEXT, CLOUD_COMMAND_CONTEXT,
     SERVER_HELLO_CONTEXT,
@@ -15,11 +17,14 @@ use latticeshield_crypto::sig::{
 use latticeshield_crypto::suite::{SignatureAlgorithm, SuiteId};
 use latticeshield_crypto::wire::{
     client_auth_hash, server_hello_signed_len, transcript_hash, ClientAuth, ClientHello,
-    ErrorReason, Offer, ServerHello, KEY_ID_LEN,
+    ErrorReason, Offer, ServerHello, WireError, HEADER_LEN, KEY_ID_LEN,
 };
+
+mod v2_common;
 use latticeshield_crypto::ChannelRole;
 use rand_core::{CryptoRng, RngCore};
 use sha2::{Digest, Sha256};
+use v2_common::{auth_plaintext, key_id, open_m3, seal_m3, ManualClient, Sealing};
 
 const S1: SuiteId = SuiteId::X25519MlKem768;
 const S2: SuiteId = SuiteId::P384MlKem1024;
@@ -88,11 +93,7 @@ fn key(a: SignatureAlgorithm, tag: u8) -> SigningKey {
 }
 
 fn ccfg(suites: &[SuiteId], pinned: VerifyingKey, client_key: Option<SigningKey>) -> ClientConfig {
-    ClientConfig {
-        suites: suites.to_vec(),
-        server_key: pinned,
-        client_key,
-    }
+    ClientConfig::new(suites.to_vec(), pinned, client_key).unwrap()
 }
 
 fn scfg(
@@ -100,11 +101,7 @@ fn scfg(
     signing_key: SigningKey,
     client_keys: Option<Vec<VerifyingKey>>,
 ) -> ServerConfig {
-    ServerConfig {
-        suites: suites.to_vec(),
-        signing_key,
-        client_keys,
-    }
+    ServerConfig::new(suites.to_vec(), signing_key, client_keys).unwrap()
 }
 
 fn sig_range(s: SuiteId) -> std::ops::Range<usize> {
@@ -133,14 +130,27 @@ fn await_state<'a>(
     }
 }
 
-/// Raw key id: the SHA-384 fingerprint of the verifying-key file.
-fn key_id(vk: &VerifyingKey) -> [u8; KEY_ID_LEN] {
-    let h = fingerprint(vk);
-    let v: Vec<u8> = (0..h.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
-        .collect();
-    v.try_into().unwrap()
+/// Server state awaiting M3 from a test client of `s` started with `seed`, and
+/// that client's `(m1, m2, th, client-auth key)`.
+fn manual_session(
+    srv: &ServerConfig,
+    s: SuiteId,
+    seed: u64,
+) -> (Sealing, ServerAwaitingClientAuth<'_>) {
+    let mc = ManualClient::start(s, &mut rng(seed));
+    let m1 = mc.m1.clone();
+    let (m2, st) = await_state(srv, &m1, seed + 1);
+    let (th, k) = mc.complete(&m2);
+    ((m1, m2, th, k), st)
+}
+
+/// `[4, 0, 0, 0, 1, 4]`: the authentication-failed error frame.
+const AUTH_FAILED_FRAME: [u8; 6] = [4, 0, 0, 0, 1, 4];
+
+fn assert_auth_failed(r: Result<impl std::fmt::Debug, HE>, what: &str) {
+    let e = r.expect_err(what);
+    assert_eq!(e, HE::ClientAuthenticationFailed, "{what}");
+    assert_eq!(e.error_frame().unwrap(), AUTH_FAILED_FRAME, "{what}");
 }
 
 #[test]
@@ -243,68 +253,97 @@ fn forged_replayed_and_recontextualized_server_answers_are_rejected() {
 
 #[test]
 fn negotiation_matrix_over_every_configuration() {
+    use SignatureAlgorithm::{MlDsa65 as K65, MlDsa87 as K87};
     let lists: [&[SuiteId]; 5] = [&[], &[S1], &[S2], &[S1, S2], &[S2, S1]];
-    let algs = [SignatureAlgorithm::MlDsa65, SignatureAlgorithm::MlDsa87];
+    let algs = [K65, K87];
+    // Client-authentication dimension: off, empty list, one key of each algorithm.
+    let auths: [Option<&[SignatureAlgorithm]>; 4] = [None, Some(&[]), Some(&[K65]), Some(&[K87])];
     let (mut ok, mut none, mut bad_client, mut bad_server) = (0, 0, 0, 0);
     for offer in &lists[1..] {
         for allow in lists {
             for ka in algs {
                 for pa in algs {
-                    let c = ccfg(offer, key(pa, 1).verifying_key(), None);
-                    let srv = scfg(allow, key(ka, 1), None);
-                    let offered: Vec<SuiteId> =
-                        offer.iter().copied().filter(|x| alg(*x) == pa).collect();
-                    let (hs, m1) = match ClientHandshake::start(&c, &mut rng(20)) {
-                        Err(e) => {
-                            assert!(offered.is_empty(), "{offer:?} {pa:?}");
-                            assert_eq!(e, HE::InvalidConfig);
-                            bad_client += 1;
-                            continue;
-                        }
-                        Ok(x) => x,
-                    };
-                    let hello = ClientHello::decode(&m1).unwrap();
-                    assert_eq!(hello.offered_suites().collect::<Vec<_>>(), offered);
-                    let server_ok = allow.iter().any(|x| alg(*x) == ka);
-                    let expect = allow
-                        .iter()
-                        .copied()
-                        .find(|x| alg(*x) == ka && offered.contains(x));
-                    match server_respond(&srv, &m1, &mut rng(21)) {
-                        Err(HE::InvalidConfig) => {
-                            assert!(!server_ok, "{allow:?} {ka:?}");
-                            bad_server += 1;
-                        }
-                        Err(e) => {
-                            assert!(server_ok && expect.is_none(), "{offer:?} {allow:?}");
-                            assert_eq!(e, HE::NoAcceptableSuite);
-                            let f = e.error_frame().unwrap();
-                            assert_eq!(f, vec![4, 0, 0, 0, 1, 1]);
-                            assert_eq!(
-                                hs.finish(&f, &mut rng(1)).unwrap_err(),
-                                HE::PeerReported(ErrorReason::NoAcceptableSuite)
-                            );
-                            none += 1;
-                        }
-                        Ok(resp) => {
-                            let chosen = expect.expect("server answered although no suite fits");
-                            assert_eq!(
-                                ServerHello::decode(&resp.server_hello).unwrap().suite,
-                                chosen
-                            );
-                            let f = hs.finish(&resp.server_hello, &mut rng(22)).unwrap();
-                            assert_eq!(
-                                (f.session.suite(), pa, ka),
-                                (chosen, alg(chosen), alg(chosen))
-                            );
-                            ok += 1;
+                    for auth in auths {
+                        let offered: Vec<SuiteId> =
+                            offer.iter().copied().filter(|x| alg(*x) == pa).collect();
+                        let client_key = Some(key(pa, 2));
+                        let c = match ClientConfig::new(
+                            offer.to_vec(),
+                            key(pa, 1).verifying_key(),
+                            client_key,
+                        ) {
+                            Err(e) => {
+                                assert!(offered.is_empty(), "{offer:?} {pa:?}");
+                                assert_eq!((e, e.error_frame()), (HE::InvalidConfig, None));
+                                bad_client += 1;
+                                continue;
+                            }
+                            Ok(c) => c,
+                        };
+                        assert!(!offered.is_empty());
+                        let keys =
+                            auth.map(|a| a.iter().map(|x| key(*x, 2).verifying_key()).collect());
+                        let valid = allow.iter().any(|x| alg(*x) == ka)
+                            && auth.is_none_or(|a| a.contains(&ka));
+                        let srv = match ServerConfig::new(allow.to_vec(), key(ka, 1), keys) {
+                            Err(e) => {
+                                assert!(!valid, "{allow:?} {ka:?} {auth:?}");
+                                assert_eq!((e, e.error_frame()), (HE::InvalidConfig, None));
+                                bad_server += 1;
+                                continue;
+                            }
+                            Ok(s) => s,
+                        };
+                        assert!(valid, "{allow:?} {ka:?} {auth:?}");
+                        let (hs, m1) = ClientHandshake::start(&c, &mut rng(20)).unwrap();
+                        let hello = ClientHello::decode(&m1).unwrap();
+                        assert_eq!(hello.offered_suites().collect::<Vec<_>>(), offered);
+                        let expect = allow
+                            .iter()
+                            .copied()
+                            .find(|x| alg(*x) == ka && offered.contains(x));
+                        match server_respond(&srv, &m1, &mut rng(21)) {
+                            Err(e) => {
+                                assert!(expect.is_none(), "{offer:?} {allow:?}");
+                                assert_eq!(e, HE::NoAcceptableSuite);
+                                let f = e.error_frame().unwrap();
+                                assert_eq!(f, vec![4, 0, 0, 0, 1, 1]);
+                                assert_eq!(
+                                    hs.finish(&f, &mut rng(1)).unwrap_err(),
+                                    HE::PeerReported(ErrorReason::NoAcceptableSuite)
+                                );
+                                none += 1;
+                            }
+                            Ok(resp) => {
+                                let chosen =
+                                    expect.expect("server answered although no suite fits");
+                                assert_eq!(
+                                    ServerHello::decode(&resp.server_hello).unwrap().suite,
+                                    chosen
+                                );
+                                let f = hs.finish(&resp.server_hello, &mut rng(22)).unwrap();
+                                assert_eq!(
+                                    (f.session.suite(), pa, ka),
+                                    (chosen, alg(chosen), alg(chosen))
+                                );
+                                // M3 is sent exactly when the server asks, and accepted.
+                                assert_eq!(f.client_auth.is_some(), auth.is_some());
+                                match resp.next {
+                                    ServerNext::Done(s) => assert_eq!(s.peer_key(), None),
+                                    ServerNext::AwaitClientAuth(st) => {
+                                        let s = st.finish(&f.client_auth.unwrap()).unwrap();
+                                        assert_eq!(s.peer_key(), Some(&key(ka, 2).verifying_key()));
+                                    }
+                                }
+                                ok += 1;
+                            }
                         }
                     }
                 }
             }
         }
     }
-    assert_eq!(ok + none + bad_client + bad_server, 4 * 5 * 2 * 2);
+    assert_eq!(ok + none + bad_client + bad_server, 4 * 5 * 2 * 2 * 4);
     assert!(ok > 0 && none > 0 && bad_client > 0 && bad_server > 0);
     // A well-formed M2 of a suite the client did not offer.
     let c2 = ccfg(&[S2], key(alg(S2), 1).verifying_key(), None);
@@ -485,43 +524,17 @@ fn crafted_client_authentication_is_rejected() {
         // Replay of an M3 into another session, and into the same M1 with fresh server randomness.
         let (_, m1b) = start(&c, 54);
         let (_, stb) = await_state(&srv, &m1b, 55);
-        assert_eq!(
-            stb.finish(&m3a).unwrap_err(),
-            HE::ClientAuthenticationFailed
-        );
+        assert_auth_failed(stb.finish(&m3a), "M3 replayed in another session");
         let (_, stc) = await_state(&srv, &m1, 56);
-        assert_eq!(
-            stc.finish(&m3a).unwrap_err(),
-            HE::ClientAuthenticationFailed
-        );
+        assert_auth_failed(stc.finish(&m3a), "M3 replayed on the same M1");
         // Client key not in the list.
         let cbad = ccfg(&[s], key(a, 1).verifying_key(), Some(key(a, 5)));
         let (_, m1d) = start(&cbad, 57);
         let (m2d, std_) = await_state(&srv, &m1d, 58);
         let m3d = cfin(&cbad, 57, &m2d).unwrap().client_auth.unwrap();
-        assert_eq!(
-            std_.finish(&m3d).unwrap_err(),
-            HE::ClientAuthenticationFailed
-        );
-        // Crafted M3s under the signer's own id: (context, over th instead of the
-        // client-auth hash, signer tag, accepted).
-        let craft = |m1: &[u8], m2: &[u8], ctx: &[u8], over_th: bool, k: &SigningKey| {
-            let h = if over_th {
-                transcript_hash(m1, &m2[..server_hello_signed_len(s)]).unwrap()
-            } else {
-                client_auth_hash(m1, m2).unwrap()
-            };
-            ClientAuth {
-                suite: s,
-                key_id: key_id(&k.verifying_key()),
-                signature: sig::sign(k, &h, ctx, &mut rng(98))
-                    .unwrap()
-                    .as_bytes()
-                    .to_vec(),
-            }
-            .encode()
-            .unwrap()
-        };
+        assert_auth_failed(std_.finish(&m3d), "client key not accepted");
+        // Crafted M3s under the signer's own id, sealed under the right key:
+        // (context, over th instead of the client-auth hash, signer tag, accepted).
         let cases: [(&[u8], bool, u8, bool); 6] = [
             (CLIENT_AUTH_CONTEXT, false, 2, true),
             (SERVER_HELLO_CONTEXT, false, 2, false),
@@ -531,31 +544,34 @@ fn crafted_client_authentication_is_rejected() {
             (SERVER_HELLO_CONTEXT, true, 1, false),
         ];
         for (i, (ctx, over_th, tag, good)) in cases.into_iter().enumerate() {
-            let (_, m1e) = start(&c, 60 + i as u64);
-            let (m2e, ste) = await_state(&srv, &m1e, 70 + i as u64);
-            let r = ste.finish(&craft(&m1e, &m2e, ctx, over_th, &key(a, tag)));
+            let ((m1e, m2e, th, k), ste) = manual_session(&srv, s, 60 + 2 * i as u64);
+            let signer = key(a, tag);
+            let pt = if over_th {
+                let sg = sig::sign(&signer, &th, ctx, &mut rng(98)).unwrap();
+                [&key_id(&signer.verifying_key())[..], sg.as_bytes()].concat()
+            } else {
+                auth_plaintext(
+                    key_id(&signer.verifying_key()),
+                    &signer,
+                    &m1e,
+                    &m2e,
+                    ctx,
+                    &mut rng(98),
+                )
+            };
+            let r = ste.finish(&seal_m3(s, k, &th, &pt));
             if good {
                 assert_eq!(r.unwrap().peer_key(), Some(&ck.verifying_key()));
             } else {
-                assert_eq!(r.unwrap_err(), HE::ClientAuthenticationFailed, "case {i}");
+                assert_auth_failed(r, &format!("case {i}"));
             }
         }
-        // Reflection: the server signature of M2 sent back as M3 under the server
-        // key's id, with the server key in the accepted list.
+        // Reflection: the server signature of M2 sent back inside M3 under the
+        // server key's id, with the server key in the accepted list.
         let srv_r = scfg(&[s], key(a, 1), Some(vec![key(a, 1).verifying_key()]));
-        let (_, m1r) = start(&c, 80);
-        let (m2r, str_) = await_state(&srv_r, &m1r, 81);
-        let refl = ClientAuth {
-            suite: s,
-            key_id: key_id(&key(a, 1).verifying_key()),
-            signature: m2r[sig_range(s)].to_vec(),
-        }
-        .encode()
-        .unwrap();
-        assert_eq!(
-            str_.finish(&refl).unwrap_err(),
-            HE::ClientAuthenticationFailed
-        );
+        let ((_, m2r, th, k), str_) = manual_session(&srv_r, s, 80);
+        let refl = [&key_id(&key(a, 1).verifying_key())[..], &m2r[sig_range(s)]].concat();
+        assert_auth_failed(str_.finish(&seal_m3(s, k, &th, &refl)), "reflection");
         // The client has no key, or one of the other algorithm.
         for ckx in [None, Some(key(o, 2))] {
             let cx = ccfg(&[s], key(a, 1).verifying_key(), ckx);
@@ -569,11 +585,11 @@ fn crafted_client_authentication_is_rejected() {
                 HE::PeerReported(ErrorReason::ClientAuthRequired)
             );
         }
-        // Client authentication on with no usable accepted key: refused before answering.
-        let (_, m10) = start(&c, 84);
+        // Client authentication on with no usable accepted key: refused at construction.
         for keys in [vec![], vec![key(o, 2).verifying_key()]] {
-            let e =
-                server_respond(&scfg(&[s], key(a, 1), Some(keys)), &m10, &mut rng(85)).unwrap_err();
+            let e = ServerConfig::new(vec![s], key(a, 1), Some(keys))
+                .err()
+                .unwrap();
             assert_eq!((e, e.error_frame()), (HE::InvalidConfig, None));
         }
         // Not requested.
@@ -660,6 +676,174 @@ fn hash_helpers_refuse_misplaced_frames() {
     }
 }
 
+/// Honest run of the real client `c` (started with `seed`) against `srv`:
+/// `(m2, m3, server state)`. The test client started with the same seed sends
+/// the same M1, so `ManualClient::start(s, &mut rng(seed)).complete(&m2)` yields
+/// this session's client-auth key.
+fn honest<'a>(
+    c: &ClientConfig,
+    srv: &'a ServerConfig,
+    s: SuiteId,
+    seed: u64,
+) -> (Vec<u8>, Vec<u8>, ServerAwaitingClientAuth<'a>) {
+    let (_, m1) = start(c, seed);
+    assert_eq!(ManualClient::start(s, &mut rng(seed)).m1, m1);
+    let (m2, st) = await_state(srv, &m1, seed + 1);
+    let m3 = cfin(c, seed, &m2).unwrap().client_auth.unwrap();
+    (m2, m3, st)
+}
+
+fn session_key(s: SuiteId, seed: u64, m2: &[u8]) -> (Vec<u8>, ClientAuthKey) {
+    ManualClient::start(s, &mut rng(seed)).complete(m2)
+}
+
+#[test]
+fn encrypted_client_auth_rejects_swaps_flips_truncations_and_foreign_keys() {
+    for s in SuiteId::ALL {
+        let a = alg(s);
+        let ck = key(a, 2);
+        let c = ccfg(&[s], key(a, 1).verifying_key(), Some(key(a, 2)));
+        // Duplicate accepted keys: a valid configuration; the client is reported as that key.
+        let dup = vec![
+            ck.verifying_key(),
+            key(a, 9).verifying_key(),
+            ck.verifying_key(),
+        ];
+        let srv_dup = scfg(&[s], key(a, 1), Some(dup));
+        let (_, m3, st) = honest(&c, &srv_dup, s, 200);
+        assert_eq!(
+            st.finish(&m3).unwrap().peer_key(),
+            Some(&ck.verifying_key())
+        );
+
+        let srv = scfg(
+            &[s],
+            key(a, 1),
+            Some(vec![ck.verifying_key(), key(a, 3).verifying_key()]),
+        );
+        // Key id swapped inside an honest M3, at the plaintext level, for another accepted key.
+        let (m2, m3, st) = honest(&c, &srv, s, 210);
+        let (th, k) = session_key(s, 210, &m2);
+        let mut pt = open_m3(k, &th, &m3).unwrap();
+        assert_eq!(pt[..KEY_ID_LEN], key_id(&ck.verifying_key()));
+        // Control: re-sealing the unchanged plaintext gives the honest bytes.
+        assert_eq!(seal_m3(s, session_key(s, 210, &m2).1, &th, &pt), m3);
+        pt[..KEY_ID_LEN].copy_from_slice(&key_id(&key(a, 3).verifying_key()));
+        let swapped = seal_m3(s, session_key(s, 210, &m2).1, &th, &pt);
+        assert_auth_failed(st.finish(&swapped), "key id swapped");
+
+        // Ciphertext bit flips over the key id, the signature and the tag.
+        let body = m3.len() - HEADER_LEN;
+        for (i, pos) in [0, KEY_ID_LEN + 1, body - 1].into_iter().enumerate() {
+            let (_, mut m3, st) = honest(&c, &srv, s, 220 + 2 * i as u64);
+            m3[HEADER_LEN + pos] ^= 0x10;
+            assert_auth_failed(st.finish(&m3), &format!("ciphertext byte {pos}"));
+        }
+
+        // Every truncation of M3 is refused by the decoder the server runs first,
+        // with the original header and with the header rewritten to the cut length;
+        // a spread of them is also driven through the server state.
+        for n in 0..m3.len() {
+            let cut = &m3[..n];
+            assert_eq!(ClientAuth::decode(s, cut), Err(WireError::Truncated), "{n}");
+            if n >= HEADER_LEN {
+                let mut f = cut.to_vec();
+                f[1..5].copy_from_slice(&((n - HEADER_LEN) as u32).to_be_bytes());
+                assert_eq!(ClientAuth::decode(s, &f), Err(WireError::Truncated), "{n}");
+            }
+        }
+        let cuts = [
+            0,
+            1,
+            HEADER_LEN,
+            HEADER_LEN + KEY_ID_LEN,
+            m3.len() - 16,
+            m3.len() - 1,
+        ];
+        for (i, n) in cuts.into_iter().enumerate() {
+            let (_, m3, st) = honest(&c, &srv, s, 240 + 2 * i as u64);
+            let e = st.finish(&m3[..n]).unwrap_err();
+            assert_eq!(e, HE::Malformed(WireError::Truncated), "cut {n}");
+            assert_eq!(e.error_frame().unwrap(), [4, 0, 0, 0, 1, 3]);
+        }
+
+        // M3 of session B sealed under session A's key, and replayed into session A.
+        let (m2a, _, sta) = honest(&c, &srv, s, 260);
+        let (m2b, m3b, stb) = honest(&c, &srv, s, 262);
+        let (thb, kb) = session_key(s, 262, &m2b);
+        let ptb = open_m3(kb, &thb, &m3b).unwrap();
+        let (_, ka) = session_key(s, 260, &m2a);
+        assert_auth_failed(stb.finish(&seal_m3(s, ka, &thb, &ptb)), "foreign key");
+        assert_auth_failed(sta.finish(&m3b), "replayed into another session");
+    }
+}
+
+#[test]
+fn passive_observer_sees_neither_the_key_id_nor_the_fingerprint_in_m3() {
+    for s in SuiteId::ALL {
+        let a = alg(s);
+        let vk = key(a, 2).verifying_key();
+        let srv = scfg(&[s], key(a, 1), Some(vec![vk.clone()]));
+        let c = ccfg(&[s], key(a, 1).verifying_key(), Some(key(a, 2)));
+        let (m2, m3, st) = honest(&c, &srv, s, 280);
+        let id = key_id(&vk);
+        let hex_fp = fingerprint(&vk);
+        let windows =
+            |hay: &[u8], needle: &[u8]| needle.windows(16).any(|w| hay.windows(16).any(|h| h == w));
+        for wire in [&m2[..], &m3[..]] {
+            assert!(!windows(wire, &id), "{s:?}: raw key id window on the wire");
+            assert!(
+                !windows(wire, hex_fp.as_bytes()),
+                "{s:?}: hex fingerprint window on the wire"
+            );
+        }
+        // Control: the id is inside the plaintext, and the M3 is accepted.
+        let (th, k) = session_key(s, 280, &m2);
+        assert!(windows(&open_m3(k, &th, &m3).unwrap(), &id));
+        assert_eq!(st.finish(&m3).unwrap().peer_key(), Some(&vk));
+    }
+}
+
+#[test]
+fn unknown_id_and_bad_signature_end_in_the_same_error_and_frame() {
+    // The server runs one verification in both cases (against a fixed dummy key
+    // for an unknown id); timing is not asserted. Here: the observable outcome is
+    // identical, and also identical to a ciphertext that does not decrypt.
+    for s in SuiteId::ALL {
+        let a = alg(s);
+        let ck = key(a, 2);
+        let srv = scfg(&[s], key(a, 1), Some(vec![ck.verifying_key()]));
+        // Unknown id, signature valid under the accepted key.
+        let ((m1, m2, th, k), st) = manual_session(&srv, s, 290);
+        let pt = auth_plaintext(
+            [7; KEY_ID_LEN],
+            &ck,
+            &m1,
+            &m2,
+            CLIENT_AUTH_CONTEXT,
+            &mut rng(3),
+        );
+        let unknown = st.finish(&seal_m3(s, k, &th, &pt)).unwrap_err();
+        // Known id, signature by another key.
+        let ((m1, m2, th, k), st) = manual_session(&srv, s, 292);
+        let id = key_id(&ck.verifying_key());
+        let pt = auth_plaintext(id, &key(a, 4), &m1, &m2, CLIENT_AUTH_CONTEXT, &mut rng(3));
+        let bad_sig = st.finish(&seal_m3(s, k, &th, &pt)).unwrap_err();
+        // Not decryptable.
+        let ((m1, m2, th, _), st) = manual_session(&srv, s, 294);
+        let pt = auth_plaintext(id, &ck, &m1, &m2, CLIENT_AUTH_CONTEXT, &mut rng(3));
+        // Sealed under a key derived from another client share: does not decrypt.
+        let wrong_key = st
+            .finish(&seal_m3(s, session_key(s, 296, &m2).1, &th, &pt))
+            .unwrap_err();
+        for e in [unknown, bad_sig, wrong_key] {
+            assert_eq!(e, HE::ClientAuthenticationFailed);
+            assert_eq!(e.error_reason(), Some(ErrorReason::AuthenticationFailed));
+            assert_eq!(e.error_frame().unwrap(), AUTH_FAILED_FRAME);
+        }
+    }
+}
+
 /// xorshift64, for the mutation sweep only.
 struct X(u64);
 
@@ -727,25 +911,19 @@ fn mutate(base: &[u8], x: &mut X) -> Vec<u8> {
     f
 }
 
-const SWEEP_INPUTS: usize = 3000;
-/// Fixed split so every machine runs the same inputs (seed per worker).
-const SWEEP_WORKERS: usize = 8;
+/// Mutated inputs per run, single-threaded, fixed seed: every machine runs the
+/// same inputs. Kept small so the file stays near 15 s on two cores in debug.
+const SWEEP_INPUTS: usize = 300;
 
 #[test]
 fn mutation_sweep_never_completes_on_a_modified_message() {
-    let accepted: usize = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..SWEEP_WORKERS)
-            .map(|w| scope.spawn(move || sweep_worker(w, SWEEP_INPUTS / SWEEP_WORKERS)))
-            .collect();
-        workers.into_iter().map(|h| h.join().unwrap()).sum()
-    });
     // Unmodified inputs (and M1 rewrites the server answers) do occur.
-    assert!(accepted > 0);
+    assert!(sweep(SWEEP_INPUTS) > 0);
 }
 
 /// Runs `count` mutated inputs; returns how many were accepted.
-fn sweep_worker(worker: usize, count: usize) -> usize {
-    let mut x = X(0x9E37_79B9_7F4A_7C15 ^ ((worker as u64 + 1) * 0x0123_4567));
+fn sweep(count: usize) -> usize {
+    let mut x = X(0x9E37_79B9_7F4A_7C15);
     let mats: Vec<_> = SuiteId::ALL
         .into_iter()
         .map(|s| {
@@ -770,14 +948,11 @@ fn sweep_worker(worker: usize, count: usize) -> usize {
                 Err(_) => false,
                 Ok(r) => {
                     if !same {
-                        assert!(
-                            cfin(c, 500, &r.server_hello).is_err(),
-                            "worker {worker} input {i}"
-                        );
+                        assert!(cfin(c, 500, &r.server_hello).is_err(), "input {i}");
                         let ServerNext::AwaitClientAuth(st) = r.next else {
                             panic!("Done although client authentication is on")
                         };
-                        assert!(st.finish(m3).is_err(), "worker {worker} input {i}");
+                        assert!(st.finish(m3).is_err(), "input {i}");
                     }
                     true
                 }
@@ -786,10 +961,7 @@ fn sweep_worker(worker: usize, count: usize) -> usize {
             _ => await_state(srv, m1, 501).1.finish(&input).is_ok(),
         };
         // M2 and M3 are accepted only unmodified.
-        assert!(
-            !ok || same || target == 0,
-            "worker {worker} input {i} target {target}"
-        );
+        assert!(!ok || same || target == 0, "input {i} target {target}");
         accepted += usize::from(ok);
     }
     accepted

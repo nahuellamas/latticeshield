@@ -6,7 +6,8 @@
 
 use latticeshield_crypto::kex::{server_key_share, ClientKeyShare};
 use latticeshield_crypto::schedule::{
-    combine, CombinerInput, Field, KeySchedule, ScheduleError, NONCE_LEN, TRAFFIC_KEY_LEN,
+    combine, CombinerInput, Field, KeySchedule, ScheduleError, CLIENT_AUTH_TAG_LEN, NONCE_LEN,
+    TRAFFIC_KEY_LEN,
 };
 use latticeshield_crypto::suite::SuiteId;
 use rand_core::OsRng;
@@ -100,19 +101,21 @@ impl Inputs {
         )
     }
 
-    /// (c2s, s2c, confirmation key).
-    fn keys(&self) -> [Vec<u8>; 3] {
-        let ks = self.derive().unwrap();
+    /// (c2s, s2c, confirmation key, client-auth key).
+    fn keys(&self) -> [Vec<u8>; 4] {
+        let mut ks = self.derive().unwrap();
+        let ca = ks.take_client_auth_key().unwrap().as_bytes().to_vec();
         [
             ks.client_to_server().as_bytes().to_vec(),
             ks.server_to_client().as_bytes().to_vec(),
             ks.confirmation().as_bytes().to_vec(),
+            ca,
         ]
     }
 }
 
-fn assert_all_keys_differ(base: &[Vec<u8>; 3], other: &[Vec<u8>; 3], what: &str) {
-    for i in 0..3 {
+fn assert_all_keys_differ(base: &[Vec<u8>; 4], other: &[Vec<u8>; 4], what: &str) {
+    for i in 0..4 {
         assert_ne!(base[i], other[i], "{what}: key {i} unchanged");
     }
 }
@@ -129,7 +132,11 @@ fn vectors_match_for_both_suites() {
         let ikm = combine(inp.suite, &inp.combiner()).unwrap();
         assert_eq!(Sha256::digest(&*ikm).to_vec(), v.get("ikm_sha256"));
         assert_eq!(*ikm, inp.f.concat(), "ikm is the L21 concatenation");
-        let ks = inp.derive().unwrap();
+        let mut ks = inp.derive().unwrap();
+        assert_eq!(
+            ks.take_client_auth_key().unwrap().as_bytes(),
+            &v.get("client_auth_key")[..]
+        );
         assert_eq!(
             ks.client_to_server().as_bytes(),
             &v.get("traffic_key_c2s")[..]
@@ -165,6 +172,9 @@ fn every_single_input_change_changes_every_key() {
         assert_ne!(keys[0], keys[1]);
         assert_ne!(keys[0], keys[2][..32]);
         assert_ne!(keys[1], keys[2][..32]);
+        for i in 0..3 {
+            assert_ne!(keys[3], keys[i][..32], "client-auth key equals key {i}");
+        }
 
         for (i, (name, _)) in INPUT_FIELDS.iter().enumerate() {
             for pos in [0, base.f[i].len() - 1] {
@@ -203,7 +213,7 @@ fn suite_is_bound_into_the_keys() {
     // The suite id is also in every info string; the two vector suites share no key.
     let a = Inputs::from(&Vector::all()[0]).keys();
     let b = Inputs::from(&Vector::all()[1]).keys();
-    for i in 0..3 {
+    for i in 0..4 {
         assert_ne!(a[i], b[i]);
     }
 }
@@ -332,6 +342,43 @@ fn kex_then_schedule_gives_equal_keys_on_both_sides() {
         assert_eq!(c.confirmation().as_bytes(), s.confirmation().as_bytes());
         let mac = s.confirmation().mac(&th).unwrap();
         assert_eq!(c.confirmation().verify(&th, &mac), Ok(()));
+    }
+}
+
+#[test]
+fn client_auth_key_is_handed_out_once_and_seals_with_the_aad() {
+    for v in Vector::all() {
+        let inp = Inputs::from(&v);
+        let mut ks = inp.derive().unwrap();
+        let key = ks.take_client_auth_key().unwrap();
+        // Handed out once: a second take finds nothing; seal and open consume the key.
+        assert!(ks.take_client_auth_key().is_none());
+        assert_eq!(format!("{key:?}"), "ClientAuthKey([REDACTED])");
+        let aad = b"header and transcript";
+        let pt = b"key id and signature";
+        let ct = key.seal(aad, pt);
+        assert_eq!(ct.len(), pt.len() + CLIENT_AUTH_TAG_LEN);
+        assert_ne!(&ct[..pt.len()], pt);
+        let open = |aad: &[u8], ct: &[u8]| {
+            let mut k = inp.derive().unwrap();
+            k.take_client_auth_key()
+                .unwrap()
+                .open(aad, ct)
+                .map(|p| p.to_vec())
+        };
+        assert_eq!(open(aad, &ct), Ok(pt.to_vec()));
+        let fail = Err(ScheduleError::ClientAuthDecryptionFailed);
+        assert_eq!(open(b"header and transcripT", &ct), fail);
+        for i in [0, pt.len(), ct.len() - 1] {
+            let mut bad = ct.clone();
+            bad[i] ^= 1;
+            assert_eq!(open(aad, &bad), fail, "byte {i}");
+        }
+        assert_eq!(open(aad, &ct[..ct.len() - 1]), fail);
+        assert_eq!(open(aad, &[]), fail);
+        // Fixed zero nonce: the same key seals the same input to the same bytes.
+        let mut again = inp.derive().unwrap();
+        assert_eq!(again.take_client_auth_key().unwrap().seal(aad, pt), ct);
     }
 }
 
