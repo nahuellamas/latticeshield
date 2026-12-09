@@ -6,6 +6,12 @@
 //! with labels `c2s traffic`, `s2c traffic` (32 bytes, AES-256-GCM) and `confirm`
 //! (hash length). The confirmation MAC is `HMAC(confirm key, th)`. The hash is
 //! the suite's; every input length comes from the suite registry.
+//!
+//! Wiping: the combiner output, the traffic keys and the confirmation key are
+//! zeroized on drop. Two intermediate states are not: the HKDF state holding the
+//! prk (`hkdf` 0.12) and the HMAC state keyed with the confirmation key while a
+//! MAC is computed or verified (`hmac` 0.12). Neither crate version implements
+//! zeroize, so these copies stay in freed memory until it is reused.
 
 use hkdf::hmac::{Hmac, Mac};
 use hkdf::Hkdf;
@@ -121,7 +127,8 @@ fn check_transcript(suite: SuiteId, th: &[u8]) -> Result<(), ScheduleError> {
     check_len(Field::TranscriptHash, suite.params().hash_output_len, th)
 }
 
-/// HKDF state after Extract, for the suite hash.
+/// HKDF state after Extract, for the suite hash. It holds the prk and is not
+/// wiped on drop: `hkdf` 0.12 has no zeroize.
 enum Prk {
     Sha256(Hkdf<Sha256>),
     Sha384(Hkdf<Sha384>),
@@ -145,7 +152,8 @@ impl Prk {
     }
 }
 
-/// Keyed HMAC state over `th`; HMAC accepts any key length.
+/// Keyed HMAC state over `th`; HMAC accepts any key length. The state holds
+/// the key and is not wiped on drop: `hmac` 0.12 has no zeroize.
 macro_rules! hmac {
     ($h:ty, $key:expr, $th:expr) => {
         Hmac::<$h>::new_from_slice($key)
@@ -163,7 +171,9 @@ impl TrafficKey {
     }
 }
 
-/// HMAC key for the confirmation MAC (suite hash length). Zeroized on drop, no Clone.
+/// HMAC key for the confirmation MAC (suite hash length). This buffer is zeroized
+/// on drop, no Clone; the HMAC state built from it in [`ConfirmationKey::mac`] and
+/// [`ConfirmationKey::verify`] is not (see the module note).
 pub struct ConfirmationKey {
     suite: SuiteId,
     key: Zeroizing<Vec<u8>>,
@@ -300,5 +310,61 @@ mod tests {
             okm(HashAlgorithm::Sha384),
             hex("9b5097a86038b805309076a44b3a9f38063e25b516dcbf369f394cfab43685f748b6457763e4f0204fc5")
         );
+    }
+
+    /// The `prk` of tests/vectors/v2_key_schedule.json: equal to HKDF-Extract over
+    /// the vector inputs, and the HKDF state built by [`Prk::extract`] expands
+    /// exactly like one built from that published prk.
+    #[test]
+    fn vector_prk_matches_extract() {
+        const VECTORS: &str = include_str!("../tests/vectors/v2_key_schedule.json");
+        let suites: Vec<&str> = VECTORS.split("\"suite_id\": \"").skip(1).collect();
+        assert_eq!(suites.len(), 2);
+        for v in suites {
+            let get = |name: &str| {
+                let needle = format!("\"{name}\": \"");
+                let start = v.find(&needle).unwrap() + needle.len();
+                hex(&v[start..start + v[start..].find('"').unwrap()])
+            };
+            let suite = SuiteId::from_wire_id(u16::from_str_radix(&v[..4], 16).unwrap()).unwrap();
+            let f = [
+                "ecdh_shared_secret",
+                "kem_shared_secret",
+                "kem_ciphertext",
+                "client_ecdh_public",
+                "server_ecdh_public",
+                "kem_encapsulation_key",
+            ]
+            .map(get);
+            let input = CombinerInput {
+                ecdh_shared_secret: &f[0],
+                kem_shared_secret: &f[1],
+                kem_ciphertext: &f[2],
+                client_ecdh_public: &f[3],
+                server_ecdh_public: &f[4],
+                kem_encapsulation_key: &f[5],
+            };
+            let ikm = combine(suite, &input).unwrap();
+            let salt = [get("client_nonce"), get("server_nonce")].concat();
+            let prk = get("prk");
+            let hash = suite.params().hash;
+            assert_eq!(prk.len(), suite.params().hash_output_len);
+            let (extracted, published) = match hash {
+                HashAlgorithm::Sha256 => (
+                    Hkdf::<Sha256>::extract(Some(&salt), &ikm).0.to_vec(),
+                    Prk::Sha256(Hkdf::from_prk(&prk).unwrap()),
+                ),
+                HashAlgorithm::Sha384 => (
+                    Hkdf::<Sha384>::extract(Some(&salt), &ikm).0.to_vec(),
+                    Prk::Sha384(Hkdf::from_prk(&prk).unwrap()),
+                ),
+            };
+            assert_eq!(extracted, prk, "{suite:?}");
+            let info: [&[u8]; 2] = [b"latticeshield-v2 ", b"prk check"];
+            let (mut a, mut b) = ([0u8; 48], [0u8; 48]);
+            Prk::extract(hash, &salt, &ikm).expand(&info, &mut a);
+            published.expand(&info, &mut b);
+            assert_eq!(a, b, "{suite:?}");
+        }
     }
 }
