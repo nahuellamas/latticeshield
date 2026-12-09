@@ -7,15 +7,20 @@
 //! crate). The traffic keys are those of `tests/vectors/v2_key_schedule.json`.
 use std::io::Cursor;
 
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use hkdf::Hkdf;
 use latticeshield_crypto::handshake_v2::{
     server_respond, ClientConfig, ClientHandshake, ServerConfig, ServerNext, Session,
 };
 use latticeshield_crypto::schedule::{CombinerInput, KeySchedule};
 use latticeshield_crypto::sig::SigningKey;
+use latticeshield_crypto::suite::HashAlgorithm;
 use latticeshield_crypto::suite::SuiteId;
 use latticeshield_crypto::ChannelRole::{self, Client, Server};
 use latticeshield_crypto::{EncryptedChannel, FrameError, FrameResult};
 use rand_core::OsRng;
+use sha2::{Sha256, Sha384};
 
 const MAX: usize = 64 * 1024;
 const R1: [u8; 32] = [0xA1; 32];
@@ -464,7 +469,115 @@ async fn shared_vectors_are_reproduced() {
             assert_eq!(data(rx, &rec).await, pt);
         }
         assert_eq!(epoch, 1);
+        // Rotation fields, checked independently of the channel: the info text is
+        // the documented label, the rotated key is HKDF(suite hash, ikm = traffic key,
+        // salt = nonce, info = label || suite id), and every epoch-1 record of its
+        // direction (equal to what the channel wrote) opens under it with AES-GCM.
+        for dir in ["c2s", "s2c"] {
+            let label = get(v, &format!("rotation_info_{dir}"));
+            assert_eq!(label, format!("latticeshield-v2 key rotation {dir}"));
+            let ikm = unhex(get(v, &format!("traffic_key_{dir}")));
+            let info = [label.as_bytes(), &suite.to_wire_bytes()].concat();
+            let mut want = [0u8; 32];
+            match suite.params().hash {
+                HashAlgorithm::Sha256 => {
+                    Hkdf::<Sha256>::new(Some(&nonce), &ikm).expand(&info, &mut want)
+                }
+                HashAlgorithm::Sha384 => {
+                    Hkdf::<Sha384>::new(Some(&nonce), &ikm).expand(&info, &mut want)
+                }
+            }
+            .unwrap();
+            let rotated = unhex(get(v, &format!("rotated_key_{dir}")));
+            assert_eq!(rotated, want, "{suite:?} {dir}");
+            let gcm = Aes256Gcm::new_from_slice(&rotated).unwrap();
+            let mut opened = 0;
+            for r in v
+                .split("\"dir\": ")
+                .skip(1)
+                .map(|r| format!("\"dir\": {r}"))
+            {
+                if get(&r, "dir") != dir || get(&r, "epoch") != "1" {
+                    continue;
+                }
+                let rec = unhex(get(&r, "record"));
+                let aad = [&[0x01u8][..], &rec[5..13]].concat();
+                let pt = gcm
+                    .decrypt(
+                        Nonce::from_slice(&rec[13..25]),
+                        Payload {
+                            msg: &rec[25..],
+                            aad: &aad,
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(pt, unhex(get(&r, "plaintext")));
+                opened += 1;
+            }
+            assert_eq!(opened, 1, "{suite:?} {dir}");
+        }
     }
+}
+
+#[tokio::test]
+async fn dropped_key_rotate_breaks_both_directions() {
+    for suite in SuiteId::ALL {
+        let (mut c, mut s) = (ch(suite, Client), ch(suite, Server));
+        let _lost = kr(&mut s, &R1).await;
+        s.rotate_key(&R1);
+        let w = wf(&mut s, b"s2c").await;
+        assert_eq!(rejects(&mut c, &w).await, Kind::Nonce, "{suite:?}");
+        let w = wf(&mut c, b"c2s").await;
+        assert_eq!(rejects(&mut s, &w).await, Kind::Nonce, "{suite:?}");
+    }
+}
+
+#[tokio::test]
+async fn twenty_rotations_initiated_by_each_side_stay_in_sync() {
+    for suite in SuiteId::ALL {
+        let (mut c, mut s) = (ch(suite, Client), ch(suite, Server));
+        for i in 0..20u8 {
+            let w = wf(&mut c, &[i]).await;
+            assert_eq!(data(&mut s, &w).await, [i]);
+            let n = [i; 32];
+            let (a, b) = if i % 2 == 0 {
+                (&mut s, &mut c)
+            } else {
+                (&mut c, &mut s)
+            };
+            let w = wf(a, b"before").await;
+            let k = kr(a, &n).await;
+            a.rotate_key(&n);
+            assert_eq!(data(b, &w).await, b"before");
+            assert_eq!(rot(b, &k).await, n);
+            b.rotate_key(&n);
+            let w = wf(&mut s, &[i, i]).await;
+            assert_eq!(data(&mut c, &w).await, [i, i]);
+            assert_eq!(epoch_of(&w), u32::from(i) + 1);
+        }
+    }
+}
+
+/// The suite is bound through the keys (the schedule's info) and the rotation
+/// hash, not per record: equal key bytes under two suites interoperate until
+/// the first rotation.
+#[tokio::test]
+async fn different_suites_with_equal_key_bytes_diverge_at_rotation() {
+    let same = |suite, role| {
+        let (c2s, s2c) = schedule(S1).into_traffic_keys();
+        EncryptedChannel::new_v2(suite, role, c2s, s2c, MAX)
+    };
+    let (mut a, mut b) = (same(S1, Client), same(S2, Server));
+    let w = wf(&mut a, b"x").await;
+    assert_eq!(data(&mut b, &w).await, b"x");
+    let w = wf(&mut b, b"y").await;
+    assert_eq!(data(&mut a, &w).await, b"y");
+    a.rotate_key(&R1);
+    b.rotate_key(&R1);
+    let w = wf(&mut a, b"x").await;
+    assert_eq!(rejects(&mut b, &w).await, Kind::Aead);
+    let w = wf(&mut b, b"y").await;
+    assert_eq!(rejects(&mut a, &w).await, Kind::Aead);
 }
 
 /// Full v2 handshake, then channels from both sessions in both directions.
