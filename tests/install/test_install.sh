@@ -80,15 +80,25 @@ EOF
 
 cat > "$GHSTUB/gh" <<'EOF'
 #!/bin/sh
+if [ "${STUB_GH_CRASH:-0}" = "1" ]; then kill -SEGV $$; fi
+if [ "$*" = "--version" ]; then
+    echo "gh version 2.87.3 (stub)"
+    exit 0
+fi
 if [ "$*" = "attestation verify --help" ]; then
     echo "      --signer-workflow string   Enforce the signing workflow"
     if [ "${STUB_GH_NO_SOURCE_REF:-0}" != "1" ]; then
         echo "      --source-ref string        Enforce the source git ref"
     fi
-    exit 0
+    exit "${STUB_GH_HELP_RC:-0}"
 fi
-if [ "$*" = "auth status" ]; then
-    echo "gh auth status" >> "$STUB_LOG"
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+    echo "gh $*" >> "$STUB_LOG"
+    # A stale login on another host fails only the unscoped call.
+    if [ "${STUB_GH_OTHER_HOST_STALE:-0}" = "1" ] && [ "$*" = "auth status" ]; then
+        echo "X Failed to log in to ghe.example.com: token is invalid" >&2
+        exit 1
+    fi
     if [ "${STUB_GH_UNAUTH:-0}" = "1" ]; then
         echo "You are not logged into any GitHub hosts. To log in, run: gh auth login" >&2
         exit 1
@@ -97,6 +107,7 @@ if [ "$*" = "auth status" ]; then
     exit 0
 fi
 echo "gh $*" >> "$STUB_LOG"
+[ -n "${STUB_GH_VERIFY_RC:-}" ] && exit "$STUB_GH_VERIFY_RC"
 n=$(grep -c '^gh attestation verify' "$STUB_LOG")
 if [ "${STUB_GH_FAIL:-0}" = "1" ] || [ "${STUB_GH_FAIL_AT:-0}" = "$n" ]; then
     echo "Error: verifying with issuer \"sigstore.dev\": no matching attestation" >&2
@@ -166,10 +177,14 @@ new_case() {
     : > "$LOG"
 }
 
-# run_install [with-gh|no-gh] [VAR=value ...]
+# run_install [with-gh|no-gh|<dir holding a gh>] [VAR=value ...]
 run_install() {
     path="$STUBS:$TOOLS"
-    if [ "$1" = "with-gh" ]; then path="$STUBS:$GHSTUB:$TOOLS"; fi
+    case "$1" in
+        with-gh) path="$STUBS:$GHSTUB:$TOOLS" ;;
+        no-gh) ;;
+        *) path="$STUBS:$1:$TOOLS" ;;
+    esac
     shift
     env -i PATH="$path" HOME="$CDIR" TMPDIR="${TMPDIR:-/tmp}" \
         STUB_LOG="$LOG" STUB_RELEASES="$RELEASES" STUB_LATEST_TAG=v0.4.0 \
@@ -381,7 +396,7 @@ run_install with-gh STUB_GH_UNAUTH=1
 expect_rc 0 && expect_stderr "gh is not authenticated" \
     && expect_stderr "gh auth login" \
     && expect_stderr "checksums are still verified" \
-    && expect_log "gh auth status" \
+    && expect_log "gh auth status --hostname github.com" \
     && expect_no_log "gh attestation verify" && expect_installed 0.4.0 && ok
 
 new_case gh_unauthenticated_with_require_aborts
@@ -451,6 +466,59 @@ expect_rc 0 && expect_installed 0.4.0 && ok
 new_case unsupported_platform_preserved
 run_install with-gh STUB_UNAME_S=FreeBSD STUB_UNAME_M=amd64
 expect_rc 1 && expect_stderr "Unsupported platform: FreeBSD-amd64" \
+    && expect_none_installed && ok
+
+# ── Scoped auth probe and unusable gh ────────────────────────────
+new_case stale_login_on_other_host_still_verifies
+run_install with-gh STUB_GH_OTHER_HOST_STALE=1
+expect_rc 0 && expect_no_stderr "not authenticated" \
+    && expect_log "gh auth status --hostname github.com" \
+    && expect_log "gh attestation verify latticeshield-$TARGET" \
+    && expect_installed 0.4.0 && ok
+
+# Unusable gh variants: crashes on any call, corrupt, not executable, empty,
+# text garbage.
+mkdir -p "$WORK/gh-corrupt" "$WORK/gh-noexec" "$WORK/gh-empty" "$WORK/gh-garbage"
+: > "$WORK/gh-empty/gh"
+chmod +x "$WORK/gh-empty/gh"
+printf 'this is ((( not a script\n' > "$WORK/gh-garbage/gh"
+chmod +x "$WORK/gh-garbage/gh"
+printf '\177ELF\001\001\001\000garbage\000\000' > "$WORK/gh-corrupt/gh"
+chmod +x "$WORK/gh-corrupt/gh"
+printf '#!/bin/sh\necho never\n' > "$WORK/gh-noexec/gh"
+chmod -x "$WORK/gh-noexec/gh"
+for variant in crash corrupt noexec empty garbage; do
+    case "$variant" in
+        crash) dir="$GHSTUB"; extra="STUB_GH_CRASH=1" ;;
+        corrupt) dir="$WORK/gh-corrupt"; extra="STUB_X=1" ;;
+        noexec) dir="$WORK/gh-noexec"; extra="STUB_X=1" ;;
+        empty) dir="$WORK/gh-empty"; extra="STUB_X=1" ;;
+        garbage) dir="$WORK/gh-garbage"; extra="STUB_X=1" ;;
+    esac
+    new_case "gh_unrunnable_${variant}_warns_and_installs"
+    run_install "$dir" "$extra"
+    expect_rc 0 && expect_stderr "gh is installed but could not be run" \
+        && expect_no_stderr "does not support --source-ref" \
+        && expect_stderr "checksums are still verified" \
+        && expect_no_log "gh attestation verify" && expect_installed 0.4.0 && ok
+
+    new_case "gh_unrunnable_${variant}_with_require_aborts"
+    run_install "$dir" "$extra" LATTICESHIELD_REQUIRE_ATTESTATION=1
+    expect_rc 1 && expect_stderr "gh is installed but could not be run" \
+        && expect_stderr "LATTICESHIELD_REQUIRE_ATTESTATION=1" \
+        && expect_no_log "releases/download" && expect_none_installed && ok
+done
+
+# As on main: --source-ref is detected from the help output, whatever its exit code.
+new_case help_with_source_ref_and_odd_exit_still_verifies
+run_install with-gh STUB_GH_HELP_RC=127
+expect_rc 0 && expect_no_stderr "could not be run" \
+    && expect_log "gh attestation verify latticeshield-$TARGET" \
+    && expect_installed 0.4.0 && ok
+
+new_case attestation_verify_exit_124_is_failure
+run_install with-gh STUB_GH_VERIFY_RC=124
+expect_rc 1 && expect_stderr "Attestation verification failed for latticeshield-bridge-$TARGET" \
     && expect_none_installed && ok
 
 echo ""
