@@ -24,7 +24,7 @@
 //! error frame): a client needs 1 to [`MAX_OFFERED_SUITES`] distinct suites, at
 //! least one of its pinned key's algorithm (it offers only those); a server
 //! needs an allowed suite of its signing key's algorithm and, with client
-//! authentication on, an accepted key of that algorithm.
+//! authentication on, an accepted key of that algorithm and not the dummy key.
 //!
 //! Every error names the error frame the caller should send
 //! ([`HandshakeError::error_frame`]); errors carry no secret material.
@@ -218,12 +218,13 @@ impl ServerConfig {
                     .filter(|k| k.algorithm() == alg)
                     .map(|k| (key_id(&k), k))
                     .collect();
-                if accepted.is_empty() {
-                    return Err(HandshakeError::InvalidConfig);
-                }
                 let dummy = SigningKey::from_seed(alg, DUMMY_SEED)
                     .map_err(|_| HandshakeError::Internal)?
                     .verifying_key();
+                // Its signing key is public: accepting it would let anyone authenticate.
+                if accepted.is_empty() || accepted.iter().any(|(_, k)| *k == dummy) {
+                    return Err(HandshakeError::InvalidConfig);
+                }
                 Some(ClientAuthPolicy { accepted, dummy })
             }
         };

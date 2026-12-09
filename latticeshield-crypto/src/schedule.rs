@@ -5,10 +5,13 @@
 //! `HKDF-Expand(prk, "latticeshield-v2 " || label || suite_id (u16 BE) || th, len)`
 //! with labels `c2s traffic`, `s2c traffic`, `client auth` (32 bytes, AES-256-GCM)
 //! and `confirm` (hash length). The confirmation MAC is `HMAC(confirm key, th)`.
-//! The client-auth key encrypts exactly one message (M3) with a nonce of 12 zero
-//! bytes; [`KeySchedule::take_client_auth_key`] hands it out once and
-//! [`ClientAuthKey::seal`] / [`ClientAuthKey::open`] consume it, so the fixed
-//! nonce is never used twice under one key. The hash is the suite's; every input
+//! The client-auth key encrypts one message (M3) with a nonce of 12 zero bytes.
+//! Each [`KeySchedule`] hands it out once ([`KeySchedule::take_client_auth_key`])
+//! and [`ClientAuthKey::seal`] / [`ClientAuthKey::open`] consume it, so one
+//! derived key value seals or opens once. [`KeySchedule::derive`] is
+//! deterministic, though: deriving again from the same inputs yields the same key,
+//! and the handshake relies on fresh nonces and shares per session, not on this
+//! type, to never seal two messages under one key. The hash is the suite's; every input
 //! length comes from the suite registry.
 //!
 //! Wiping: the combiner output, the traffic keys and the confirmation key are

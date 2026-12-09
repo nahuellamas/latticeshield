@@ -3,6 +3,10 @@
 //! the full negotiation matrix, M1 rewrites, crafted client authentication,
 //! hash helper misuse, the encrypted ClientAuth (L46) and a fixed-seed mutation
 //! sweep over M1, M2 and M3.
+//!
+//! The default sweep runs 300 inputs. The extended sweep (3000 inputs over 8
+//! seeds, slow in debug builds) is ignored by default; run it with
+//! `cargo test --release -p latticeshield-crypto --test v2_handshake_adversarial -- --ignored`.
 
 use latticeshield_crypto::handshake_v2::{
     server_respond, ClientConfig, ClientFinished, ClientHandshake, HandshakeError,
@@ -918,12 +922,21 @@ const SWEEP_INPUTS: usize = 300;
 #[test]
 fn mutation_sweep_never_completes_on_a_modified_message() {
     // Unmodified inputs (and M1 rewrites the server answers) do occur.
-    assert!(sweep(SWEEP_INPUTS) > 0);
+    assert!(sweep(0x9E37_79B9_7F4A_7C15, SWEEP_INPUTS) > 0);
 }
 
-/// Runs `count` mutated inputs; returns how many were accepted.
-fn sweep(count: usize) -> usize {
-    let mut x = X(0x9E37_79B9_7F4A_7C15);
+#[test]
+#[ignore = "extended sweep, see the file header"]
+fn extended_mutation_sweep_over_eight_seeds() {
+    let accepted: usize = (0..8u64)
+        .map(|w| sweep(0x9E37_79B9_7F4A_7C15 ^ ((w + 1) * 0x0123_4567), 375))
+        .sum();
+    assert!(accepted > 0);
+}
+
+/// Runs `count` mutated inputs from `seed`; returns how many were accepted.
+fn sweep(seed: u64, count: usize) -> usize {
+    let mut x = X(seed);
     let mats: Vec<_> = SuiteId::ALL
         .into_iter()
         .map(|s| {
@@ -965,4 +978,35 @@ fn sweep(count: usize) -> usize {
         accepted += usize::from(ok);
     }
     accepted
+}
+
+#[test]
+fn dummy_key_signer_and_foreign_transcript_never_authenticate() {
+    // Public seed of the server's dummy verifying key (handshake_v2.rs).
+    const DUMMY_SEED: &[u8; 32] = b"latticeshield-v2-dummy-client-vk";
+    for s in SuiteId::ALL {
+        let a = alg(s);
+        let dummy = SigningKey::from_seed(a, DUMMY_SEED).unwrap();
+        let srv = scfg(&[s], key(a, 1), Some(vec![key(a, 2).verifying_key()]));
+        // Signed by the dummy signing key under the dummy key's id: the server's
+        // dummy verification succeeds, and its result is still discarded.
+        let ((m1, m2, th, k), st) = manual_session(&srv, s, 90);
+        let id = key_id(&dummy.verifying_key());
+        let pt = auth_plaintext(id, &dummy, &m1, &m2, CLIENT_AUTH_CONTEXT, &mut rng(91));
+        assert_auth_failed(st.finish(&seal_m3(s, k, &th, &pt)), "dummy signer");
+        // An honest plaintext sealed with the right key under another transcript hash.
+        let ((m1, m2, th, k), st) = manual_session(&srv, s, 92);
+        let ck = key(a, 2);
+        let pt = auth_plaintext(
+            key_id(&ck.verifying_key()),
+            &ck,
+            &m1,
+            &m2,
+            CLIENT_AUTH_CONTEXT,
+            &mut rng(93),
+        );
+        let mut other_th = th.clone();
+        other_th[0] ^= 1;
+        assert_auth_failed(st.finish(&seal_m3(s, k, &other_th, &pt)), "other th");
+    }
 }
