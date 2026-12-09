@@ -1,0 +1,536 @@
+//! Protocol v2 wire messages and transcript hash (L21).
+//!
+//! Only structure is checked here; key shares, ciphertexts and signatures are
+//! validated by `kex` and `sig`. Every fixed size comes from the suite registry.
+//!
+//! # Wire specification
+//!
+//! Integers are big-endian. Every message is one frame:
+//! `type u8 | length u32 | body`, with `length` the body length. Types:
+//! `0x01` ClientHello (M1), `0x02` ServerHello (M2), `0x03` ClientAuth (M3).
+//! A header announcing more than [`MessageType::max_body_len`] is rejected
+//! before any body byte is read.
+//!
+//! - M1 body: `version u8 = 2 | count u8 | suite_id u16 * count | client_nonce 32 |
+//!   (share_len u16 | share) * count`. Ids are in client preference order and the
+//!   shares follow in the same order. A share of a known suite is
+//!   `ecdh_public | kem_encapsulation_key` with exactly the registry lengths; a
+//!   share of an unknown suite is kept opaque and skipped by negotiation. The
+//!   count is 1 to [`MAX_OFFERED_SUITES`]; an id may appear once.
+//! - M2 body: `version u8 = 2 | suite_id u16 | server_nonce 32 | ecdh_public |
+//!   kem_ciphertext | client_auth_required u8 (0 or 1) | signature | confirmation_mac`.
+//!   The suite must be known; every field has its registry length.
+//! - M3 body: `signature` only, of the length of the suite chosen in M2.
+//!
+//! Transcript: `th = H(M1 frame || M2 frame up to, not including, the signature)`
+//! over the received bytes, frame headers included, with the suite hash. The
+//! server signs `th` and the confirmation MAC is computed over `th`. The client
+//! authentication signature covers `H(M1 frame || full M2 frame)`, so it also
+//! binds the server signature and MAC.
+//!
+//! Every accepted byte string has exactly one encoding: `encode` refuses a value
+//! whose bytes would not decode back to the same value.
+
+use sha2::{Digest, Sha256, Sha384};
+use thiserror::Error;
+
+use crate::schedule::NONCE_LEN;
+use crate::suite::{HashAlgorithm, SuiteId, SuiteParams};
+
+pub const PROTOCOL_VERSION: u8 = 2;
+pub const HEADER_LEN: usize = 5;
+pub const MAX_OFFERED_SUITES: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageType {
+    ClientHello,
+    ServerHello,
+    ClientAuth,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum WireError {
+    #[error("unknown message type 0x{0:02x}")]
+    UnknownMessageType(u8),
+    #[error("{msg_type:?} body of {len} bytes exceeds the limit of {max}")]
+    BodyTooLong {
+        msg_type: MessageType,
+        len: usize,
+        max: usize,
+    },
+    #[error("expected {expected:?}, received {actual:?}")]
+    UnexpectedMessageType {
+        expected: MessageType,
+        actual: MessageType,
+    },
+    #[error("message truncated")]
+    Truncated,
+    #[error("trailing bytes after the message")]
+    TrailingBytes,
+    #[error("unsupported protocol version {0}")]
+    UnsupportedVersion(u8),
+    #[error("empty suite offer")]
+    EmptySuiteOffer,
+    #[error("{0} suites offered, at most {MAX_OFFERED_SUITES} allowed")]
+    TooManySuites(usize),
+    #[error("suite 0x{0:04x} offered twice")]
+    DuplicateSuite(u16),
+    #[error("unknown suite 0x{0:04x}")]
+    UnknownSuite(u16),
+    #[error("key share for {suite:?} is {actual} bytes, expected {expected}")]
+    KeyShareLength {
+        suite: SuiteId,
+        expected: usize,
+        actual: usize,
+    },
+    #[error("invalid boolean flag value {0}")]
+    InvalidFlag(u8),
+    #[error("value has no canonical encoding")]
+    NotCanonical,
+    #[error("transcript input is {actual} bytes, expected {expected}")]
+    TranscriptLength { expected: usize, actual: usize },
+}
+
+fn key_share_len(p: &SuiteParams) -> usize {
+    p.ecdh_public_key_len + p.kem_encapsulation_key_len
+}
+
+fn signed_body_len(p: &SuiteParams) -> usize {
+    1 + 2 + NONCE_LEN + p.ecdh_public_key_len + p.kem_ciphertext_len + 1
+}
+
+fn server_hello_body_len(p: &SuiteParams) -> usize {
+    signed_body_len(p) + p.signature_len + p.hash_output_len
+}
+
+fn max_over(f: impl Fn(&SuiteParams) -> usize) -> usize {
+    SuiteId::ALL
+        .iter()
+        .map(|s| f(s.params()))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Length of the M2 frame prefix covered by the transcript hash (header included).
+pub fn server_hello_signed_len(suite: SuiteId) -> usize {
+    HEADER_LEN + signed_body_len(suite.params())
+}
+
+impl MessageType {
+    pub const fn wire_id(self) -> u8 {
+        match self {
+            MessageType::ClientHello => 0x01,
+            MessageType::ServerHello => 0x02,
+            MessageType::ClientAuth => 0x03,
+        }
+    }
+
+    pub fn from_wire_id(id: u8) -> Result<Self, WireError> {
+        [Self::ClientHello, Self::ServerHello, Self::ClientAuth]
+            .into_iter()
+            .find(|t| t.wire_id() == id)
+            .ok_or(WireError::UnknownMessageType(id))
+    }
+
+    /// Largest legal body of this type over every known suite.
+    pub fn max_body_len(self) -> usize {
+        match self {
+            MessageType::ClientHello => {
+                2 + MAX_OFFERED_SUITES * (2 + 2 + max_over(key_share_len)) + NONCE_LEN
+            }
+            MessageType::ServerHello => max_over(server_hello_body_len),
+            MessageType::ClientAuth => max_over(|p| p.signature_len),
+        }
+    }
+}
+
+/// A decoded frame header. An async reader reads [`HEADER_LEN`] bytes, decodes
+/// them here, then reads exactly `body_len` bytes and calls `decode_body`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameHeader {
+    pub msg_type: MessageType,
+    pub body_len: usize,
+}
+
+impl FrameHeader {
+    pub fn decode(bytes: [u8; HEADER_LEN]) -> Result<Self, WireError> {
+        let msg_type = MessageType::from_wire_id(bytes[0])?;
+        let len = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
+        check_max(msg_type, len)?;
+        Ok(Self {
+            msg_type,
+            body_len: len,
+        })
+    }
+}
+
+fn check_max(msg_type: MessageType, len: usize) -> Result<(), WireError> {
+    let max = msg_type.max_body_len();
+    if len > max {
+        return Err(WireError::BodyTooLong { msg_type, len, max });
+    }
+    Ok(())
+}
+
+/// Checks the header of a complete frame and returns its body.
+fn frame_body(frame: &[u8], expected: MessageType) -> Result<&[u8], WireError> {
+    let header = frame
+        .first_chunk::<HEADER_LEN>()
+        .ok_or(WireError::Truncated)?;
+    let h = FrameHeader::decode(*header)?;
+    if h.msg_type != expected {
+        return Err(WireError::UnexpectedMessageType {
+            expected,
+            actual: h.msg_type,
+        });
+    }
+    let body = &frame[HEADER_LEN..];
+    match body.len().cmp(&h.body_len) {
+        std::cmp::Ordering::Less => Err(WireError::Truncated),
+        std::cmp::Ordering::Greater => Err(WireError::TrailingBytes),
+        std::cmp::Ordering::Equal => Ok(body),
+    }
+}
+
+fn frame(msg_type: MessageType, body: Vec<u8>) -> Result<Vec<u8>, WireError> {
+    check_max(msg_type, body.len()).map_err(|_| WireError::NotCanonical)?;
+    let mut f = Vec::with_capacity(HEADER_LEN + body.len());
+    f.push(msg_type.wire_id());
+    f.extend((body.len() as u32).to_be_bytes());
+    f.extend(body);
+    Ok(f)
+}
+
+/// Encoded `frame` if it decodes back to `value`, else `NotCanonical`.
+fn canonical<T: PartialEq>(
+    value: &T,
+    frame: Vec<u8>,
+    decode: impl Fn(&[u8]) -> Result<T, WireError>,
+) -> Result<Vec<u8>, WireError> {
+    match decode(&frame) {
+        Ok(back) if back == *value => Ok(frame),
+        _ => Err(WireError::NotCanonical),
+    }
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], WireError> {
+        if self.0.len() < n {
+            return Err(WireError::Truncated);
+        }
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Ok(head)
+    }
+
+    fn u8(&mut self) -> Result<u8, WireError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, WireError> {
+        let b = self.take(2)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    fn nonce(&mut self) -> Result<[u8; NONCE_LEN], WireError> {
+        let mut n = [0; NONCE_LEN];
+        n.copy_from_slice(self.take(NONCE_LEN)?);
+        Ok(n)
+    }
+
+    fn version(&mut self) -> Result<(), WireError> {
+        match self.u8()? {
+            PROTOCOL_VERSION => Ok(()),
+            v => Err(WireError::UnsupportedVersion(v)),
+        }
+    }
+
+    fn finish(self) -> Result<(), WireError> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(WireError::TrailingBytes)
+        }
+    }
+}
+
+/// One entry of the M1 offer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Offer {
+    Known {
+        suite: SuiteId,
+        ecdh_public: Vec<u8>,
+        kem_encapsulation_key: Vec<u8>,
+    },
+    /// A suite id this build does not know; kept so the message re-encodes exactly.
+    Unknown { id: u16, key_share: Vec<u8> },
+}
+
+impl Offer {
+    fn id(&self) -> u16 {
+        match self {
+            Offer::Known { suite, .. } => suite.wire_id(),
+            Offer::Unknown { id, .. } => *id,
+        }
+    }
+}
+
+/// M1. The protocol version is implicit: always [`PROTOCOL_VERSION`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientHello {
+    pub client_nonce: [u8; NONCE_LEN],
+    /// Client preference order.
+    pub offers: Vec<Offer>,
+}
+
+impl ClientHello {
+    pub fn decode(frame: &[u8]) -> Result<Self, WireError> {
+        Self::decode_body(frame_body(frame, MessageType::ClientHello)?)
+    }
+
+    pub fn decode_body(body: &[u8]) -> Result<Self, WireError> {
+        check_max(MessageType::ClientHello, body.len())?;
+        let mut r = Reader(body);
+        r.version()?;
+        let count = r.u8()? as usize;
+        if count == 0 {
+            return Err(WireError::EmptySuiteOffer);
+        }
+        if count > MAX_OFFERED_SUITES {
+            return Err(WireError::TooManySuites(count));
+        }
+        let mut ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            let id = r.u16()?;
+            if ids.contains(&id) {
+                return Err(WireError::DuplicateSuite(id));
+            }
+            ids.push(id);
+        }
+        let client_nonce = r.nonce()?;
+        let mut offers = Vec::with_capacity(count);
+        for id in ids {
+            let len = r.u16()? as usize;
+            let share = r.take(len)?;
+            offers.push(match SuiteId::from_wire_id(id) {
+                Ok(suite) => {
+                    let p = suite.params();
+                    if share.len() != key_share_len(p) {
+                        return Err(WireError::KeyShareLength {
+                            suite,
+                            expected: key_share_len(p),
+                            actual: share.len(),
+                        });
+                    }
+                    let (ecdh, ek) = share.split_at(p.ecdh_public_key_len);
+                    Offer::Known {
+                        suite,
+                        ecdh_public: ecdh.to_vec(),
+                        kem_encapsulation_key: ek.to_vec(),
+                    }
+                }
+                Err(_) => Offer::Unknown {
+                    id,
+                    key_share: share.to_vec(),
+                },
+            });
+        }
+        r.finish()?;
+        Ok(Self {
+            client_nonce,
+            offers,
+        })
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, WireError> {
+        let count = u8::try_from(self.offers.len()).map_err(|_| WireError::NotCanonical)?;
+        let mut b = vec![PROTOCOL_VERSION, count];
+        self.offers
+            .iter()
+            .for_each(|o| b.extend(o.id().to_be_bytes()));
+        b.extend(self.client_nonce);
+        for o in &self.offers {
+            let share = match o {
+                Offer::Known {
+                    ecdh_public,
+                    kem_encapsulation_key,
+                    ..
+                } => [&ecdh_public[..], &kem_encapsulation_key[..]].concat(),
+                Offer::Unknown { key_share, .. } => key_share.clone(),
+            };
+            let len = u16::try_from(share.len()).map_err(|_| WireError::NotCanonical)?;
+            b.extend(len.to_be_bytes());
+            b.extend(share);
+        }
+        canonical(self, frame(MessageType::ClientHello, b)?, Self::decode)
+    }
+
+    /// Known offered suites, in client preference order.
+    pub fn offered_suites(&self) -> impl Iterator<Item = SuiteId> + '_ {
+        self.offers.iter().filter_map(|o| match o {
+            Offer::Known { suite, .. } => Some(*suite),
+            Offer::Unknown { .. } => None,
+        })
+    }
+
+    /// `(ecdh_public, kem_encapsulation_key)` offered for `suite`.
+    pub fn key_share(&self, suite: SuiteId) -> Option<(&[u8], &[u8])> {
+        self.offers.iter().find_map(|o| match o {
+            Offer::Known {
+                suite: s,
+                ecdh_public,
+                kem_encapsulation_key,
+            } if *s == suite => Some((&ecdh_public[..], &kem_encapsulation_key[..])),
+            _ => None,
+        })
+    }
+}
+
+/// M2. The protocol version is implicit: always [`PROTOCOL_VERSION`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerHello {
+    pub suite: SuiteId,
+    pub server_nonce: [u8; NONCE_LEN],
+    pub ecdh_public: Vec<u8>,
+    pub kem_ciphertext: Vec<u8>,
+    pub client_auth_required: bool,
+    pub signature: Vec<u8>,
+    pub confirmation_mac: Vec<u8>,
+}
+
+impl ServerHello {
+    pub fn decode(frame: &[u8]) -> Result<Self, WireError> {
+        Self::decode_body(frame_body(frame, MessageType::ServerHello)?)
+    }
+
+    pub fn decode_body(body: &[u8]) -> Result<Self, WireError> {
+        check_max(MessageType::ServerHello, body.len())?;
+        let mut r = Reader(body);
+        r.version()?;
+        let id = r.u16()?;
+        let suite = SuiteId::from_wire_id(id).map_err(|_| WireError::UnknownSuite(id))?;
+        let p = suite.params();
+        let server_nonce = r.nonce()?;
+        let ecdh_public = r.take(p.ecdh_public_key_len)?.to_vec();
+        let kem_ciphertext = r.take(p.kem_ciphertext_len)?.to_vec();
+        let client_auth_required = match r.u8()? {
+            0 => false,
+            1 => true,
+            v => return Err(WireError::InvalidFlag(v)),
+        };
+        let signature = r.take(p.signature_len)?.to_vec();
+        let confirmation_mac = r.take(p.hash_output_len)?.to_vec();
+        r.finish()?;
+        Ok(Self {
+            suite,
+            server_nonce,
+            ecdh_public,
+            kem_ciphertext,
+            client_auth_required,
+            signature,
+            confirmation_mac,
+        })
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, WireError> {
+        let mut b = vec![PROTOCOL_VERSION];
+        b.extend(self.suite.to_wire_bytes());
+        b.extend(self.server_nonce);
+        b.extend(&self.ecdh_public);
+        b.extend(&self.kem_ciphertext);
+        b.push(u8::from(self.client_auth_required));
+        b.extend(&self.signature);
+        b.extend(&self.confirmation_mac);
+        canonical(self, frame(MessageType::ServerHello, b)?, Self::decode)
+    }
+
+    /// The first [`server_hello_signed_len`] bytes of the frame, built before the
+    /// signature and MAC exist; `signature` and `confirmation_mac` are ignored.
+    pub fn encode_signed_part(&self) -> Result<Vec<u8>, WireError> {
+        let p = self.suite.params();
+        let probe = Self {
+            signature: vec![0; p.signature_len],
+            confirmation_mac: vec![0; p.hash_output_len],
+            ..self.clone()
+        };
+        let mut f = probe.encode()?;
+        f.truncate(server_hello_signed_len(self.suite));
+        Ok(f)
+    }
+}
+
+/// M3, sent only when M2 set `client_auth_required`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientAuth {
+    /// Suite chosen in M2; not carried on the wire.
+    pub suite: SuiteId,
+    pub signature: Vec<u8>,
+}
+
+impl ClientAuth {
+    pub fn decode(suite: SuiteId, frame: &[u8]) -> Result<Self, WireError> {
+        Self::decode_body(suite, frame_body(frame, MessageType::ClientAuth)?)
+    }
+
+    pub fn decode_body(suite: SuiteId, body: &[u8]) -> Result<Self, WireError> {
+        let mut r = Reader(body);
+        let signature = r.take(suite.params().signature_len)?.to_vec();
+        r.finish()?;
+        Ok(Self { suite, signature })
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, WireError> {
+        let f = frame(MessageType::ClientAuth, self.signature.clone())?;
+        canonical(self, f, |b| Self::decode(self.suite, b))
+    }
+}
+
+/// Suite of an M2 frame prefix, read from its suite id field.
+fn m2_suite(m2: &[u8]) -> Result<SuiteId, WireError> {
+    let id = m2
+        .get(HEADER_LEN + 1..HEADER_LEN + 3)
+        .ok_or(WireError::Truncated)?;
+    let id = u16::from_be_bytes([id[0], id[1]]);
+    SuiteId::from_wire_id(id).map_err(|_| WireError::UnknownSuite(id))
+}
+
+fn hash_parts(suite: SuiteId, expected: usize, m1: &[u8], m2: &[u8]) -> Result<Vec<u8>, WireError> {
+    if m2.len() != expected {
+        return Err(WireError::TranscriptLength {
+            expected,
+            actual: m2.len(),
+        });
+    }
+    fn run<D: Digest>(m1: &[u8], m2: &[u8]) -> Vec<u8> {
+        D::new()
+            .chain_update(m1)
+            .chain_update(m2)
+            .finalize()
+            .to_vec()
+    }
+    Ok(match suite.params().hash {
+        HashAlgorithm::Sha256 => run::<Sha256>(m1, m2),
+        HashAlgorithm::Sha384 => run::<Sha384>(m1, m2),
+    })
+}
+
+/// `th = H(M1 frame || M2 frame up to the signature)`, over the bytes as
+/// received (already accepted by the decoders). The suite is read from M2.
+pub fn transcript_hash(m1_frame: &[u8], m2_signed_part: &[u8]) -> Result<Vec<u8>, WireError> {
+    let suite = m2_suite(m2_signed_part)?;
+    hash_parts(
+        suite,
+        server_hello_signed_len(suite),
+        m1_frame,
+        m2_signed_part,
+    )
+}
+
+/// Input of the client authentication signature: `H(M1 frame || full M2 frame)`.
+pub fn client_auth_hash(m1_frame: &[u8], m2_frame: &[u8]) -> Result<Vec<u8>, WireError> {
+    let suite = m2_suite(m2_frame)?;
+    let len = HEADER_LEN + server_hello_body_len(suite.params());
+    hash_parts(suite, len, m1_frame, m2_frame)
+}

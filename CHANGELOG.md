@@ -19,6 +19,10 @@ All notable changes to LatticeShield will be documented in this file.
   JSON vectors, and `keyfile::decode_key_pair`, which checks that the
   verifying key derived from the signing-key seed equals the verifying-key
   file; they are not yet used by the protocol.
+- `latticeshield-crypto` gained the v2 wire messages (ClientHello,
+  ServerHello, ClientAuth as `type | length | body` frames with strict
+  decoding and size limits from the suite registry), the transcript hash and
+  shared JSON vectors; they are not yet used by the protocol.
 
 ### Fixed
 
