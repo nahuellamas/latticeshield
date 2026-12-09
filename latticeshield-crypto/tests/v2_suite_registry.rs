@@ -1,0 +1,132 @@
+//! v2 suite registry (L21): wire ids, parsing, sizes and the default allowed
+//! list, checked through the public API against the real encoded sizes.
+
+use latticeshield_crypto::kex::{server_key_share, ClientKeyShare};
+use latticeshield_crypto::suite::{
+    HashAlgorithm, SignatureAlgorithm, SuiteError, SuiteId, DEFAULT_ALLOWED_SUITES,
+};
+use latticeshield_crypto::{SIGNATURE_LEN, VERIFYING_KEY_LEN};
+use rand_core::OsRng;
+
+/// FIPS 204 table 2: ML-DSA-87 public key and signature sizes. The ML-DSA-87
+/// backend arrives in T4.1b; until then the registry is pinned to the standard.
+const FIPS204_MLDSA87_VK_LEN: usize = 2592;
+const FIPS204_MLDSA87_SIG_LEN: usize = 4627;
+
+#[test]
+fn wire_ids_are_exactly_the_two_l21_suites_big_endian() {
+    assert_eq!(SuiteId::ALL.len(), 2);
+    assert_eq!(SuiteId::X25519MlKem768.wire_id(), 0x0001);
+    assert_eq!(SuiteId::P384MlKem1024.wire_id(), 0x0002);
+    assert_eq!(SuiteId::X25519MlKem768.to_wire_bytes(), [0x00, 0x01]);
+    assert_eq!(SuiteId::P384MlKem1024.to_wire_bytes(), [0x00, 0x02]);
+    for suite in SuiteId::ALL {
+        assert_eq!(SuiteId::from_wire_id(suite.wire_id()), Ok(suite));
+        assert_eq!(SuiteId::from_wire_bytes(suite.to_wire_bytes()), Ok(suite));
+    }
+}
+
+#[test]
+fn unknown_suite_ids_are_rejected_with_typed_error() {
+    for id in [0x0000u16, 0x0003, 0x0100, 0x0200, 0xFFFF] {
+        assert_eq!(SuiteId::from_wire_id(id), Err(SuiteError::UnknownSuite(id)));
+        assert_eq!(
+            SuiteId::from_wire_bytes(id.to_be_bytes()),
+            Err(SuiteError::UnknownSuite(id))
+        );
+    }
+    // A little-endian reading of 0x0002 must not be accepted as suite 2.
+    assert_eq!(
+        SuiteId::from_wire_bytes([0x02, 0x00]),
+        Err(SuiteError::UnknownSuite(0x0200))
+    );
+    assert_eq!(
+        SuiteError::UnknownSuite(0x0003).to_string(),
+        "unknown suite id 0x0003"
+    );
+}
+
+#[test]
+fn only_wire_ids_1_and_2_parse_across_the_whole_u16_range() {
+    let mut accepted = Vec::new();
+    for id in 0..=u16::MAX {
+        match SuiteId::from_wire_id(id) {
+            Ok(suite) => {
+                assert_eq!(suite.wire_id(), id);
+                accepted.push(id);
+            }
+            Err(e) => assert_eq!(e, SuiteError::UnknownSuite(id)),
+        }
+    }
+    assert_eq!(accepted, vec![0x0001, 0x0002]);
+}
+
+#[test]
+fn default_allowed_list_is_exactly_suite_0x0002() {
+    assert_eq!(DEFAULT_ALLOWED_SUITES, [SuiteId::P384MlKem1024]);
+    let ids: Vec<u16> = DEFAULT_ALLOWED_SUITES.iter().map(|s| s.wire_id()).collect();
+    assert_eq!(ids, vec![0x0002]);
+}
+
+#[test]
+fn suite_0x0001_algorithms_and_signature_sizes() {
+    let p = SuiteId::X25519MlKem768.params();
+    assert_eq!(p.hash, HashAlgorithm::Sha256);
+    assert_eq!(p.hash_output_len, 32);
+    assert_eq!(p.signature, SignatureAlgorithm::MlDsa65);
+    assert_eq!(p.signature_len, SIGNATURE_LEN);
+    assert_eq!(p.verifying_key_len, VERIFYING_KEY_LEN);
+}
+
+#[test]
+fn suite_0x0002_algorithms_and_signature_sizes() {
+    let p = SuiteId::P384MlKem1024.params();
+    assert_eq!(p.hash, HashAlgorithm::Sha384);
+    assert_eq!(p.hash_output_len, 48);
+    assert_eq!(p.signature, SignatureAlgorithm::MlDsa87);
+    assert_eq!(p.signature_len, FIPS204_MLDSA87_SIG_LEN);
+    assert_eq!(p.verifying_key_len, FIPS204_MLDSA87_VK_LEN);
+}
+
+#[test]
+fn key_exchange_sizes_match_real_encodings_for_every_suite() {
+    let expected = [
+        (SuiteId::X25519MlKem768, 32, 32, 1184, 1088, 32),
+        (SuiteId::P384MlKem1024, 97, 48, 1568, 1568, 32),
+    ];
+    for (suite, ecdh_pk, ecdh_ss, ek, ct, kem_ss) in expected {
+        let p = suite.params();
+        assert_eq!(
+            (
+                p.ecdh_public_key_len,
+                p.ecdh_shared_secret_len,
+                p.kem_encapsulation_key_len,
+                p.kem_ciphertext_len,
+                p.kem_shared_secret_len
+            ),
+            (ecdh_pk, ecdh_ss, ek, ct, kem_ss),
+            "{suite:?} table"
+        );
+
+        let client = ClientKeyShare::generate(suite, &mut OsRng);
+        assert_eq!(client.suite(), suite);
+        assert_eq!(client.ecdh_public_key().len(), p.ecdh_public_key_len);
+        assert_eq!(
+            client.encapsulation_key().len(),
+            p.kem_encapsulation_key_len
+        );
+
+        let (server, shared) = server_key_share(
+            suite,
+            client.ecdh_public_key(),
+            client.encapsulation_key(),
+            &mut OsRng,
+        )
+        .expect("honest key share");
+        assert_eq!(server.suite(), suite);
+        assert_eq!(server.ecdh_public_key().len(), p.ecdh_public_key_len);
+        assert_eq!(server.ciphertext().len(), p.kem_ciphertext_len);
+        assert_eq!(shared.ecdh().len(), p.ecdh_shared_secret_len);
+        assert_eq!(shared.kem().len(), p.kem_shared_secret_len);
+    }
+}

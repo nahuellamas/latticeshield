@@ -1,6 +1,8 @@
 pub mod channel;
 pub mod handshake;
+pub mod kex;
 pub mod signing;
+pub mod suite;
 
 pub use channel::{traffic_keys, ChannelRole, EncryptedChannel, FrameError, FrameResult};
 pub use handshake::{
