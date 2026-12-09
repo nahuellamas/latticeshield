@@ -1,0 +1,304 @@
+//! Protocol v2 combiner and key schedule (L21).
+//!
+//! `ikm = ss_ecdh || ss_mlkem || ct_mlkem || ecdh_pk_client || ecdh_pk_server || mlkem_ek`,
+//! `prk = HKDF-Extract(salt = client_nonce || server_nonce, ikm)` and, per key,
+//! `HKDF-Expand(prk, "latticeshield-v2 " || label || suite_id (u16 BE) || th, len)`
+//! with labels `c2s traffic`, `s2c traffic` (32 bytes, AES-256-GCM) and `confirm`
+//! (hash length). The confirmation MAC is `HMAC(confirm key, th)`. The hash is
+//! the suite's; every input length comes from the suite registry.
+
+use hkdf::hmac::{Hmac, Mac};
+use hkdf::Hkdf;
+use sha2::{Sha256, Sha384};
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+use crate::suite::{HashAlgorithm, SuiteId};
+
+pub const NONCE_LEN: usize = 32;
+pub const TRAFFIC_KEY_LEN: usize = 32;
+
+const PROTOCOL_LABEL: &[u8] = b"latticeshield-v2 ";
+const LABEL_C2S: &[u8] = b"c2s traffic";
+const LABEL_S2C: &[u8] = b"s2c traffic";
+const LABEL_CONFIRM: &[u8] = b"confirm";
+
+/// Input named in a [`ScheduleError::WrongLength`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    EcdhSharedSecret,
+    KemSharedSecret,
+    KemCiphertext,
+    ClientEcdhPublicKey,
+    ServerEcdhPublicKey,
+    KemEncapsulationKey,
+    TranscriptHash,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum ScheduleError {
+    #[error("{field:?} is {actual} bytes, expected {expected}")]
+    WrongLength {
+        field: Field,
+        expected: usize,
+        actual: usize,
+    },
+    #[error("confirmation MAC rejected")]
+    ConfirmationFailed,
+}
+
+/// Combiner inputs. Named fields, so two inputs of equal length (the two ECDH
+/// public keys) cannot be swapped by position.
+#[derive(Clone, Copy)]
+pub struct CombinerInput<'a> {
+    pub ecdh_shared_secret: &'a [u8],
+    pub kem_shared_secret: &'a [u8],
+    pub kem_ciphertext: &'a [u8],
+    pub client_ecdh_public: &'a [u8],
+    pub server_ecdh_public: &'a [u8],
+    pub kem_encapsulation_key: &'a [u8],
+}
+
+fn check_len(field: Field, expected: usize, bytes: &[u8]) -> Result<(), ScheduleError> {
+    if bytes.len() == expected {
+        Ok(())
+    } else {
+        Err(ScheduleError::WrongLength {
+            field,
+            expected,
+            actual: bytes.len(),
+        })
+    }
+}
+
+/// Checks every length against the registry and returns the L21 `ikm`.
+pub fn combine(
+    suite: SuiteId,
+    input: &CombinerInput<'_>,
+) -> Result<Zeroizing<Vec<u8>>, ScheduleError> {
+    let p = suite.params();
+    let parts = [
+        (
+            Field::EcdhSharedSecret,
+            p.ecdh_shared_secret_len,
+            input.ecdh_shared_secret,
+        ),
+        (
+            Field::KemSharedSecret,
+            p.kem_shared_secret_len,
+            input.kem_shared_secret,
+        ),
+        (
+            Field::KemCiphertext,
+            p.kem_ciphertext_len,
+            input.kem_ciphertext,
+        ),
+        (
+            Field::ClientEcdhPublicKey,
+            p.ecdh_public_key_len,
+            input.client_ecdh_public,
+        ),
+        (
+            Field::ServerEcdhPublicKey,
+            p.ecdh_public_key_len,
+            input.server_ecdh_public,
+        ),
+        (
+            Field::KemEncapsulationKey,
+            p.kem_encapsulation_key_len,
+            input.kem_encapsulation_key,
+        ),
+    ];
+    let mut ikm = Zeroizing::new(Vec::with_capacity(parts.iter().map(|x| x.1).sum()));
+    for (field, len, bytes) in parts {
+        check_len(field, len, bytes)?;
+        ikm.extend_from_slice(bytes);
+    }
+    Ok(ikm)
+}
+
+fn check_transcript(suite: SuiteId, th: &[u8]) -> Result<(), ScheduleError> {
+    check_len(Field::TranscriptHash, suite.params().hash_output_len, th)
+}
+
+/// HKDF state after Extract, for the suite hash.
+enum Prk {
+    Sha256(Hkdf<Sha256>),
+    Sha384(Hkdf<Sha384>),
+}
+
+impl Prk {
+    fn extract(hash: HashAlgorithm, salt: &[u8], ikm: &[u8]) -> Self {
+        match hash {
+            HashAlgorithm::Sha256 => Self::Sha256(Hkdf::new(Some(salt), ikm)),
+            HashAlgorithm::Sha384 => Self::Sha384(Hkdf::new(Some(salt), ikm)),
+        }
+    }
+
+    /// `out.len()` is at most 48 here, far below the 255 * HashLen limit.
+    fn expand(&self, info: &[&[u8]], out: &mut [u8]) {
+        match self {
+            Self::Sha256(h) => h.expand_multi_info(info, out),
+            Self::Sha384(h) => h.expand_multi_info(info, out),
+        }
+        .expect("HKDF output length within limit");
+    }
+}
+
+/// Keyed HMAC state over `th`; HMAC accepts any key length.
+macro_rules! hmac {
+    ($h:ty, $key:expr, $th:expr) => {
+        Hmac::<$h>::new_from_slice($key)
+            .expect("HMAC accepts any key length")
+            .chain_update($th)
+    };
+}
+
+/// AES-256-GCM traffic key for one direction. Zeroized on drop, no Clone.
+pub struct TrafficKey(Zeroizing<[u8; TRAFFIC_KEY_LEN]>);
+
+impl TrafficKey {
+    pub fn as_bytes(&self) -> &[u8; TRAFFIC_KEY_LEN] {
+        &self.0
+    }
+}
+
+/// HMAC key for the confirmation MAC (suite hash length). Zeroized on drop, no Clone.
+pub struct ConfirmationKey {
+    suite: SuiteId,
+    key: Zeroizing<Vec<u8>>,
+}
+
+impl ConfirmationKey {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.key
+    }
+
+    /// `HMAC(confirmation key, th)` with the suite hash, full length.
+    pub fn mac(&self, th: &[u8]) -> Result<Vec<u8>, ScheduleError> {
+        check_transcript(self.suite, th)?;
+        Ok(match self.suite.params().hash {
+            HashAlgorithm::Sha256 => hmac!(Sha256, &self.key, th)
+                .finalize()
+                .into_bytes()
+                .to_vec(),
+            HashAlgorithm::Sha384 => hmac!(Sha384, &self.key, th)
+                .finalize()
+                .into_bytes()
+                .to_vec(),
+        })
+    }
+
+    /// Constant-time check of a full-length MAC; truncated MACs are rejected.
+    pub fn verify(&self, th: &[u8], mac: &[u8]) -> Result<(), ScheduleError> {
+        check_transcript(self.suite, th)?;
+        match self.suite.params().hash {
+            HashAlgorithm::Sha256 => hmac!(Sha256, &self.key, th).verify_slice(mac),
+            HashAlgorithm::Sha384 => hmac!(Sha384, &self.key, th).verify_slice(mac),
+        }
+        .map_err(|_| ScheduleError::ConfirmationFailed)
+    }
+}
+
+/// The three keys of L21.
+pub struct KeySchedule {
+    c2s: TrafficKey,
+    s2c: TrafficKey,
+    confirm: ConfirmationKey,
+}
+
+impl KeySchedule {
+    /// Combiner, then Extract with `client_nonce || server_nonce`, then Expand
+    /// per label. `th` is the transcript hash (suite hash length).
+    pub fn derive(
+        suite: SuiteId,
+        input: &CombinerInput<'_>,
+        client_nonce: &[u8; NONCE_LEN],
+        server_nonce: &[u8; NONCE_LEN],
+        th: &[u8],
+    ) -> Result<Self, ScheduleError> {
+        let ikm = combine(suite, input)?;
+        check_transcript(suite, th)?;
+        let salt = [client_nonce.as_slice(), server_nonce.as_slice()].concat();
+        let prk = Prk::extract(suite.params().hash, &salt, &ikm);
+        let id = suite.to_wire_bytes();
+        let info = |label| [PROTOCOL_LABEL, label, &id[..], th];
+        let traffic = |label| {
+            let mut key = Zeroizing::new([0u8; TRAFFIC_KEY_LEN]);
+            prk.expand(&info(label), key.as_mut());
+            TrafficKey(key)
+        };
+        let mut confirm = Zeroizing::new(vec![0u8; suite.params().hash_output_len]);
+        prk.expand(&info(LABEL_CONFIRM), &mut confirm);
+        Ok(Self {
+            c2s: traffic(LABEL_C2S),
+            s2c: traffic(LABEL_S2C),
+            confirm: ConfirmationKey {
+                suite,
+                key: confirm,
+            },
+        })
+    }
+
+    pub fn client_to_server(&self) -> &TrafficKey {
+        &self.c2s
+    }
+
+    pub fn server_to_client(&self) -> &TrafficKey {
+        &self.s2c
+    }
+
+    pub fn confirmation(&self) -> &ConfirmationKey {
+        &self.confirm
+    }
+}
+
+macro_rules! redacted_debug {
+    ($($t:ty),*) => {$(
+        impl std::fmt::Debug for $t {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(concat!(stringify!($t), "([REDACTED])"))
+            }
+        }
+    )*};
+}
+redacted_debug!(TrafficKey, ConfirmationKey, KeySchedule);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn okm(hash: HashAlgorithm) -> Vec<u8> {
+        // RFC 5869 A.1 inputs.
+        let salt: Vec<u8> = (0x00..=0x0c).collect();
+        let info: Vec<u8> = (0xf0..=0xf9).collect();
+        let mut out = vec![0u8; 42];
+        Prk::extract(hash, &salt, &[0x0b; 22]).expand(&[&info[..5], &info[5..]], &mut out);
+        out
+    }
+
+    #[test]
+    fn rfc5869_test_case_1_sha256() {
+        assert_eq!(
+            okm(HashAlgorithm::Sha256),
+            hex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+        );
+    }
+
+    #[test]
+    fn hkdf_sha384_over_rfc5869_case_1_inputs() {
+        // No published HKDF-SHA384 vector offline: value from Python 3 hashlib/hmac
+        // (RFC 5869 written out), independent of this crate.
+        assert_eq!(
+            okm(HashAlgorithm::Sha384),
+            hex("9b5097a86038b805309076a44b3a9f38063e25b516dcbf369f394cfab43685f748b6457763e4f0204fc5")
+        );
+    }
+}
