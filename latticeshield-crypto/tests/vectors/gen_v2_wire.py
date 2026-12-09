@@ -46,7 +46,7 @@ def vectors(suite_id, hash_label, hash_name, ecdh, ek, ct, sig, mac):
         + b"\x01"
     )
     m2 = frame(2, signed_body + fill(7, sig) + fill(8, mac))
-    m3 = frame(3, fill(9, sig))
+    m3 = frame(3, fill(10, 48) + fill(9, sig))
     signed = m2[: 5 + len(signed_body)]
     return {
         "suite_id": "%04x" % suite_id,
@@ -62,7 +62,7 @@ def vectors(suite_id, hash_label, hash_name, ecdh, ek, ct, sig, mac):
 DOC = {
     "description": "Protocol v2 wire messages (L21), shared by the Rust crate and the JS SDK. "
     "Frame = type u8 | length u32 BE | body. m1 = ClientHello offering one suite, "
-    "m2 = ServerHello with client_auth_required = 1, m3 = ClientAuth. "
+    "m2 = ServerHello with client_auth_required = 1, m3 = ClientAuth (key_id 48 | signature). "
     "transcript_hash = H(m1 frame || m2 frame up to, not including, the signature); "
     "client_auth_hash = H(m1 frame || full m2 frame); H is the suite hash. "
     "Layouts: see latticeshield-crypto/src/wire.rs.",
@@ -70,7 +70,7 @@ DOC = {
     "independently of the Rust code. Field contents are fills, not valid keys: byte i of a field = "
     "(31*i + tag) mod 256 with tags client_nonce 1, client ECDH public key 2, ML-KEM encapsulation key 3, "
     "server_nonce 4, server ECDH public key 5, ML-KEM ciphertext 6, server signature 7, "
-    "confirmation MAC 8, client signature 9.",
+    "confirmation MAC 8, client signature 9, client key id 10.",
     "suites": [vectors(*s) for s in SUITES],
 }
 

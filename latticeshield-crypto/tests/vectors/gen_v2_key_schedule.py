@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Recomputes the derived values of tests/vectors/v2_key_schedule.json (L21).
+"""Regenerates only the derived values of tests/vectors/v2_key_schedule.json (L21).
 
 Run from the repository root, standard library only:
 
@@ -10,6 +10,9 @@ The original generator was not kept. This rewrite reads the input fields
 JSON file, because the labels of their original SHA-256 fills are not known,
 recomputes every derived field with hashlib/hmac (HKDF written out from
 RFC 5869), independently of the Rust code, and rewrites the file in place.
+It regenerates ikm_sha256, prk, traffic_key_c2s, traffic_key_s2c,
+confirmation_key and confirmation_mac; every other field (description, method,
+suite_id, hash and all inputs) is read from the file and written back as is.
 An unchanged file means the derived values are reproduced byte for byte.
 """
 

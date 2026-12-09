@@ -14,18 +14,26 @@
 //! version, suite (offered, allowed, and of the pinned key's algorithm, compared
 //! explicitly), key exchange, key schedule, server signature over `th` with the
 //! server-hello context, confirmation MAC. The server accepts M3 only in the
-//! state that requested it, checking the client signature over the client-auth
-//! hash with the client-auth context against each accepted key.
+//! state that requested it: it looks the accepted key up by the M3 key id and
+//! verifies the client signature over the client-auth hash with the client-auth
+//! context once, with that key only.
+//!
+//! Configurations are checked first. The client offers only the configured
+//! suites of its pinned key's algorithm and refuses to start without one. The
+//! server returns [`HandshakeError::InvalidConfig`] (no error frame) before
+//! reading M1 when no allowed suite matches its signing key, or when client
+//! authentication is on without an accepted key of that algorithm.
 //!
 //! Every error names the error frame the caller should send
 //! ([`HandshakeError::error_frame`]); errors carry no secret material.
 
 use rand_core::CryptoRngCore;
+use sha2::{Digest, Sha384};
 use thiserror::Error;
 
 use crate::channel::ChannelRole;
 use crate::kex::{server_key_share, ClientKeyShare, KexError, KexSecrets};
-use crate::keyfile::fingerprint;
+use crate::keyfile::{encode_verifying_key, fingerprint};
 use crate::schedule::{CombinerInput, KeySchedule, TrafficKey, NONCE_LEN};
 use crate::sig::{
     self, Signature, SigningKey, VerifyingKey, CLIENT_AUTH_CONTEXT, SERVER_HELLO_CONTEXT,
@@ -33,7 +41,8 @@ use crate::sig::{
 use crate::suite::SuiteId;
 use crate::wire::{
     client_auth_hash, server_hello_signed_len, transcript_hash, ClientAuth, ClientHello,
-    ErrorFrame, ErrorReason, MessageType, Offer, ServerHello, WireError, MAX_OFFERED_SUITES,
+    ErrorFrame, ErrorReason, MessageType, Offer, ServerHello, WireError, KEY_ID_LEN,
+    MAX_OFFERED_SUITES,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
@@ -94,6 +103,12 @@ impl HandshakeError {
         let reason = self.error_reason()?;
         ErrorFrame { reason }.encode().ok()
     }
+}
+
+/// Raw SHA-384 fingerprint of the verifying-key file: the M3 key id
+/// (`keyfile::fingerprint` renders the same value in hex).
+fn key_id(key: &VerifyingKey) -> [u8; KEY_ID_LEN] {
+    Sha384::digest(encode_verifying_key(key)).into()
 }
 
 /// Decodes `frame` as `expected`, or as a peer error frame.
@@ -257,10 +272,16 @@ impl<'a> ClientHandshake<'a> {
         if s.is_empty() || s.len() > MAX_OFFERED_SUITES || duplicate {
             return Err(HandshakeError::InvalidConfig);
         }
+        // Offer (and generate shares for) only the suites the pinned key can sign.
+        let pinned = config.server_key.algorithm();
         let shares: Vec<_> = s
             .iter()
+            .filter(|suite| suite.params().signature == pinned)
             .map(|&suite| ClientKeyShare::generate(suite, rng))
             .collect();
+        if shares.is_empty() {
+            return Err(HandshakeError::InvalidConfig);
+        }
         let mut client_nonce = [0u8; NONCE_LEN];
         rng.fill_bytes(&mut client_nonce);
         let hello = ClientHello {
@@ -332,6 +353,7 @@ impl<'a> ClientHandshake<'a> {
                 .map_err(|_| HandshakeError::Internal)?;
             let m3 = ClientAuth {
                 suite,
+                key_id: key_id(&key.verifying_key()),
                 signature: s.as_bytes().to_vec(),
             };
             Some(m3.encode().map_err(|_| HandshakeError::Internal)?)
@@ -390,8 +412,20 @@ pub fn server_respond<'a>(
     m1_frame: &[u8],
     rng: &mut impl CryptoRngCore,
 ) -> Result<ServerResponse<'a>, HandshakeError> {
-    let hello = receive(m1_frame, ClientHello::decode)?;
+    // The configuration is checked before anything is read or answered.
     let key_alg = config.signing_key.algorithm();
+    let servable = config
+        .suites
+        .iter()
+        .any(|s| s.params().signature == key_alg);
+    let no_client_key = config
+        .client_keys
+        .as_ref()
+        .is_some_and(|keys| !keys.iter().any(|k| k.algorithm() == key_alg));
+    if !servable || no_client_key {
+        return Err(HandshakeError::InvalidConfig);
+    }
+    let hello = receive(m1_frame, ClientHello::decode)?;
     let suite = config
         .suites
         .iter()
@@ -441,12 +475,15 @@ impl ServerAwaitingClientAuth<'_> {
         let alg = self.suite.params().signature;
         let signature = Signature::from_bytes(alg, &m3.signature)
             .map_err(|_| HandshakeError::ClientAuthenticationFailed)?;
+        // Look the key up by id, then run exactly one verification; an unknown id
+        // or a key of another algorithm fails without any verification.
         let peer = self
             .accepted
             .iter()
-            .filter(|k| k.algorithm() == alg)
-            .find(|k| sig::verify(k, &self.auth_hash, CLIENT_AUTH_CONTEXT, &signature).is_ok())
+            .find(|k| k.algorithm() == alg && key_id(k) == m3.key_id)
             .ok_or(HandshakeError::ClientAuthenticationFailed)?;
+        sig::verify(peer, &self.auth_hash, CLIENT_AUTH_CONTEXT, &signature)
+            .map_err(|_| HandshakeError::ClientAuthenticationFailed)?;
         Ok(Session::new(
             self.suite,
             ChannelRole::Server,
