@@ -10,6 +10,9 @@ use latticeshield_crypto::wire::{
     FrameHeader, MessageType, Offer, ServerHello, WireError, HEADER_LEN, MAX_OFFERED_SUITES,
 };
 
+// `tests/vectors/v2_wire.json` is a tracked file of this repository, added in the
+// commit before the wire module, with values computed independently (Python
+// `struct`/`hashlib`), and shared with the JS SDK. Completeness is asserted below.
 const VECTORS: &str = include_str!("vectors/v2_wire.json");
 const BOTH: [SuiteId; 2] = SuiteId::ALL;
 
@@ -81,9 +84,13 @@ fn with_len(frame: &[u8], len: u32) -> Vec<u8> {
 #[test]
 fn json_vectors_match_encoder_decoder_and_transcript() {
     let objs: Vec<&str> = VECTORS.split("\"suite_id\": \"").skip(1).collect();
+    assert!(!VECTORS.is_empty());
     assert_eq!(objs.len(), 2);
     for (obj, suite) in objs.into_iter().zip(BOTH) {
         assert_eq!(hex(&obj[..4]), suite.to_wire_bytes());
+        for field in ["m1", "m2", "m3", "transcript_hash", "client_auth_hash"] {
+            assert!(!get(obj, field).is_empty(), "{field} empty for {suite:?}");
+        }
         let (e1, e2, e3) = (get(obj, "m1"), get(obj, "m2"), get(obj, "m3"));
         assert_eq!(m1(vec![known(suite)]).encode().unwrap(), e1);
         assert_eq!(m2(suite).encode().unwrap(), e2);
