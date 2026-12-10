@@ -28,7 +28,7 @@ anyhow         = { workspace = true }
 [dev-dependencies]
 criterion = { version = "0.5", features = ["async_tokio"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
-tokio     = { version = "1", features = ["macros", "rt"] }
+tokio     = { version = "1", features = ["macros", "rt", "time"] }
 
 [[bench]]
 name    = "pqc_benchmarks"

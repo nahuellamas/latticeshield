@@ -7,6 +7,7 @@ pub mod schedule;
 pub mod sig;
 pub mod signing;
 pub mod suite;
+pub mod transport;
 pub mod wire;
 
 pub use channel::{traffic_keys, ChannelRole, EncryptedChannel, FrameError, FrameResult};

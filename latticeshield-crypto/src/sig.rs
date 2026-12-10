@@ -22,6 +22,8 @@ pub const SERVER_HELLO_CONTEXT: &[u8] = b"latticeshield-v2-server-hello";
 pub const CLIENT_AUTH_CONTEXT: &[u8] = b"latticeshield-v2-client-auth";
 /// Context of control-plane command signatures.
 pub const CLOUD_COMMAND_CONTEXT: &[u8] = b"latticeshield-v2-cloud-command";
+/// Context of the bridge-to-cloud heartbeat signature.
+pub const BRIDGE_HEARTBEAT_CONTEXT: &[u8] = b"latticeshield-v2-bridge-heartbeat";
 /// Length of the FIPS 204 key generation seed, the stored form of a signing key.
 pub const SEED_LEN: usize = KEY_GENERATION_RANDOMNESS_SIZE;
 /// Longest context FIPS 204 allows.
@@ -72,12 +74,13 @@ fn check_context(ctx: &[u8]) -> Result<(), SigError> {
 }
 
 /// Secret signing key: the key generation seed, the signing key expanded from it
-/// and the matching verifying key. The seed and the expanded key are zeroized on
-/// drop (the copies libcrux takes by value are not, see [`SigningKey::from_seed`]);
-/// deliberately not `Debug`, `Clone` or serializable.
+/// and the matching verifying key. The seed and the expanded key live in heap
+/// allocations, so moving a `SigningKey` copies only pointers, and both are
+/// zeroized on drop (the copies libcrux takes by value are not, see
+/// [`SigningKey::from_seed`]); deliberately not `Debug`, `Clone` or serializable.
 pub struct SigningKey {
     alg: SignatureAlgorithm,
-    seed: Zeroizing<[u8; SEED_LEN]>,
+    seed: Box<Zeroizing<[u8; SEED_LEN]>>,
     expanded: Zeroizing<Vec<u8>>,
     vk: VerifyingKey,
 }
@@ -87,16 +90,16 @@ impl SigningKey {
     /// (FIPS 204 ML-DSA.KeyGen_internal). Every seed gives a valid pair.
     pub fn from_seed(alg: SignatureAlgorithm, seed: &[u8]) -> Result<Self, SigError> {
         checked(SEED_LEN, seed)?;
-        let mut s = Zeroizing::new([0u8; SEED_LEN]);
+        let mut s = boxed_seed();
         s.copy_from_slice(seed);
         Ok(Self::expand(alg, s))
     }
 
-    fn expand(alg: SignatureAlgorithm, seed: Zeroizing<[u8; SEED_LEN]>) -> Self {
+    fn expand(alg: SignatureAlgorithm, seed: Box<Zeroizing<[u8; SEED_LEN]>>) -> Self {
         macro_rules! keygen {
             ($m:ident) => {{
                 // libcrux 0.0.12 takes the seed by value and has no zeroize: its copy cannot be wiped.
-                let mut kp = $m::portable::generate_key_pair(*seed);
+                let mut kp = $m::portable::generate_key_pair(**seed);
                 let sk = Zeroizing::new(kp.signing_key.as_slice().to_vec());
                 kp.signing_key.as_mut_slice().zeroize();
                 (sk, kp.verification_key.as_slice().to_vec())
@@ -128,6 +131,11 @@ impl SigningKey {
     pub fn verifying_key(&self) -> VerifyingKey {
         self.vk.clone()
     }
+}
+
+/// A zeroed seed buffer on the heap, filled in place by the caller.
+fn boxed_seed() -> Box<Zeroizing<[u8; SEED_LEN]>> {
+    Box::new(Zeroizing::new([0u8; SEED_LEN]))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,8 +191,8 @@ pub fn generate(
     alg: SignatureAlgorithm,
     rng: &mut impl CryptoRngCore,
 ) -> (SigningKey, VerifyingKey) {
-    let mut seed = Zeroizing::new([0u8; SEED_LEN]);
-    rng.fill_bytes(seed.as_mut());
+    let mut seed = boxed_seed();
+    rng.fill_bytes(&mut seed[..]);
     let sk = SigningKey::expand(alg, seed);
     let vk = sk.verifying_key();
     (sk, vk)
@@ -278,10 +286,18 @@ mod tests {
     fn expanded_key(alg: SignatureAlgorithm, sk: &str, pk: &str) -> SigningKey {
         SigningKey {
             alg,
-            seed: Zeroizing::new([0u8; SEED_LEN]),
+            seed: boxed_seed(),
             expanded: Zeroizing::new(hex(sk)),
             vk: VerifyingKey::from_bytes(alg, &hex(pk)).unwrap(),
         }
+    }
+
+    #[test]
+    fn bridge_heartbeat_context_text() {
+        assert_eq!(
+            BRIDGE_HEARTBEAT_CONTEXT,
+            b"latticeshield-v2-bridge-heartbeat"
+        );
     }
 
     #[test]

@@ -30,14 +30,37 @@
 //! key schedule (`handshake_v2::Session::into_traffic_keys`) and are used as they are.
 //! Rotation uses the suite hash (HKDF-SHA256 for 0x0001, HKDF-SHA384 for 0x0002) with
 //! `info = "latticeshield-v2 key rotation c2s" (or "s2c") || suite_id (u16 BE)`; the
-//! record format, nonces, AAD, counters and rotation trigger are the ones above. A v1
-//! and a v2 channel never share keys, so they never read each other's frames.
+//! record format, nonces and AAD are the ones above. A v1 and a v2 channel never
+//! share keys, so they never read each other's frames.
+//! A v2 receiver accepts only the exact next seq of its direction's epoch (0 first):
+//! an authenticated record with a higher seq means one was dropped, gives
+//! [`FrameError::SequenceGap`], and every later read on that channel fails the same
+//! way. A v1 receiver keeps accepting gaps.
 //!
-//! Rule for the transport: after a v2 handshake without client authentication the
-//! server has no proof yet that the client holds the session keys (a tampered M1 still
-//! yields a server session). The first client record that authenticates under the
-//! c2s key is that proof; a server must not act on the session (route traffic, log
-//! the client as connected, send application data) before it.
+//! v2 rotation is per direction (the TLS 1.3 KeyUpdate model). Each direction has
+//! its own key, epoch and seq. KEY_ROTATE (61 bytes, same layout as v1):
+//! `[0x02][12B nonce = seq u64 BE || epoch u32 BE][32B sealed rotation salt + 16B
+//! tag]`, AAD = 0x02 || seq; it takes the next seq of its direction (one counter for
+//! DATA and KEY_ROTATE) and gets the same replay, nonce and exact-next checks as DATA,
+//! so no record of that direction can be dropped before it. `send_key_rotate` writes
+//! the frame and then re-keys the send direction (send epoch + 1, send seq 0);
+//! `read_frame` re-keys the receive direction once the frame authenticates (receive
+//! epoch + 1, receive seq 0) and returns `FrameResult::KeyRotate` (already applied).
+//! The other direction is untouched, so its records in flight still decrypt and its
+//! own sequence still detects drops. `rotate_key` is a no-op on a v2 channel.
+//! Caller rule: after a read returns `KeyRotate`, call `send_key_rotate` once if
+//! [`EncryptedChannel::send_epoch_behind`] is true. Two simultaneous rotations
+//! leave both epochs at 1 and the query false on both sides.
+//! Why no (direction key, nonce) repeats: each direction has its own key chain;
+//! within an epoch every DATA and KEY_ROTATE frame consumes a distinct seq before any
+//! I/O; each new epoch of a direction has a new key and different epoch bytes.
+//! The v1 KEY_ROTATE (random nonce, separate counter in the AAD, both directions
+//! re-keyed by the caller's `rotate_key`) is unchanged.
+//!
+//! Key confirmation: a server session is not proof that the client holds the session
+//! keys (without client authentication a tampered M1 still yields one).
+//! `transport::client_handshake` always sends one empty DATA record (c2s seq 0) and
+//! `transport::server_handshake` returns only after that record authenticates.
 
 use aes_gcm::{
     aead::{AeadInPlace, KeyInit},
@@ -162,6 +185,9 @@ pub enum FrameError {
     Invalid(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// v2 only: an authenticated record skipped `expected`; the channel is unusable.
+    #[error("sequence gap: expected seq {expected}, received {received}")]
+    SequenceGap { expected: u64, received: u64 },
 }
 
 /// Result of reading one frame from the channel.
@@ -196,8 +222,14 @@ pub struct EncryptedChannel {
     key_rotate_send_seq: u64,
     /// Monotonic count of KEY_ROTATE frames received. GCM AAD; NOT reset by rotate_key().
     key_rotate_recv_seq: u64,
-    /// Key rotation epoch, incremented by rotate_key(). Embedded in nonce bytes 8..12.
+    /// Send-direction epoch, embedded in nonce bytes 8..12. v1: incremented by
+    /// rotate_key() together with `recv_epoch`; v2: by send_key_rotate().
     epoch: u32,
+    /// Receive-direction epoch. v1: always equal to `epoch`; v2: incremented when
+    /// read_frame() authenticates a KEY_ROTATE.
+    recv_epoch: u32,
+    /// v2: the first gap seen as `(expected, received)`; once set, every read fails.
+    gap: Option<(u64, u64)>,
 }
 
 impl EncryptedChannel {
@@ -209,21 +241,26 @@ impl EncryptedChannel {
 
     /// Builds the channel for `role` from the protocol v2 traffic keys of a session of
     /// `suite` (`handshake_v2::Session::into_traffic_keys`); rotation uses the suite hash.
+    /// Fails when the two keys are equal (compared in constant time).
     pub fn new_v2(
         suite: SuiteId,
         role: ChannelRole,
         c2s: TrafficKey,
         s2c: TrafficKey,
         max_frame_size: usize,
-    ) -> Self {
+    ) -> Result<Self, FrameError> {
+        let (a, b) = (c2s.as_bytes(), s2c.as_bytes());
+        if a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0 {
+            return Err(FrameError::Invalid("equal direction keys".into()));
+        }
         let copy = |k: TrafficKey| Zeroizing::new(*k.as_bytes());
-        Self::with_keys(
+        Ok(Self::with_keys(
             role,
             Ratchet::V2(suite),
             copy(c2s),
             copy(s2c),
             max_frame_size,
-        )
+        ))
     }
 
     fn with_keys(
@@ -251,6 +288,8 @@ impl EncryptedChannel {
             key_rotate_send_seq: 0,
             key_rotate_recv_seq: 0,
             epoch: 0,
+            recv_epoch: 0,
+            gap: None,
         }
     }
 
@@ -293,6 +332,9 @@ impl EncryptedChannel {
         &mut self,
         reader: &mut (impl AsyncRead + Unpin),
     ) -> Result<FrameResult, FrameError> {
+        if let Some((expected, received)) = self.gap {
+            return Err(FrameError::SequenceGap { expected, received });
+        }
         let mut type_buf = [0u8; 1];
         reader.read_exact(&mut type_buf).await?;
 
@@ -312,12 +354,7 @@ impl EncryptedChannel {
 
                 // Monotonic check: the first frame of an epoch bootstraps recv_seq;
                 // afterwards wire_seq must be strictly greater than recv_seq.
-                if self.recv_initialized && wire_seq <= self.recv_seq {
-                    return Err(FrameError::Replay {
-                        received: wire_seq,
-                        last_seen: self.recv_seq,
-                    });
-                }
+                self.check_replay(wire_seq)?;
 
                 let mut nonce_bytes = [0u8; NONCE_LEN];
                 reader.read_exact(&mut nonce_bytes).await?;
@@ -328,12 +365,7 @@ impl EncryptedChannel {
 
                 // The nonce is never taken on trust: it must equal the one derived from
                 // the wire seq and this side's epoch. Checked before any decryption.
-                if nonce_bytes != data_nonce(wire_seq, self.epoch) {
-                    return Err(FrameError::Invalid(format!(
-                        "nonce mismatch for seq {wire_seq} at epoch {}",
-                        self.epoch
-                    )));
-                }
+                self.check_nonce(&nonce_bytes, wire_seq)?;
 
                 let (ct, tag_bytes) = ct_and_tag.split_at(len - TAG_LEN);
                 let tag = Tag::from_slice(tag_bytes);
@@ -349,11 +381,42 @@ impl EncryptedChannel {
                     )
                     .map_err(|_| FrameError::AeadFailure)?;
 
-                // Update recv_seq only after a successful decrypt
-                self.recv_seq = wire_seq;
-                self.recv_initialized = true;
+                // Update recv_seq only after a successful decrypt (v2: exact next).
+                self.accept_seq(wire_seq)?;
 
                 Ok(FrameResult::Data(plaintext_buf))
+            }
+
+            FRAME_KEY_ROTATE if matches!(self.ratchet, Ratchet::V2(_)) => {
+                let mut nonce_bytes = [0u8; NONCE_LEN];
+                reader.read_exact(&mut nonce_bytes).await?;
+                let mut salt = [0u8; ROTATION_NONCE_LEN];
+                let mut tag_bytes = [0u8; TAG_LEN];
+                reader.read_exact(&mut salt).await?;
+                reader.read_exact(&mut tag_bytes).await?;
+                let mut seq_buf = [0u8; SEQ_LEN];
+                seq_buf.copy_from_slice(&nonce_bytes[..SEQ_LEN]);
+                let wire_seq = u64::from_be_bytes(seq_buf);
+                self.check_replay(wire_seq)?;
+                self.check_nonce(&nonce_bytes, wire_seq)?;
+                self.recv_cipher
+                    .decrypt_in_place_detached(
+                        Nonce::from_slice(&nonce_bytes),
+                        &frame_aad(FRAME_KEY_ROTATE, wire_seq),
+                        &mut salt,
+                        Tag::from_slice(&tag_bytes),
+                    )
+                    .map_err(|_| FrameError::AeadFailure)?;
+                self.accept_seq(wire_seq)?;
+                // The peer re-keyed its direction: re-key our receive side only.
+                let recv_c2s = self.role == ChannelRole::Server;
+                let next = ratchet(self.ratchet, &self.recv_key, &salt, recv_c2s);
+                self.recv_cipher = Aes256Gcm::new((&*next).into());
+                self.recv_key = next;
+                self.recv_seq = 0;
+                self.recv_initialized = false;
+                self.recv_epoch = self.recv_epoch.wrapping_add(1);
+                Ok(FrameResult::KeyRotate(salt))
             }
 
             FRAME_KEY_ROTATE => {
@@ -395,8 +458,30 @@ impl EncryptedChannel {
         nonce: &[u8; ROTATION_NONCE_LEN],
     ) -> anyhow::Result<()> {
         let mut gcm_nonce_bytes = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut gcm_nonce_bytes);
-        self.write_key_rotate(writer, nonce, gcm_nonce_bytes).await
+        if let Ratchet::V2(_) = self.ratchet {
+            // Sequenced like DATA; the seq is consumed before any I/O.
+            gcm_nonce_bytes = data_nonce(self.send_seq, self.epoch);
+            self.send_seq += 1;
+        } else {
+            OsRng.fill_bytes(&mut gcm_nonce_bytes);
+            return self.write_key_rotate(writer, nonce, gcm_nonce_bytes).await;
+        }
+        self.write_key_rotate(writer, nonce, gcm_nonce_bytes)
+            .await?;
+        // v2: re-key our send direction only, right after the frame.
+        let send_c2s = self.role == ChannelRole::Client;
+        let next = ratchet(self.ratchet, &self.send_key, nonce, send_c2s);
+        self.send_cipher = Aes256Gcm::new((&*next).into());
+        self.send_key = next;
+        self.send_seq = 0;
+        self.epoch = self.epoch.wrapping_add(1);
+        Ok(())
+    }
+
+    /// v2: true when the peer rotated its direction more often than this side
+    /// rotated its own (send epoch behind receive epoch). Always false for v1.
+    pub fn send_epoch_behind(&self) -> bool {
+        matches!(self.ratchet, Ratchet::V2(_)) && self.epoch < self.recv_epoch
     }
 
     /// Seals `nonce` under the send key with the given GCM nonce and writes the frame.
@@ -408,7 +493,15 @@ impl EncryptedChannel {
     ) -> anyhow::Result<()> {
         let gcm_nonce = Nonce::from_slice(&gcm_nonce_bytes);
 
-        let aad = frame_aad(FRAME_KEY_ROTATE, self.key_rotate_send_seq);
+        let v2 = matches!(self.ratchet, Ratchet::V2(_));
+        let counter = if v2 {
+            let mut seq = [0u8; SEQ_LEN];
+            seq.copy_from_slice(&gcm_nonce_bytes[..SEQ_LEN]);
+            u64::from_be_bytes(seq)
+        } else {
+            self.key_rotate_send_seq
+        };
+        let aad = frame_aad(FRAME_KEY_ROTATE, counter);
         let mut rotation_nonce = *nonce;
         let tag = self
             .send_cipher
@@ -433,7 +526,53 @@ impl EncryptedChannel {
             .context("write KEY_ROTATE tag")?;
         writer.flush().await.context("flush KEY_ROTATE")?;
 
-        self.key_rotate_send_seq += 1;
+        if !v2 {
+            self.key_rotate_send_seq += 1;
+        }
+        Ok(())
+    }
+
+    /// After the first record of an epoch, `wire_seq` must exceed the last one.
+    fn check_replay(&self, wire_seq: u64) -> Result<(), FrameError> {
+        if self.recv_initialized && wire_seq <= self.recv_seq {
+            return Err(FrameError::Replay {
+                received: wire_seq,
+                last_seen: self.recv_seq,
+            });
+        }
+        Ok(())
+    }
+
+    /// The carried nonce must be the one derived from the wire seq and our epoch.
+    fn check_nonce(&self, nonce: &[u8; NONCE_LEN], wire_seq: u64) -> Result<(), FrameError> {
+        if *nonce != data_nonce(wire_seq, self.recv_epoch) {
+            return Err(FrameError::Invalid(format!(
+                "nonce mismatch for seq {wire_seq} at epoch {}",
+                self.recv_epoch
+            )));
+        }
+        Ok(())
+    }
+
+    /// Records an authenticated seq; v2 requires the exact next one (0 first),
+    /// checked only after authentication so a forged header cannot break the channel.
+    fn accept_seq(&mut self, wire_seq: u64) -> Result<(), FrameError> {
+        if let Ratchet::V2(_) = self.ratchet {
+            let expected = if self.recv_initialized {
+                self.recv_seq.wrapping_add(1)
+            } else {
+                0
+            };
+            if wire_seq != expected {
+                self.gap = Some((expected, wire_seq));
+                return Err(FrameError::SequenceGap {
+                    expected,
+                    received: wire_seq,
+                });
+            }
+        }
+        self.recv_seq = wire_seq;
+        self.recv_initialized = true;
         Ok(())
     }
 
@@ -442,10 +581,16 @@ impl EncryptedChannel {
     /// `next_c2s = HKDF-SHA256(ikm=c2s, salt=nonce, info="latticeshield-v1-key-rotation-c2s")`
     /// `next_s2c = HKDF-SHA256(ikm=s2c, salt=nonce, info="latticeshield-v1-key-rotation-s2c")`
     ///
-    /// A v2 channel uses the suite hash and the v2 labels instead (module docs).
     /// The superseded keys are zeroized when `send_key` / `recv_key` are replaced.
     /// DATA counters reset to 0 and the epoch increments; the KEY_ROTATE counters persist.
+    ///
+    /// v1 only. On a v2 channel this is a no-op: v2 re-keys each direction inside
+    /// `send_key_rotate` and `read_frame` (module docs), and re-keying both
+    /// directions by hand would desynchronise them.
     pub fn rotate_key(&mut self, nonce: &[u8; 32]) {
+        if let Ratchet::V2(_) = self.ratchet {
+            return;
+        }
         let send_c2s = self.role == ChannelRole::Client;
         let new_send = ratchet(self.ratchet, &self.send_key, nonce, send_c2s);
         let new_recv = ratchet(self.ratchet, &self.recv_key, nonce, !send_c2s);
@@ -460,6 +605,7 @@ impl EncryptedChannel {
         self.recv_seq = 0;
         self.recv_initialized = false;
         self.epoch = self.epoch.wrapping_add(1);
+        self.recv_epoch = self.epoch;
     }
 }
 

@@ -6,6 +6,14 @@ All notable changes to LatticeShield will be documented in this file.
 
 ### Added
 
+- `latticeshield-crypto` gained the v2 transport (`transport::client_handshake`,
+  `server_handshake`, `read_handshake_frame`): bounded framed reads, error frames
+  sent to the peer, and a client key confirmation record the server waits for;
+  v2 channels reject sequence gaps and equal direction keys, and rotate keys per
+  direction (a sequenced KEY_ROTATE re-keys only its own direction); key files load and
+  save on disk (atomic, signing keys 0600, refused when group or others can
+  access them); boxed signing-key seed; heartbeat signature context. Not yet
+  used by the bridge or the client.
 - `latticeshield-crypto` gained the protocol v2 suite registry (`0x0001`
   X25519 + ML-KEM-768, `0x0002` P-384 + ML-KEM-1024) and its key exchange
   building blocks; they are not yet used by the protocol.
