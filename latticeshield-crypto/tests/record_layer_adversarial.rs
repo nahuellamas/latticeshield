@@ -77,6 +77,7 @@ fn kind(e: &FrameError) -> Kind {
         FrameError::Invalid(m) if m.contains("nonce mismatch") => Kind::Nonce,
         FrameError::Invalid(_) => Kind::InvalidOther,
         FrameError::Io(_) => Kind::Io,
+        FrameError::SequenceGap { .. } => Kind::InvalidOther,
     }
 }
 
