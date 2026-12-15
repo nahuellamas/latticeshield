@@ -101,7 +101,7 @@ async fn do_handshake(
         Some(identity) => {
             let signed = serialize_client_response_signed(
                 &response,
-                &identity.signing_key,
+                &identity.v1_signing_key,
                 &server_hello_raw,
                 &mut OsRng,
             )

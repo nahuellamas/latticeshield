@@ -5,11 +5,9 @@
 
 use latticeshield_client::config;
 use latticeshield_client::identity;
-use latticeshield_client::identity::ClientIdentity;
 use latticeshield_client::server;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use clap::Parser;
 
@@ -36,18 +34,9 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| config.log_level.clone()))
         .init();
 
-    // Cargar VerifyingKey del servidor
-    let vk = identity::load_verifying_key(&config.server_vk_path)?;
-    let vk = Arc::new(vk);
-
-    // Cargar ClientIdentity si se configuro client_sk_path
-    let client_identity: Option<Arc<ClientIdentity>> = if let Some(sk_path) = &config.client_sk_path
-    {
-        let identity = ClientIdentity::load(sk_path)?;
-        Some(Arc::new(identity))
-    } else {
-        None
-    };
+    // Pinned bridge key and optional client identity (v2 key files, v1 wire)
+    let (vk, client_identity) =
+        identity::load_v1_keys(&config.server_vk_path, config.client_sk_path.as_deref())?;
 
     // Arrancar servidor
     server::run(config, vk, client_identity).await?;

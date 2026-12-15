@@ -1,5 +1,8 @@
 use assert_cmd::Command;
+use latticeshield_crypto::keyfile;
+use latticeshield_crypto::suite::SignatureAlgorithm;
 use predicates::prelude::*;
+use std::path::Path;
 use tempfile::tempdir;
 
 // ── Phase 7.1 ───────────────────────────────────────────────────────────────
@@ -113,75 +116,415 @@ fn keygen_tls_creates_files() {
     );
 }
 
-// ── Phase 7.5 ───────────────────────────────────────────────────────────────
+// ── Phase 7.5 (v2 key files, T4.3b) ──────────────────────────────────────────
 
-/// `vk-info <server.vk>` → exit 0, stdout contains "SHA-256:" and "1952",
-/// and the hex fingerprint is exactly 64 chars
-#[test]
-fn vk_info_server_vk() {
-    let dir = tempdir().unwrap();
-    // Set up: generate server.vk directly via the lib (no CLI spawn for setup)
-    latticeshield_bridge::identity::ServerIdentity::generate_and_save(dir.path())
-        .expect("generate_and_save must succeed");
-
-    let vk_path = dir.path().join("server.vk");
-
-    let output = Command::cargo_bin("latticeshield")
+fn run(args: &[&str]) -> (i32, String, String) {
+    let out = Command::cargo_bin("latticeshield")
         .unwrap()
-        .args(["vk-info", vk_path.to_str().unwrap()])
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
 
-    let stdout = String::from_utf8(output).unwrap();
+fn fp_of(path: &Path) -> String {
+    keyfile::fingerprint(&keyfile::load_verifying_key(path).unwrap())
+}
 
-    assert!(
-        stdout.contains("SHA-256:"),
-        "stdout must contain 'SHA-256:':\n{stdout}"
-    );
-    assert!(
-        stdout.contains("1952"),
-        "stdout must contain '1952' (key size):\n{stdout}"
-    );
+fn mode(p: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
 
-    // Verify a 64-char hex value follows SHA-256:
-    let sha_line = stdout
-        .lines()
-        .find(|l| l.contains("SHA-256:"))
-        .expect("SHA-256 line must be present");
-    let hex_part = sha_line
-        .split("SHA-256:")
-        .nth(1)
-        .expect("SHA-256: must have a value after it")
-        .trim();
-    assert_eq!(
-        hex_part.len(),
-        64,
-        "SHA-256 fingerprint must be 64 hex chars, got {} chars: '{hex_part}'",
-        hex_part.len()
+fn check_keygen(target: &str, alg: Option<&str>, name: &str, vk_len: usize) {
+    let dir = tempdir().unwrap();
+    let d = dir.path().to_str().unwrap();
+    let mut args = vec!["keygen", target, d];
+    if let Some(a) = alg {
+        args.extend(["--algorithm", a]);
+    }
+    let (code, stdout, stderr) = run(&args);
+    assert_eq!(code, 0, "{stderr}");
+    let sk = dir.path().join(format!("{target}.sk"));
+    let vk = dir.path().join(format!("{target}.vk"));
+    let (skb, vkb) = (std::fs::read(&sk).unwrap(), std::fs::read(&vk).unwrap());
+    assert_eq!(&skb[..4], b"LSK2");
+    assert_eq!(&vkb[..4], b"LSK2");
+    assert_eq!(skb.len(), 38);
+    assert_eq!(vkb.len(), 6 + vk_len);
+    assert_eq!(mode(&sk), 0o600);
+    assert_eq!(mode(&vk), 0o644);
+    let fp_line = format!("  Fingerprint:    SHA-384:{}", fp_of(&vk));
+    assert!(stdout.lines().any(|l| l == fp_line), "{stdout}");
+    assert!(stdout.contains(name), "{stdout}");
+    // keygen and vk-info agree on the fingerprint
+    let (code, info, _) = run(&["vk-info", vk.to_str().unwrap()]);
+    assert_eq!(code, 0);
+    let info_line = format!("Fingerprint: SHA-384:{}", fp_of(&vk));
+    assert!(info.lines().any(|l| l == info_line), "{info}");
+}
+
+#[test]
+fn keygen_server_default_and_each_algorithm() {
+    check_keygen("server", None, "Algorithm:      ML-DSA-65", 1952);
+    check_keygen(
+        "server",
+        Some("ml-dsa-65"),
+        "Algorithm:      ML-DSA-65",
+        1952,
     );
-    assert!(
-        hex_part.chars().all(|c| c.is_ascii_hexdigit()),
-        "SHA-256 fingerprint must be all hex digits, got: '{hex_part}'"
+    check_keygen(
+        "server",
+        Some("ml-dsa-87"),
+        "Algorithm:      ML-DSA-87",
+        2592,
     );
 }
 
-// ── Phase 7.6 ───────────────────────────────────────────────────────────────
-
-/// `vk-info /nonexistent/path.vk` → non-zero exit, stdout is empty (error goes to stderr)
 #[test]
-fn vk_info_missing_file() {
-    Command::cargo_bin("latticeshield")
-        .unwrap()
+fn keygen_client_default_and_each_algorithm() {
+    check_keygen("client", None, "(ML-DSA-65)", 1952);
+    check_keygen("client", Some("ml-dsa-65"), "(ML-DSA-65)", 1952);
+    check_keygen("client", Some("ml-dsa-87"), "(ML-DSA-87)", 2592);
+}
+
+#[test]
+fn keygen_invalid_algorithm_is_usage_error_and_writes_nothing() {
+    for target in ["server", "client"] {
+        let dir = tempdir().unwrap();
+        let out = dir.path().join("k");
+        let (code, stdout, stderr) = run(&[
+            "keygen",
+            target,
+            out.to_str().unwrap(),
+            "--algorithm",
+            "ml-dsa-44",
+        ]);
+        assert_eq!(code, 2);
+        assert_eq!(stdout, "");
+        assert!(
+            stderr.contains("invalid value 'ml-dsa-44' for '--algorithm <ALGORITHM>'"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("[possible values: ml-dsa-65, ml-dsa-87]"),
+            "{stderr}"
+        );
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+fn keygen_help_mentions_algorithm() {
+    for target in ["server", "client"] {
+        let (code, stdout, _) = run(&["keygen", target, "--help"]);
+        assert_eq!(code, 0);
+        assert!(stdout.contains("--algorithm <ALGORITHM>"), "{stdout}");
+        assert!(stdout.contains("[default: ml-dsa-65]"), "{stdout}");
+        assert!(
+            stdout.contains("[possible values: ml-dsa-65, ml-dsa-87]"),
+            "{stdout}"
+        );
+    }
+}
+
+#[test]
+fn vk_info_v2_keys() {
+    for (alg, len, name) in [
+        (SignatureAlgorithm::MlDsa65, 1952, "ML-DSA-65"),
+        (SignatureAlgorithm::MlDsa87, 2592, "ML-DSA-87"),
+    ] {
+        let dir = tempdir().unwrap();
+        latticeshield_bridge::identity::save_key_pair(dir.path(), "server", alg).unwrap();
+        let vk = dir.path().join("server.vk");
+        let (code, stdout, stderr) = run(&["vk-info", vk.to_str().unwrap()]);
+        assert_eq!(code, 0, "{stderr}");
+        let fp = fp_of(&vk);
+        assert_eq!(fp.len(), 96);
+        assert_eq!(
+            stdout,
+            format!(
+                "File:        {}\nAlgorithm:   {name}\nSize:        {len} bytes (raw verifying key)\nFingerprint: SHA-384:{fp}\n",
+                vk.display()
+            )
+        );
+    }
+}
+
+fn vk_info_refused(path: &Path, expected: &str) {
+    let (code, stdout, stderr) = run(&["vk-info", path.to_str().unwrap()]);
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr.lines().next(),
+        Some(format!("Error: {expected}").as_str())
+    );
+}
+
+#[test]
+fn vk_info_refuses_non_v2_verifying_key_files() {
+    let dir = tempdir().unwrap();
+    let p = |n: &str| dir.path().join(n);
+    std::fs::write(p("raw.vk"), [7u8; 1952]).unwrap();
+    vk_info_refused(
+        &p("raw.vk"),
+        &format!(
+            "{}: not a LatticeShield v2 verifying-key file; keys are created with `latticeshield keygen server|client` or `latticeshield-bridge keygen|admin-keygen`",
+            p("raw.vk").display()
+        ),
+    );
+    latticeshield_bridge::identity::save_key_pair(
+        dir.path(),
+        "server",
+        SignatureAlgorithm::MlDsa65,
+    )
+    .unwrap();
+    vk_info_refused(
+        &p("server.sk"),
+        &format!(
+            "{}: expected a Verifying key file, found a Signing key file",
+            p("server.sk").display()
+        ),
+    );
+    std::fs::write(p("garbage.vk"), b"xx").unwrap();
+    vk_info_refused(
+        &p("garbage.vk"),
+        &format!(
+            "{}: key file is shorter than its header",
+            p("garbage.vk").display()
+        ),
+    );
+    let (code, stdout, stderr) = run(&["vk-info", p("missing.vk").to_str().unwrap()]);
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.starts_with(&format!("Error: {}: ", p("missing.vk").display())),
+        "{stderr}"
+    );
+    assert!(stderr.contains("No such file"), "{stderr}");
+}
+
+/// ML-DSA-87 admin or bridge key → v1 adapter error before any connection.
+#[test]
+fn vk_share_refuses_ml_dsa_87_keys_before_connecting() {
+    let d65 = tempdir().unwrap();
+    let d87 = tempdir().unwrap();
+    let save = latticeshield_bridge::identity::save_key_pair;
+    save(d65.path(), "server", SignatureAlgorithm::MlDsa65).unwrap();
+    save(d65.path(), "admin", SignatureAlgorithm::MlDsa65).unwrap();
+    save(d87.path(), "server", SignatureAlgorithm::MlDsa87).unwrap();
+    save(d87.path(), "admin", SignatureAlgorithm::MlDsa87).unwrap();
+    let cases = [
+        (d87.path().join("server.vk"), d65.path().join("admin.sk")),
+        (d65.path().join("server.vk"), d87.path().join("admin.sk")),
+    ];
+    for (vk, sk) in cases {
+        let (code, stdout, stderr) = run(&[
+            "vk-share",
+            "--admin-addr",
+            "127.0.0.1:1",
+            "--bridge-vk",
+            vk.to_str().unwrap(),
+            "--admin-sk",
+            sk.to_str().unwrap(),
+        ]);
+        assert_eq!(code, 1);
+        assert_eq!(stdout, "");
+        assert!(
+            stderr.contains("this build still speaks protocol v1, which needs an ML-DSA-65 key"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("connecting"), "{stderr}");
+    }
+}
+
+/// Control: ML-DSA-65 keys pass the key step and fail on the connection.
+#[test]
+fn vk_share_ml_dsa_65_keys_reach_connection() {
+    let d = tempdir().unwrap();
+    let save = latticeshield_bridge::identity::save_key_pair;
+    save(d.path(), "server", SignatureAlgorithm::MlDsa65).unwrap();
+    save(d.path(), "admin", SignatureAlgorithm::MlDsa65).unwrap();
+    let (code, _, stderr) = run(&[
+        "vk-share",
+        "--admin-addr",
+        "127.0.0.1:1",
+        "--bridge-vk",
+        d.path().join("server.vk").to_str().unwrap(),
+        "--admin-sk",
+        d.path().join("admin.sk").to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("connecting to admin channel at 127.0.0.1:1"),
+        "{stderr}"
+    );
+}
+
+/// Fix 1: vk-info on a raw client.vk / admin.vk names the keygen commands,
+/// never the pinned-server-key "fetch again" hint.
+#[test]
+fn vk_info_raw_file_message_is_generic() {
+    let dir = tempdir().unwrap();
+    for name in ["client.vk", "admin.vk"] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, [7u8; 1952]).unwrap();
+        vk_info_refused(
+            &path,
+            &format!(
+                "{}: not a LatticeShield v2 verifying-key file; keys are created with `latticeshield keygen server|client` or `latticeshield-bridge keygen|admin-keygen`",
+                path.display()
+            ),
+        );
+    }
+}
+
+/// Pins existing behaviour: a directory and an empty file give exit 1 and
+/// one error line.
+#[test]
+fn vk_info_directory_and_empty_file() {
+    let dir = tempdir().unwrap();
+    let empty = dir.path().join("empty.vk");
+    std::fs::write(&empty, b"").unwrap();
+    for (path, reason) in [
+        (dir.path().to_path_buf(), "not a regular file"),
+        (empty, "key file is shorter than its header"),
+    ] {
+        let (code, stdout, stderr) = run(&["vk-info", path.to_str().unwrap()]);
+        assert_eq!(code, 1);
+        assert_eq!(stdout, "");
+        assert_eq!(stderr, format!("Error: {}: {reason}\n", path.display()));
+    }
+}
+
+/// Pins existing behaviour: under umask 000 the signing key is still 0600.
+#[test]
+fn keygen_server_under_umask_000_keeps_sk_0600() {
+    let dir = tempdir().unwrap();
+    let bin = assert_cmd::cargo::cargo_bin("latticeshield");
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("umask 000; exec \"$0\" keygen server \"$1\"")
+        .arg(&bin)
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(mode(&dir.path().join("server.sk")), 0o600);
+    assert_eq!(mode(&dir.path().join("server.vk")), 0o644);
+}
+
+/// Fix 2: a 0644 verifying-key file given as --admin-sk reports the wrong
+/// kind, not chmod, and never connects.
+#[test]
+fn vk_share_admin_sk_given_a_vk_reports_wrong_kind() {
+    let d = tempdir().unwrap();
+    let save = latticeshield_bridge::identity::save_key_pair;
+    save(d.path(), "server", SignatureAlgorithm::MlDsa65).unwrap();
+    save(d.path(), "admin", SignatureAlgorithm::MlDsa65).unwrap();
+    let admin_vk = d.path().join("admin.vk");
+    assert_eq!(mode(&admin_vk), 0o644);
+    let (code, stdout, stderr) = run(&[
+        "vk-share",
+        "--admin-addr",
+        "127.0.0.1:1",
+        "--bridge-vk",
+        d.path().join("server.vk").to_str().unwrap(),
+        "--admin-sk",
+        admin_vk.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains(&format!(
+            "{}: expected a Signing key file, found a Verifying key file; give the signing key (.sk), not the verifying key (.vk)",
+            admin_vk.display()
+        )),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("chmod"), "{stderr}");
+    assert!(!stderr.contains("connecting"), "{stderr}");
+    // a real signing key with loose permissions keeps the chmod advice
+    let admin_sk = d.path().join("admin.sk");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&admin_sk, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (code, _, stderr) = run(&[
+        "vk-share",
+        "--admin-addr",
+        "127.0.0.1:1",
+        "--bridge-vk",
+        d.path().join("server.vk").to_str().unwrap(),
+        "--admin-sk",
+        admin_sk.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("mode 644") && stderr.contains("chmod 600"),
+        "{stderr}"
+    );
+}
+
+/// Fix 3: a bridge that resets the connection after the admin handshake
+/// response: the cause appears once, plus a hint about the admin key.
+#[test]
+fn vk_share_reset_after_handshake_states_cause_once() {
+    use std::io::{Read, Write};
+    let d = tempdir().unwrap();
+    let (bridge_sk, bridge_vk) =
+        latticeshield_crypto::sig::generate(SignatureAlgorithm::MlDsa65, &mut rand_core::OsRng);
+    keyfile::save_verifying_key(&d.path().join("server.vk"), &bridge_vk).unwrap();
+    latticeshield_bridge::identity::save_key_pair(d.path(), "admin", SignatureAlgorithm::MlDsa65)
+        .unwrap();
+    let v1_sk = latticeshield_crypto::v1_signing_key(&bridge_sk).unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let hs = latticeshield_crypto::ServerHandshake::new(&mut rand_core::OsRng);
+        let hello = hs
+            .server_hello_signed_bytes(&v1_sk, &mut rand_core::OsRng)
+            .unwrap();
+        s.write_all(&hello).unwrap();
+        let mut resp = vec![0u8; latticeshield_crypto::CLIENT_RESPONSE_SIGNED_LEN];
+        s.read_exact(&mut resp).unwrap();
+        // Leave the command frame unread so closing sends a reset.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        drop(s);
+    });
+
+    let mut cmd = Command::cargo_bin("latticeshield").unwrap();
+    let out = cmd
+        .timeout(std::time::Duration::from_secs(20))
         .args([
-            "vk-info",
-            "/tmp/absolutely-does-not-exist-latticeshield-12345.vk",
+            "vk-share",
+            "--admin-addr",
+            &addr.to_string(),
+            "--bridge-vk",
+            d.path().join("server.vk").to_str().unwrap(),
+            "--admin-sk",
+            d.path().join("admin.sk").to_str().unwrap(),
         ])
-        .assert()
-        .failure()
-        .stdout(predicate::str::is_empty());
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert_eq!(
+        stderr.to_lowercase().matches("reset by").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("usually means the bridge rejected the admin key"),
+        "{stderr}"
+    );
 }
 
 // ── Phase 7.7 ───────────────────────────────────────────────────────────────

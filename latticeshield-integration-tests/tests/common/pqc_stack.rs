@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -12,11 +12,10 @@ use latticeshield_bridge::{
 use latticeshield_client::{
     client_session::ReconnectEvent,
     config::{PoolConfig, ReconnectConfig, ValidClientConfig},
-    identity::ClientIdentity,
+    identity::{load_v1_keys, ClientIdentity},
     pool::ConnectionPool,
 };
-use latticeshield_crypto::{generate_keypair, VerifyingKey, VERIFYING_KEY_LEN};
-use rand_core::OsRng;
+use latticeshield_crypto::{suite::SignatureAlgorithm, VerifyingKey};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -103,19 +102,22 @@ pub struct StackHandles {
 /// test client → [client_listener:0] → PQC → [bridge_listener:0] → [backend_addr]
 /// ```
 ///
-/// All listeners bind to `127.0.0.1:0` (OS-assigned ports). No filesystem writes.
+/// All listeners bind to `127.0.0.1:0` (OS-assigned ports). Keys are written as
+/// v2 key files into a temporary directory (removed on return) and loaded back.
 /// The returned `StackHandles.client_addr` is where tests should connect.
 pub async fn spawn_stack(backend_addr: SocketAddr) -> Result<StackHandles> {
-    // ── 1. Ephemeral ML-DSA-65 keypair — no disk write ──────────────────────
-    let (signing_key, verifying_key) = generate_keypair(&mut OsRng);
-    // VerifyingKey does not impl Clone; reconstruct from raw bytes for the client.
-    let vk_bytes: [u8; VERIFYING_KEY_LEN] = *verifying_key.to_bytes();
-    let vk_for_client =
-        Arc::new(VerifyingKey::from_bytes(&vk_bytes).expect("VK round-trip should succeed"));
-    let identity = Arc::new(ServerIdentity {
-        signing_key,
-        verifying_key,
-    });
+    let key_dir = TempKeyDir::new()?;
+    spawn_stack_with_key_dir(backend_addr, key_dir.path()).await
+}
+
+/// Like `spawn_stack`, but writes the v2 key files into `key_dir` and leaves
+/// them there so the caller can inspect them.
+pub async fn spawn_stack_with_key_dir(
+    backend_addr: SocketAddr,
+    key_dir: &Path,
+) -> Result<StackHandles> {
+    // ── 1. ML-DSA-65 v2 key files, written and loaded like a deployment ─────
+    let (identity, vk_for_client) = write_and_load_keys(key_dir)?;
 
     // ── 2. Bridge listener (port 0) ──────────────────────────────────────────
     let bridge_listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -236,15 +238,10 @@ pub async fn spawn_stack_with_reconnect(
     backend_addr: SocketAddr,
     reconnect_cfg: ReconnectConfig,
 ) -> Result<(StackHandles, mpsc::Receiver<ReconnectEvent>)> {
-    // ── 1. Ephemeral ML-DSA-65 keypair ──────────────────────────────────────
-    let (signing_key, verifying_key) = generate_keypair(&mut OsRng);
-    let vk_bytes: [u8; VERIFYING_KEY_LEN] = *verifying_key.to_bytes();
-    let vk_for_client =
-        Arc::new(VerifyingKey::from_bytes(&vk_bytes).expect("VK round-trip should succeed"));
-    let identity = Arc::new(ServerIdentity {
-        signing_key,
-        verifying_key,
-    });
+    // ── 1. ML-DSA-65 v2 key files, written and loaded like a deployment ─────
+    let key_dir = TempKeyDir::new()?;
+    let (identity, vk_for_client) = write_and_load_keys(key_dir.path())?;
+    drop(key_dir);
 
     // ── 2. Bridge listener ───────────────────────────────────────────────────
     let bridge_listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -334,4 +331,42 @@ pub async fn spawn_stack_with_reconnect(
     };
 
     Ok((handles, reconnect_rx))
+}
+
+// ── Key files ──────────────────────────────────────────────────────────────────
+
+/// Generates an ML-DSA-65 server key pair as v2 key files in `dir` (the wire is
+/// still protocol v1) and loads it back through the bridge and client loaders.
+pub fn write_and_load_keys(dir: &Path) -> Result<(Arc<ServerIdentity>, Arc<VerifyingKey>)> {
+    ServerIdentity::generate_and_save(dir, SignatureAlgorithm::MlDsa65)?;
+    let identity = Arc::new(ServerIdentity::load(&dir.join("server.sk"))?);
+    let (vk_for_client, _) = load_v1_keys(&dir.join("server.vk"), None)?;
+    Ok((identity, vk_for_client))
+}
+
+/// Fresh directory under the system temp dir, removed on drop.
+pub struct TempKeyDir(PathBuf);
+
+impl TempKeyDir {
+    pub fn new() -> Result<Self> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("ls-it-keys-{}-{nanos}-{n}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        Ok(Self(dir))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempKeyDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
