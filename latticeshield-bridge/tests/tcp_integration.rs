@@ -21,8 +21,8 @@ use latticeshield_bridge::{
     ws::{IpCountGuard, IpCounterMap},
 };
 use latticeshield_crypto::{
-    client_respond, generate_keypair, parse_server_hello_signed, serialize_client_response,
-    CLIENT_RESPONSE_LEN, SERVER_HELLO_SIGNED_LEN,
+    client_respond, parse_server_hello_signed, serialize_client_response, CLIENT_RESPONSE_LEN,
+    SERVER_HELLO_SIGNED_LEN,
 };
 use rand_core::OsRng;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -35,8 +35,13 @@ fn make_server_identity_with_vk_bytes() -> (
     Arc<ServerIdentity>,
     [u8; latticeshield_crypto::VERIFYING_KEY_LEN],
 ) {
-    let (signing_key, verifying_key) = generate_keypair(&mut OsRng);
-    let vk_bytes = *verifying_key.to_bytes();
+    let (signing_key, verifying_key) = latticeshield_crypto::sig::generate(
+        latticeshield_crypto::suite::SignatureAlgorithm::MlDsa65,
+        &mut OsRng,
+    );
+    let vk_bytes = *latticeshield_crypto::v1_verifying_key(&verifying_key)
+        .unwrap()
+        .to_bytes();
     let identity = Arc::new(ServerIdentity {
         signing_key,
         verifying_key,

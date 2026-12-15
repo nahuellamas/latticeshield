@@ -93,7 +93,14 @@ async fn do_handshake(
 ) -> Result<SessionKey, HandshakeError> {
     let server = ServerHandshake::new(&mut OsRng);
 
-    let hello_bytes = server.server_hello_signed_bytes(&identity.signing_key, &mut OsRng)?;
+    // Protocol v1 until T4.3c: v1 keys through the temporary adapter (checked at startup).
+    let v1_sk = identity
+        .v1_signing_key()
+        .map_err(|_| HandshakeError::AuthenticationFailed)?;
+    let cp_v1_vk = cp_vk
+        .v1_verifying_key()
+        .map_err(|_| HandshakeError::ClientAuthFailed)?;
+    let hello_bytes = server.server_hello_signed_bytes(&v1_sk, &mut OsRng)?;
     stream
         .write_all(&hello_bytes)
         .await
@@ -105,7 +112,7 @@ async fn do_handshake(
         .await
         .map_err(|_| HandshakeError::AuthenticationFailed)?;
 
-    server.complete_from_wire_signed(&buf, &cp_vk.verifying_key)
+    server.complete_from_wire_signed(&buf, &cp_v1_vk)
 }
 
 // ── Connection Handler ────────────────────────────────────────────────────────
@@ -207,9 +214,8 @@ fn handle_get_vk_token(
     tls_base_url: &str,
     max_tokens: usize,
 ) -> AdminResponse {
-    let vk_bytes = identity.verifying_key.to_bytes();
     let ttl = std::time::Duration::from_secs(crate::vk_share::DEFAULT_TOKEN_TTL_SECS);
-    match crate::vk_share::create_token(vk_store, vk_bytes, ttl, max_tokens) {
+    match crate::vk_share::create_token(vk_store, &identity.verifying_key, ttl, max_tokens) {
         Ok((token, _fingerprint)) => {
             let url = format!("{}/vk/{}", tls_base_url, token);
             AdminResponse::VkToken { token, url }
