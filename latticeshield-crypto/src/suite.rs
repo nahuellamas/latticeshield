@@ -44,6 +44,50 @@ pub struct SuiteParams {
     pub signature: SignatureAlgorithm,
 }
 
+impl SignatureAlgorithm {
+    /// Every known signature algorithm.
+    pub const ALL: [SignatureAlgorithm; 2] =
+        [SignatureAlgorithm::MlDsa65, SignatureAlgorithm::MlDsa87];
+
+    /// Display name, used wherever an algorithm is printed or serialised.
+    pub const fn name(self) -> &'static str {
+        match self {
+            SignatureAlgorithm::MlDsa65 => "ML-DSA-65",
+            SignatureAlgorithm::MlDsa87 => "ML-DSA-87",
+        }
+    }
+
+    /// Command-line spelling (`--algorithm`), parsed back by `FromStr`.
+    pub const fn cli_name(self) -> &'static str {
+        match self {
+            SignatureAlgorithm::MlDsa65 => "ml-dsa-65",
+            SignatureAlgorithm::MlDsa87 => "ml-dsa-87",
+        }
+    }
+}
+
+impl std::fmt::Display for SignatureAlgorithm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// A command-line algorithm name that is not `ml-dsa-65` or `ml-dsa-87`.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("unknown signature algorithm '{0}' (expected ml-dsa-65 or ml-dsa-87)")]
+pub struct UnknownSignatureAlgorithm(pub String);
+
+impl std::str::FromStr for SignatureAlgorithm {
+    type Err = UnknownSignatureAlgorithm;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|a| a.cli_name() == s)
+            .ok_or_else(|| UnknownSignatureAlgorithm(s.to_string()))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum SuiteError {
     #[error("unknown suite id 0x{0:04x}")]

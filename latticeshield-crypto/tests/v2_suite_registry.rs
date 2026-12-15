@@ -130,3 +130,24 @@ fn key_exchange_sizes_match_real_encodings_for_every_suite() {
         assert_eq!(shared.kem().len(), p.kem_shared_secret_len);
     }
 }
+
+/// One display name and one command-line spelling per signature algorithm.
+#[test]
+fn signature_algorithm_names() {
+    use latticeshield_crypto::suite::SignatureAlgorithm as A;
+    for (alg, name, cli) in [
+        (A::MlDsa65, "ML-DSA-65", "ml-dsa-65"),
+        (A::MlDsa87, "ML-DSA-87", "ml-dsa-87"),
+    ] {
+        assert_eq!(alg.name(), name);
+        assert_eq!(alg.to_string(), name);
+        assert_eq!(alg.cli_name(), cli);
+        assert_eq!(cli.parse::<A>(), Ok(alg));
+    }
+    assert_eq!(A::ALL, [A::MlDsa65, A::MlDsa87]);
+    let err = "MlDsa65".parse::<A>().unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "unknown signature algorithm 'MlDsa65' (expected ml-dsa-65 or ml-dsa-87)"
+    );
+}
