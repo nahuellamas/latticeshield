@@ -24,14 +24,15 @@ use crate::config::ValidConfig;
 use crate::identity::{ClientVerifyingIdentity, ServerIdentity};
 use crate::metrics::MetricsState;
 use latticeshield_crypto::channel::{ChannelRole, EncryptedChannel, FrameResult};
+use latticeshield_crypto::sig;
+use latticeshield_crypto::suite::SignatureAlgorithm;
+use latticeshield_crypto::{v1_signing_key, v1_verifying_key};
 
 const MAX_FRAME: usize = 64 * 1024;
 
 /// Crea un `Arc<ServerIdentity>` de prueba con un keypair efimero.
 fn test_identity() -> Arc<ServerIdentity> {
-    let (sk, vk) = generate_keypair(&mut OsRng);
-    let sk = SigningKey::from_bytes(sk.to_bytes()).unwrap();
-    let vk = VerifyingKey::from_bytes(vk.to_bytes()).unwrap();
+    let (sk, vk) = sig::generate(SignatureAlgorithm::MlDsa65, &mut OsRng);
     Arc::new(ServerIdentity {
         signing_key: sk,
         verifying_key: vk,
@@ -131,7 +132,7 @@ fn test_rotate_tx() -> Arc<watch::Sender<u64>> {
 #[tokio::test]
 async fn full_pqc_handshake_and_relay() {
     let identity = test_identity();
-    let vk = VerifyingKey::from_bytes(identity.verifying_key.to_bytes()).unwrap();
+    let vk = v1_verifying_key(&identity.verifying_key).unwrap();
 
     // ── Backend mock: echo server ────────────────────────────────────────────
     let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -248,7 +249,7 @@ async fn two_sessions_produce_different_keys() {
     }
 
     let identity = test_identity();
-    let vk = Arc::new(VerifyingKey::from_bytes(identity.verifying_key.to_bytes()).unwrap());
+    let vk = Arc::new(v1_verifying_key(&identity.verifying_key).unwrap());
 
     let key1 = do_handshake(Arc::clone(&identity), Arc::clone(&vk)).await;
     let key2 = do_handshake(Arc::clone(&identity), Arc::clone(&vk)).await;
@@ -489,7 +490,7 @@ async fn full_session_records_connections_and_bytes() {
     });
 
     let identity = test_identity();
-    let vk = VerifyingKey::from_bytes(identity.verifying_key.to_bytes()).unwrap();
+    let vk = v1_verifying_key(&identity.verifying_key).unwrap();
 
     let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bridge_addr = bridge_listener.local_addr().unwrap();
@@ -576,7 +577,7 @@ async fn full_session_records_connections_and_bytes() {
 #[tokio::test]
 async fn full_relay_survives_key_rotation() {
     let identity = test_identity();
-    let vk = VerifyingKey::from_bytes(identity.verifying_key.to_bytes()).unwrap();
+    let vk = v1_verifying_key(&identity.verifying_key).unwrap();
 
     // Backend: echo server — espera datos y los devuelve
     let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -659,7 +660,7 @@ async fn full_relay_survives_key_rotation() {
 #[tokio::test]
 async fn byte_threshold_triggers_rotation() {
     let identity = test_identity();
-    let vk = VerifyingKey::from_bytes(identity.verifying_key.to_bytes()).unwrap();
+    let vk = v1_verifying_key(&identity.verifying_key).unwrap();
 
     // Backend: responde exactamente 1 MiB + 1 byte de datos
     let large_payload = vec![0x42u8; 1_048_576 + 1];
@@ -779,9 +780,8 @@ async fn post_rotate_endpoint_returns_404_after_mes13() {
 /// Crea un `Arc<ClientVerifyingIdentity>` de prueba y devuelve tambien el `SigningKey`
 /// del cliente para que el test pueda firmar el ClientResponse.
 fn test_client_auth() -> (Arc<ClientVerifyingIdentity>, SigningKey) {
-    let (client_sk, client_vk) = generate_keypair(&mut OsRng);
-    let client_sk = SigningKey::from_bytes(client_sk.to_bytes()).unwrap();
-    let client_vk = VerifyingKey::from_bytes(client_vk.to_bytes()).unwrap();
+    let (client_sk, client_vk) = sig::generate(SignatureAlgorithm::MlDsa65, &mut OsRng);
+    let client_sk = v1_signing_key(&client_sk).unwrap();
     let client_auth = Arc::new(ClientVerifyingIdentity {
         verifying_key: client_vk,
     });
@@ -795,7 +795,7 @@ fn test_client_auth() -> (Arc<ClientVerifyingIdentity>, SigningKey) {
 #[tokio::test]
 async fn test_session_with_client_auth() {
     let identity = test_identity();
-    let server_vk = VerifyingKey::from_bytes(identity.verifying_key.to_bytes()).unwrap();
+    let server_vk = v1_verifying_key(&identity.verifying_key).unwrap();
 
     let (client_auth, client_sk) = test_client_auth();
 
@@ -872,7 +872,7 @@ async fn test_session_with_client_auth() {
 #[tokio::test]
 async fn test_session_without_client_auth() {
     let identity = test_identity();
-    let server_vk = VerifyingKey::from_bytes(identity.verifying_key.to_bytes()).unwrap();
+    let server_vk = v1_verifying_key(&identity.verifying_key).unwrap();
 
     let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend_addr = backend_listener.local_addr().unwrap();
@@ -935,11 +935,10 @@ async fn test_session_without_client_auth() {
 #[tokio::test]
 async fn test_session_wrong_client_vk() {
     let identity = test_identity();
-    let server_vk = VerifyingKey::from_bytes(identity.verifying_key.to_bytes()).unwrap();
+    let server_vk = v1_verifying_key(&identity.verifying_key).unwrap();
 
     // VK incorrecta: generamos un keypair diferente y usamos su VK
-    let (_, wrong_vk_raw) = generate_keypair(&mut OsRng);
-    let wrong_vk = VerifyingKey::from_bytes(wrong_vk_raw.to_bytes()).unwrap();
+    let (_, wrong_vk) = sig::generate(SignatureAlgorithm::MlDsa65, &mut OsRng);
     let wrong_client_auth = Arc::new(ClientVerifyingIdentity {
         verifying_key: wrong_vk,
     });
@@ -1019,11 +1018,10 @@ fn test_admin_identities() -> (
     latticeshield_crypto::SigningKey,
 ) {
     let bridge_identity = test_identity();
-    let (cp_sk_raw, cp_vk_raw) = generate_keypair(&mut OsRng);
-    let cp_sk = latticeshield_crypto::SigningKey::from_bytes(cp_sk_raw.to_bytes()).unwrap();
+    let (cp_sk_v2, cp_vk) = sig::generate(SignatureAlgorithm::MlDsa65, &mut OsRng);
+    let cp_sk = v1_signing_key(&cp_sk_v2).unwrap();
     let cp_vk_identity = ControlPlaneVerifyingIdentity {
-        verifying_key: latticeshield_crypto::VerifyingKey::from_bytes(cp_vk_raw.to_bytes())
-            .unwrap(),
+        verifying_key: cp_vk,
     };
     (bridge_identity, Arc::new(cp_vk_identity), cp_sk)
 }
@@ -1038,9 +1036,7 @@ async fn admin_channel_get_metrics_full_handshake() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let (bridge_identity, cp_vk, cp_sk) = test_admin_identities();
-    let bridge_vk =
-        latticeshield_crypto::VerifyingKey::from_bytes(bridge_identity.verifying_key.to_bytes())
-            .unwrap();
+    let bridge_vk = v1_verifying_key(&bridge_identity.verifying_key).unwrap();
 
     // Spawn del admin listener en puerto efimero
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1129,9 +1125,7 @@ async fn admin_channel_wrong_client_sk_rejected() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let (bridge_identity, cp_vk, _cp_sk_correct) = test_admin_identities();
-    let bridge_vk =
-        latticeshield_crypto::VerifyingKey::from_bytes(bridge_identity.verifying_key.to_bytes())
-            .unwrap();
+    let bridge_vk = v1_verifying_key(&bridge_identity.verifying_key).unwrap();
 
     // Generar una SK INCORRECTA (diferente al cp_vk pre-shared en el bridge)
     let (wrong_sk_raw, _) = generate_keypair(&mut OsRng);
@@ -1212,9 +1206,7 @@ async fn admin_channel_rotate_full_handshake() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let (bridge_identity, cp_vk, cp_sk) = test_admin_identities();
-    let bridge_vk =
-        latticeshield_crypto::VerifyingKey::from_bytes(bridge_identity.verifying_key.to_bytes())
-            .unwrap();
+    let bridge_vk = v1_verifying_key(&bridge_identity.verifying_key).unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let admin_addr = listener.local_addr().unwrap();
@@ -1296,9 +1288,7 @@ async fn admin_channel_get_vk_token_full_handshake() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let (bridge_identity, cp_vk, cp_sk) = test_admin_identities();
-    let bridge_vk =
-        latticeshield_crypto::VerifyingKey::from_bytes(bridge_identity.verifying_key.to_bytes())
-            .unwrap();
+    let bridge_vk = v1_verifying_key(&bridge_identity.verifying_key).unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let admin_addr = listener.local_addr().unwrap();

@@ -366,3 +366,39 @@ mod tests {
         );
     }
 }
+
+// ── Temporary v2 -> v1 key adapter ────────────────────────────────────────────
+// TODO(T4.3e): remove with protocol v1.
+
+/// Temporary (T4.3b): a v2 key cannot be used by the v1 handshake.
+/// TODO(T4.3e): remove with protocol v1.
+#[derive(Debug, Error)]
+pub enum V1KeyError {
+    #[error("this build still speaks protocol v1, which needs an ML-DSA-65 key")]
+    NeedsMlDsa65,
+}
+
+/// Temporary (T4.3b): the v1 signing key for a v2 ML-DSA-65 key, expanded from
+/// its seed exactly as [`generate_keypair`] does. TODO(T4.3e): remove with protocol v1.
+pub fn v1_signing_key(key: &crate::sig::SigningKey) -> Result<SigningKey, V1KeyError> {
+    if key.algorithm() != crate::suite::SignatureAlgorithm::MlDsa65 {
+        return Err(V1KeyError::NeedsMlDsa65);
+    }
+    let mut seed = Zeroizing::new([0u8; libcrux_ml_dsa::KEY_GENERATION_RANDOMNESS_SIZE]);
+    seed.copy_from_slice(key.seed());
+    // libcrux 0.0.12 takes the seed by value: its copy cannot be wiped.
+    let mut kp = ml_dsa_65::portable::generate_key_pair(*seed);
+    let sk_bytes: &[u8; SIGNING_KEY_LEN] = kp.signing_key.as_ref();
+    let sk = SigningKey::new(*sk_bytes);
+    kp.signing_key.as_mut_slice().zeroize();
+    Ok(sk)
+}
+
+/// Temporary (T4.3b): the v1 verifying key for a v2 ML-DSA-65 verifying key.
+/// TODO(T4.3e): remove with protocol v1.
+pub fn v1_verifying_key(key: &crate::sig::VerifyingKey) -> Result<VerifyingKey, V1KeyError> {
+    if key.algorithm() != crate::suite::SignatureAlgorithm::MlDsa65 {
+        return Err(V1KeyError::NeedsMlDsa65);
+    }
+    VerifyingKey::from_bytes(key.as_bytes()).map_err(|_| V1KeyError::NeedsMlDsa65)
+}

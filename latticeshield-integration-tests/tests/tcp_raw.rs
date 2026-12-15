@@ -246,17 +246,15 @@ async fn reconnect_exhausted() {
 #[tokio::test]
 async fn reconnect_pqc_invariant() {
     use latticeshield_client::config::ReconnectConfig;
-    use latticeshield_crypto::{generate_keypair, ServerHandshake, CLIENT_RESPONSE_LEN};
+    use latticeshield_crypto::{ServerHandshake, CLIENT_RESPONSE_LEN};
     use rand_core::OsRng;
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
 
-    // ── 1. Ephemeral server keypair ──────────────────────────────────────────
-    let (signing_key, verifying_key) = generate_keypair(&mut OsRng);
-    let vk_bytes: [u8; latticeshield_crypto::VERIFYING_KEY_LEN] = *verifying_key.to_bytes();
-    let vk_for_client =
-        Arc::new(latticeshield_crypto::VerifyingKey::from_bytes(&vk_bytes).expect("VK round-trip"));
-    let signing_key = Arc::new(signing_key);
+    // ── 1. Server keypair as v2 key files, v1 key through the adapter ────────
+    let key_dir = common::pqc_stack::TempKeyDir::new().unwrap();
+    let (identity, vk_for_client) = common::pqc_stack::write_and_load_keys(key_dir.path()).unwrap();
+    let signing_key = Arc::new(identity.v1_signing_key().expect("ML-DSA-65 v1 adapter"));
 
     // ── 2. RecordingBridge mock ──────────────────────────────────────────────
     // Accepts exactly 2 connections; records CLIENT_RESPONSE bytes from each.
@@ -385,4 +383,36 @@ async fn reconnect_pqc_invariant() {
         "ClientResponse payloads must differ across reconnects — \
          same bytes would indicate key reuse (REQ-1 violation)"
     );
+}
+
+/// Runs the full stack with keys written and loaded as v2 key files (S2.4, S8).
+#[tokio::test]
+async fn tcp_raw_v2_key_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let key_dir = common::pqc_stack::TempKeyDir::new().unwrap();
+    let backend_addr = common::mock_tcp::spawn_echo_backend().await;
+    let stack = common::pqc_stack::spawn_stack_with_key_dir(backend_addr, key_dir.path())
+        .await
+        .unwrap();
+
+    for name in ["server.sk", "server.vk"] {
+        let bytes = std::fs::read(key_dir.path().join(name)).unwrap();
+        assert_eq!(&bytes[..4], b"LSK2", "{name} must start with LSK2");
+    }
+    let sk_meta = std::fs::metadata(key_dir.path().join("server.sk")).unwrap();
+    assert_eq!(sk_meta.len(), 38, "seed-form signing key file is 38 bytes");
+    assert_eq!(sk_meta.permissions().mode() & 0o777, 0o600);
+
+    let mut conn = tokio::net::TcpStream::connect(stack.client_addr)
+        .await
+        .expect("should connect to client listener");
+    conn.write_all(b"v2-keys").await.unwrap();
+    conn.flush().await.unwrap();
+    let mut buf = [0u8; 7];
+    tokio::time::timeout(std::time::Duration::from_secs(5), conn.read_exact(&mut buf))
+        .await
+        .expect("read should not time out")
+        .expect("read should succeed");
+    assert_eq!(&buf, b"v2-keys");
 }

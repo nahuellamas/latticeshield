@@ -17,7 +17,8 @@ use crate::config::ValidConfig;
 use crate::identity::ServerIdentity;
 use crate::metrics::MetricsState;
 
-use latticeshield_crypto::signing::{Signature, VerifyingKey, VERIFYING_KEY_LEN};
+use latticeshield_crypto::keyfile;
+use latticeshield_crypto::sig::{self, Signature, VerifyingKey};
 
 // ── Wire types ────────────────────────────────────────────────────────────────
 
@@ -27,7 +28,9 @@ struct RegistrationPayload {
     version: String,
     capabilities: Vec<String>,
     listen_addr: String,
-    server_vk: String, // lowercase hex-encoded ML-DSA-65 VerifyingKey (3904 chars)
+    server_vk: String, // lowercase hex of the encoded `LSK2` verifying-key file
+    algorithm: &'static str, // "ML-DSA-65" or "ML-DSA-87"
+    fingerprint: String, // keyfile::fingerprint (SHA-384, 96 hex chars)
     #[serde(skip_serializing_if = "Option::is_none")]
     install_token: Option<String>,
 }
@@ -121,30 +124,18 @@ struct HeartbeatMetrics {
 
 /// Registers the agent and starts the heartbeat loop.
 /// Non-fatal: logs warnings on any failure, never panics.
+///
+/// `cloud_vk` is the cloud verifying key already loaded at startup by
+/// `server::run` (a configured `cloud_vk_path` that cannot be loaded stops the
+/// bridge there). `Some` → every command must carry a valid cloud signature.
 pub async fn start(
     config: ValidConfig,
     metrics: Arc<MetricsState>,
     identity: Arc<ServerIdentity>,
+    cloud_vk: Option<Arc<VerifyingKey>>,
     cmd_tx: tokio::sync::mpsc::Sender<BridgeCommand>,
     mut shutdown_rx: tokio::sync::watch::Receiver<()>,
 ) {
-    // ── Load cloud VK for HeartbeatResponse signature verification (C1/H6) ──
-    // If cloud_vk_path is set: load the VK and require signatures on responses.
-    // If not set: warn and proceed without verification (backward compat).
-    let cloud_vk: Option<Arc<VerifyingKey>> = match &config.cloud_vk_path {
-        Some(path) => match load_cloud_vk(path) {
-            Ok(vk) => {
-                info!(path = %path.display(), "cloud verifying key loaded — HeartbeatResponse commands will be signature-verified");
-                Some(Arc::new(vk))
-            }
-            Err(e) => {
-                warn!("control plane: failed to load cloud_vk_path '{}': {e} — BridgeCommand verification disabled", path.display());
-                None
-            }
-        },
-        None => None, // startup warning already emitted in config validation (H5)
-    };
-
     let client = match Client::builder().timeout(Duration::from_secs(10)).build() {
         Ok(c) => c,
         Err(e) => {
@@ -228,9 +219,8 @@ async fn try_register(
     config: &ValidConfig,
     identity: &ServerIdentity,
 ) -> Option<String> {
-    let server_vk: String = identity
-        .verifying_key
-        .to_bytes()
+    let vk = &identity.verifying_key;
+    let server_vk: String = keyfile::encode_verifying_key(vk)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
@@ -244,6 +234,8 @@ async fn try_register(
         ],
         listen_addr: config.listen_addr.to_string(),
         server_vk,
+        algorithm: vk.algorithm().name(),
+        fingerprint: keyfile::fingerprint(vk),
         install_token: config.control_plane_install_token.clone(),
     };
 
@@ -288,12 +280,17 @@ async fn send_heartbeat(
     let canonical = serde_json::to_vec(signable)
         .map_err(|e| anyhow::anyhow!("heartbeat serialize failed: {e}"))?;
 
-    // 2. Sign with ML-DSA-65
-    let sig = latticeshield_crypto::signing::sign(&identity.signing_key, &canonical, rng)
-        .map_err(|e| anyhow::anyhow!("heartbeat sign failed: {e:?}"))?;
+    // 2. Sign with the server key under the heartbeat context
+    let sig = sig::sign(
+        &identity.signing_key,
+        &canonical,
+        sig::BRIDGE_HEARTBEAT_CONTEXT,
+        rng,
+    )
+    .map_err(|e| anyhow::anyhow!("heartbeat sign failed: {e:?}"))?;
 
     // 3. Base64-encode
-    let signature = STANDARD.encode(sig.to_bytes());
+    let signature = STANDARD.encode(sig.as_bytes());
 
     // 4. Build flat signed payload
     let signed = SignedHeartbeatPayload {
@@ -377,7 +374,7 @@ async fn send_heartbeat(
                 return Ok(HeartbeatResponse::default());
             }
         };
-        let sig = match Signature::from_bytes(&sig_bytes) {
+        let sig = match Signature::from_bytes(vk.algorithm(), &sig_bytes) {
             Ok(s) => s,
             Err(e) => {
                 warn!(
@@ -388,7 +385,12 @@ async fn send_heartbeat(
         };
 
         // Verify over the EXACT bytes of signed_payload — no re-serialization.
-        if let Err(e) = latticeshield_crypto::signing::verify(vk, signed_payload.as_bytes(), &sig) {
+        if let Err(e) = sig::verify(
+            vk,
+            signed_payload.as_bytes(),
+            sig::CLOUD_COMMAND_CONTEXT,
+            &sig,
+        ) {
             warn!("control plane: cloud response signature verification FAILED ({e:?}) — dropping all pending commands");
             return Ok(HeartbeatResponse::default());
         }
@@ -436,21 +438,9 @@ async fn send_heartbeat(
     Ok(hb_resp)
 }
 
-/// Load a cloud ML-DSA-65 VerifyingKey from a raw binary file.
-/// The file must contain exactly VERIFYING_KEY_LEN bytes.
-fn load_cloud_vk(path: &std::path::Path) -> anyhow::Result<VerifyingKey> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| anyhow::anyhow!("cannot read cloud_vk_path '{}': {e}", path.display()))?;
-    if bytes.len() != VERIFYING_KEY_LEN {
-        anyhow::bail!(
-            "cloud_vk_path '{}' has {} bytes; expected {} (ML-DSA-65 VerifyingKey)",
-            path.display(),
-            bytes.len(),
-            VERIFYING_KEY_LEN
-        );
-    }
-    VerifyingKey::from_bytes(&bytes)
-        .map_err(|e| anyhow::anyhow!("cloud_vk_path '{}' parse failed: {e:?}", path.display()))
+/// Load the cloud verifying key from a v2 (`LSK2`) verifying-key file.
+pub(crate) fn load_cloud_vk(path: &std::path::Path) -> anyhow::Result<VerifyingKey> {
+    Ok(keyfile::load_verifying_key(path)?)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -458,7 +448,10 @@ fn load_cloud_vk(path: &std::path::Path) -> anyhow::Result<VerifyingKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use latticeshield_crypto::suite::SignatureAlgorithm;
     use tempfile::TempDir;
+
+    const ML_DSA_65_SIG_LEN: usize = 3309;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -471,7 +464,7 @@ mod tests {
 
     fn make_test_identity() -> (Arc<ServerIdentity>, TempDir) {
         let dir = TempDir::new().unwrap();
-        ServerIdentity::generate_and_save(dir.path()).unwrap();
+        ServerIdentity::generate_and_save(dir.path(), SignatureAlgorithm::MlDsa65).unwrap();
         let identity = ServerIdentity::load(&dir.path().join("server.sk")).unwrap();
         (Arc::new(identity), dir)
     }
@@ -616,8 +609,8 @@ mod tests {
             .expect("server_vk must be present in payload");
         assert_eq!(
             server_vk.len(),
-            3904,
-            "server_vk must be 3904 hex chars (1952 bytes * 2)"
+            3916,
+            "server_vk must be 3916 hex chars ((6 + 1952) bytes * 2)"
         );
         assert!(
             server_vk
@@ -625,6 +618,29 @@ mod tests {
                 .all(|c| matches!(c, '0'..='9' | 'a'..='f')),
             "server_vk must be lowercase hex"
         );
+        let raw: Vec<u8> = (0..server_vk.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&server_vk[i..i + 2], 16).unwrap())
+            .collect();
+        let vk = latticeshield_crypto::keyfile::decode_verifying_key(&raw).unwrap();
+        assert_eq!(vk, identity.verifying_key);
+        assert_eq!(body["algorithm"], "ML-DSA-65");
+        let fp = body["fingerprint"].as_str().unwrap();
+        assert_eq!(fp.len(), 96);
+        assert_eq!(fp, latticeshield_crypto::keyfile::fingerprint(&vk));
+    }
+
+    #[test]
+    fn load_cloud_vk_accepts_v2_and_refuses_raw_v1_file() {
+        let dir = TempDir::new().unwrap();
+        let vk = crate::identity::save_key_pair(dir.path(), "cloud", SignatureAlgorithm::MlDsa87)
+            .unwrap();
+        assert_eq!(load_cloud_vk(&dir.path().join("cloud.vk")).unwrap(), vk);
+        let raw = dir.path().join("raw.vk");
+        std::fs::write(&raw, [1u8; 1952]).unwrap();
+        let err = format!("{:#}", load_cloud_vk(&raw).unwrap_err());
+        assert!(err.contains("missing header"), "{err}");
+        assert!(err.contains("raw.vk"), "{err}");
     }
 
     // ── Heartbeat tests ───────────────────────────────────────────────────────
@@ -715,9 +731,9 @@ mod tests {
             .expect("signature must be valid base64");
         assert_eq!(
             decoded.len(),
-            latticeshield_crypto::signing::SIGNATURE_LEN,
+            ML_DSA_65_SIG_LEN,
             "decoded signature must be exactly {} bytes",
-            latticeshield_crypto::signing::SIGNATURE_LEN
+            ML_DSA_65_SIG_LEN
         );
     }
 
@@ -761,14 +777,93 @@ mod tests {
         let sig_bytes = base64::engine::general_purpose::STANDARD
             .decode(sig_b64)
             .unwrap();
-        let sig = latticeshield_crypto::signing::Signature::from_bytes(&sig_bytes).unwrap();
+        use latticeshield_crypto::sig;
+        let signature =
+            sig::Signature::from_bytes(SignatureAlgorithm::MlDsa65, &sig_bytes).unwrap();
 
-        // Verify against the bridge's verifying key
+        // Verify against the bridge's verifying key, under the heartbeat context only
+        let vk = &identity.verifying_key;
         assert!(
-            latticeshield_crypto::signing::verify(&identity.verifying_key, &canonical, &sig)
-                .is_ok(),
+            sig::verify(vk, &canonical, sig::BRIDGE_HEARTBEAT_CONTEXT, &signature).is_ok(),
             "signature must verify with the bridge's verifying key"
         );
+        assert!(sig::verify(vk, &canonical, sig::CLOUD_COMMAND_CONTEXT, &signature).is_err());
+        assert!(sig::verify(vk, &canonical, sig::SERVER_HELLO_CONTEXT, &signature).is_err());
+        // The signed bytes are the flat payload without `signature`, as before.
+        let mut unsigned = body.clone();
+        unsigned.as_object_mut().unwrap().remove("signature");
+        let signed: serde_json::Value = serde_json::from_slice(&canonical).unwrap();
+        assert_eq!(unsigned, signed);
+    }
+
+    /// A cloud response signed with the v1 scheme (no context) or under another
+    /// v2 context is rejected: commands dropped.
+    #[tokio::test]
+    async fn cloud_response_signed_v1_or_other_context_is_rejected() {
+        init_crypto();
+        use latticeshield_crypto::sig;
+        let mut rng = rand_core::OsRng;
+        let (cloud_sk, cloud_vk) = sig::generate(SignatureAlgorithm::MlDsa65, &mut rng);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let signed_payload = format!(r#"{{"pending_commands":[{{"type":"Rotate"}}],"ts":{now}}}"#);
+        let v1_sk = latticeshield_crypto::v1_signing_key(&cloud_sk).unwrap();
+        let v1_sig =
+            latticeshield_crypto::signing::sign(&v1_sk, signed_payload.as_bytes(), &mut rng)
+                .unwrap();
+        let other_ctx = sig::sign(
+            &cloud_sk,
+            signed_payload.as_bytes(),
+            sig::BRIDGE_HEARTBEAT_CONTEXT,
+            &mut rng,
+        )
+        .unwrap();
+        let good = sig::sign(
+            &cloud_sk,
+            signed_payload.as_bytes(),
+            sig::CLOUD_COMMAND_CONTEXT,
+            &mut rng,
+        )
+        .unwrap();
+        let (other_sk, _) = sig::generate(SignatureAlgorithm::MlDsa65, &mut rng);
+        let other_key = sig::sign(
+            &other_sk,
+            signed_payload.as_bytes(),
+            sig::CLOUD_COMMAND_CONTEXT,
+            &mut rng,
+        )
+        .unwrap();
+        let escaped = signed_payload.replace('"', r#"\""#);
+        for (sig_bytes, accepted) in [
+            (v1_sig.to_bytes().to_vec(), false),
+            (other_ctx.as_bytes().to_vec(), false),
+            (other_key.as_bytes().to_vec(), false),
+            (good.as_bytes().to_vec(), true),
+        ] {
+            let b64 = STANDARD.encode(&sig_bytes);
+            let body = format!(r#"{{"signed_payload":"{escaped}","response_signature":"{b64}"}}"#);
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/api/v1/agents/test-agent-id/heartbeat"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .mount(&server)
+                .await;
+            let (identity, _dir) = make_test_identity();
+            let resp = send_heartbeat(
+                &Client::new(),
+                &make_config(server.uri()),
+                "test-agent-id",
+                &make_signable(),
+                &identity,
+                &mut rng,
+                Some(&cloud_vk),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.pending_commands.is_some(), accepted);
+        }
     }
 
     #[tokio::test]
@@ -988,7 +1083,7 @@ mod tests {
     ///
     /// `ts_offset_secs` lets tests construct stale/future responses for replay tests.
     fn make_signed_body(
-        cloud_sk: &latticeshield_crypto::signing::SigningKey,
+        cloud_sk: &latticeshield_crypto::sig::SigningKey,
         rng: &mut impl rand_core::CryptoRngCore,
         commands_json: &str,
         ts_offset_secs: i64,
@@ -1000,9 +1095,14 @@ mod tests {
         let ts = now + ts_offset_secs;
         // Cloud serializes the inner payload ONCE and signs the exact bytes.
         let signed_payload = format!(r#"{{"pending_commands":{commands_json},"ts":{ts}}}"#);
-        let sig =
-            latticeshield_crypto::signing::sign(cloud_sk, signed_payload.as_bytes(), rng).unwrap();
-        let sig_b64 = STANDARD.encode(sig.to_bytes());
+        let sig = latticeshield_crypto::sig::sign(
+            cloud_sk,
+            signed_payload.as_bytes(),
+            latticeshield_crypto::sig::CLOUD_COMMAND_CONTEXT,
+            rng,
+        )
+        .unwrap();
+        let sig_b64 = STANDARD.encode(sig.as_bytes());
         // Embed signed_payload as a JSON string (escape quotes).
         let escaped = signed_payload.replace('\\', r"\\").replace('"', r#"\""#);
         format!(r#"{{"signed_payload":"{escaped}","response_signature":"{sig_b64}"}}"#)
@@ -1014,7 +1114,8 @@ mod tests {
         init_crypto();
 
         let mut rng = rand_core::OsRng;
-        let (cloud_sk, cloud_vk) = latticeshield_crypto::signing::generate_keypair(&mut rng);
+        let (cloud_sk, cloud_vk) =
+            latticeshield_crypto::sig::generate(SignatureAlgorithm::MlDsa65, &mut rng);
         let body = make_signed_body(&cloud_sk, &mut rng, r#"[{"type":"Rotate"}]"#, 0);
 
         let server = MockServer::start().await;
@@ -1054,7 +1155,8 @@ mod tests {
         init_crypto();
 
         let mut rng = rand_core::OsRng;
-        let (_, cloud_vk) = latticeshield_crypto::signing::generate_keypair(&mut rng);
+        let (_, cloud_vk) =
+            latticeshield_crypto::sig::generate(SignatureAlgorithm::MlDsa65, &mut rng);
 
         // Build a signed_payload but pair it with an all-zeros (invalid) signature.
         let now = std::time::SystemTime::now()
@@ -1063,7 +1165,7 @@ mod tests {
             .as_secs() as i64;
         let signed_payload = format!(r#"{{"pending_commands":[{{"type":"Rotate"}}],"ts":{now}}}"#);
         let escaped = signed_payload.replace('"', r#"\""#);
-        let bad_sig = vec![0u8; latticeshield_crypto::signing::SIGNATURE_LEN];
+        let bad_sig = vec![0u8; ML_DSA_65_SIG_LEN];
         let bad_sig_b64 = STANDARD.encode(&bad_sig);
         let body =
             format!(r#"{{"signed_payload":"{escaped}","response_signature":"{bad_sig_b64}"}}"#);
@@ -1107,7 +1209,8 @@ mod tests {
     async fn cloud_vk_stale_ts_drops_command() {
         init_crypto();
         let mut rng = rand_core::OsRng;
-        let (cloud_sk, cloud_vk) = latticeshield_crypto::signing::generate_keypair(&mut rng);
+        let (cloud_sk, cloud_vk) =
+            latticeshield_crypto::sig::generate(SignatureAlgorithm::MlDsa65, &mut rng);
         // Sign with ts 1 hour in the past — well outside the 300s window.
         let body = make_signed_body(&cloud_sk, &mut rng, r#"[{"type":"Rotate"}]"#, -3600);
 
@@ -1148,7 +1251,8 @@ mod tests {
     async fn cloud_vk_future_ts_drops_command() {
         init_crypto();
         let mut rng = rand_core::OsRng;
-        let (cloud_sk, cloud_vk) = latticeshield_crypto::signing::generate_keypair(&mut rng);
+        let (cloud_sk, cloud_vk) =
+            latticeshield_crypto::sig::generate(SignatureAlgorithm::MlDsa65, &mut rng);
         let body = make_signed_body(&cloud_sk, &mut rng, r#"[{"type":"Rotate"}]"#, 3600);
 
         let server = MockServer::start().await;
@@ -1185,15 +1289,20 @@ mod tests {
     /// Helper: builds a signed body with an arbitrary `ts` value (not a relative offset).
     /// Lets tests reach extreme boundary values (i64::MIN, i64::MAX).
     fn make_signed_body_with_absolute_ts(
-        cloud_sk: &latticeshield_crypto::signing::SigningKey,
+        cloud_sk: &latticeshield_crypto::sig::SigningKey,
         rng: &mut impl rand_core::CryptoRngCore,
         commands_json: &str,
         ts: i64,
     ) -> String {
         let signed_payload = format!(r#"{{"pending_commands":{commands_json},"ts":{ts}}}"#);
-        let sig =
-            latticeshield_crypto::signing::sign(cloud_sk, signed_payload.as_bytes(), rng).unwrap();
-        let sig_b64 = STANDARD.encode(sig.to_bytes());
+        let sig = latticeshield_crypto::sig::sign(
+            cloud_sk,
+            signed_payload.as_bytes(),
+            latticeshield_crypto::sig::CLOUD_COMMAND_CONTEXT,
+            rng,
+        )
+        .unwrap();
+        let sig_b64 = STANDARD.encode(sig.as_bytes());
         let escaped = signed_payload.replace('\\', r"\\").replace('"', r#"\""#);
         format!(r#"{{"signed_payload":"{escaped}","response_signature":"{sig_b64}"}}"#)
     }
@@ -1204,7 +1313,8 @@ mod tests {
     async fn cloud_vk_ts_i64_min_drops_without_panic() {
         init_crypto();
         let mut rng = rand_core::OsRng;
-        let (cloud_sk, cloud_vk) = latticeshield_crypto::signing::generate_keypair(&mut rng);
+        let (cloud_sk, cloud_vk) =
+            latticeshield_crypto::sig::generate(SignatureAlgorithm::MlDsa65, &mut rng);
         let body = make_signed_body_with_absolute_ts(
             &cloud_sk,
             &mut rng,
@@ -1247,7 +1357,8 @@ mod tests {
     async fn cloud_vk_ts_i64_max_drops_without_panic() {
         init_crypto();
         let mut rng = rand_core::OsRng;
-        let (cloud_sk, cloud_vk) = latticeshield_crypto::signing::generate_keypair(&mut rng);
+        let (cloud_sk, cloud_vk) =
+            latticeshield_crypto::sig::generate(SignatureAlgorithm::MlDsa65, &mut rng);
         let body = make_signed_body_with_absolute_ts(
             &cloud_sk,
             &mut rng,
@@ -1291,13 +1402,18 @@ mod tests {
     async fn cloud_vk_signed_payload_missing_ts_drops() {
         init_crypto();
         let mut rng = rand_core::OsRng;
-        let (cloud_sk, cloud_vk) = latticeshield_crypto::signing::generate_keypair(&mut rng);
+        let (cloud_sk, cloud_vk) =
+            latticeshield_crypto::sig::generate(SignatureAlgorithm::MlDsa65, &mut rng);
         // No "ts" field in the inner payload.
         let signed_payload = r#"{"pending_commands":[{"type":"Rotate"}]}"#;
-        let sig =
-            latticeshield_crypto::signing::sign(&cloud_sk, signed_payload.as_bytes(), &mut rng)
-                .unwrap();
-        let sig_b64 = STANDARD.encode(sig.to_bytes());
+        let sig = latticeshield_crypto::sig::sign(
+            &cloud_sk,
+            signed_payload.as_bytes(),
+            latticeshield_crypto::sig::CLOUD_COMMAND_CONTEXT,
+            &mut rng,
+        )
+        .unwrap();
+        let sig_b64 = STANDARD.encode(sig.as_bytes());
         let escaped = signed_payload.replace('"', r#"\""#);
         let body = format!(r#"{{"signed_payload":"{escaped}","response_signature":"{sig_b64}"}}"#);
 
@@ -1336,7 +1452,8 @@ mod tests {
     async fn cloud_vk_signature_malformed_base64_drops_ok() {
         init_crypto();
         let mut rng = rand_core::OsRng;
-        let (_, cloud_vk) = latticeshield_crypto::signing::generate_keypair(&mut rng);
+        let (_, cloud_vk) =
+            latticeshield_crypto::sig::generate(SignatureAlgorithm::MlDsa65, &mut rng);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1380,7 +1497,8 @@ mod tests {
     async fn cloud_vk_signature_wrong_length_drops_ok() {
         init_crypto();
         let mut rng = rand_core::OsRng;
-        let (_, cloud_vk) = latticeshield_crypto::signing::generate_keypair(&mut rng);
+        let (_, cloud_vk) =
+            latticeshield_crypto::sig::generate(SignatureAlgorithm::MlDsa65, &mut rng);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1505,7 +1623,8 @@ mod tests {
         init_crypto();
 
         let mut rng = rand_core::OsRng;
-        let (_, cloud_vk) = latticeshield_crypto::signing::generate_keypair(&mut rng);
+        let (_, cloud_vk) =
+            latticeshield_crypto::sig::generate(SignatureAlgorithm::MlDsa65, &mut rng);
 
         let server = MockServer::start().await;
         // Response has no response_signature field
@@ -1540,5 +1659,111 @@ mod tests {
             resp.pending_commands.is_none(),
             "missing response_signature when cloud_vk is set must drop all commands"
         );
+    }
+
+    /// Runs `start` against a mock answering every heartbeat with `body` and
+    /// returns the commands handed to the executor channel.
+    async fn commands_executed_by_start(
+        cloud_vk: Option<Arc<VerifyingKey>>,
+        body: String,
+    ) -> Vec<BridgeCommand> {
+        init_crypto();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/agents/register"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({ "agent_id": "a1" })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/agents/a1/heartbeat"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        let mut config = make_config(server.uri());
+        config.heartbeat_interval = Duration::from_millis(50);
+        let (identity, _dir) = make_test_identity();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(32);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
+        let task = tokio::spawn(start(
+            config,
+            MetricsState::new(),
+            identity,
+            cloud_vk,
+            cmd_tx,
+            shutdown_rx,
+        ));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let n = server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.url.path().ends_with("/heartbeat"))
+                    .count();
+                if n >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("two heartbeats within 10 s");
+        shutdown_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("start stops on shutdown")
+            .unwrap();
+        let mut cmds = Vec::new();
+        while let Ok(c) = cmd_rx.try_recv() {
+            cmds.push(c);
+        }
+        cmds
+    }
+
+    /// Fix 1: with a cloud key, an unsigned Rotate is never executed; a Rotate
+    /// signed by that key under CLOUD_COMMAND_CONTEXT is.
+    #[tokio::test]
+    async fn start_with_cloud_vk_executes_only_signed_commands() {
+        let mut rng = rand_core::OsRng;
+        let (cloud_sk, cloud_vk) =
+            latticeshield_crypto::sig::generate(SignatureAlgorithm::MlDsa65, &mut rng);
+        let cloud_vk = Arc::new(cloud_vk);
+        let unsigned = r#"{"pending_commands":[{"type":"Rotate"}]}"#.to_string();
+        let cmds = commands_executed_by_start(Some(Arc::clone(&cloud_vk)), unsigned).await;
+        assert!(cmds.is_empty(), "unsigned command executed: {cmds:?}");
+        let signed = make_signed_body(&cloud_sk, &mut rng, r#"[{"type":"Rotate"}]"#, 0);
+        let cmds = commands_executed_by_start(Some(cloud_vk), signed).await;
+        assert!(!cmds.is_empty());
+        assert!(cmds.iter().all(|c| matches!(c, BridgeCommand::Rotate)));
+    }
+
+    /// Fix 1: a configured key path that cannot be loaded is an error (the
+    /// bridge refuses to start), never a silent "verification disabled".
+    #[test]
+    fn load_cloud_vk_refuses_missing_raw_and_wrong_kind() {
+        let dir = TempDir::new().unwrap();
+        crate::identity::save_key_pair(dir.path(), "cloud", SignatureAlgorithm::MlDsa65).unwrap();
+        let raw = dir.path().join("raw.vk");
+        std::fs::write(&raw, [1u8; 1952]).unwrap();
+        for (p, reason) in [
+            (dir.path().join("missing.vk"), "missing.vk"),
+            (raw, "missing header"),
+            (dir.path().join("cloud.sk"), "expected a Verifying key file"),
+        ] {
+            let err = format!("{:#}", load_cloud_vk(&p).unwrap_err());
+            assert!(err.contains(reason), "{err}");
+        }
+    }
+
+    /// Pins current behaviour (not changed here): without a cloud key the
+    /// bridge executes unsigned commands.
+    #[tokio::test]
+    async fn start_without_cloud_vk_executes_unsigned_commands() {
+        let unsigned = r#"{"pending_commands":[{"type":"Rotate"}]}"#.to_string();
+        let cmds = commands_executed_by_start(None, unsigned).await;
+        assert!(!cmds.is_empty());
     }
 }

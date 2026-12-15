@@ -2,13 +2,14 @@
 //!
 //! Usage:
 //!   latticeshield-bridge run [--config <path>]
-//!   latticeshield-bridge keygen <dir>
+//!   latticeshield-bridge keygen <dir> [--algorithm ml-dsa-65|ml-dsa-87]
 //!   latticeshield-bridge tls-keygen <dir>
-//!   latticeshield-bridge admin-keygen <dir>
+//!   latticeshield-bridge admin-keygen <dir> [--algorithm ml-dsa-65|ml-dsa-87]
 
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
+use latticeshield_crypto::suite::SignatureAlgorithm;
 
 mod admin;
 mod config;
@@ -45,25 +46,34 @@ enum Commands {
         #[arg(long, default_value = "./config.toml")]
         config: PathBuf,
     },
-    /// Generate ML-DSA-65 keypair for the bridge server identity
+    /// Generate the bridge server key pair (v2 key files)
     Keygen {
         /// Directory to write server.sk and server.vk
         dir: PathBuf,
+        /// Signature algorithm
+        #[arg(long, default_value = "ml-dsa-65", value_parser = identity::algorithm_value_parser())]
+        algorithm: SignatureAlgorithm,
     },
     /// Generate TLS keypair for the TLS listener
     TlsKeygen {
         /// Directory to write tls.crt and tls.key
         dir: PathBuf,
     },
-    /// Generate ML-DSA-65 keypair for the admin control plane
+    /// Generate the admin control plane key pair (v2 key files)
     AdminKeygen {
         /// Directory to write admin.sk and admin.vk
         dir: PathBuf,
+        /// Signature algorithm
+        #[arg(long, default_value = "ml-dsa-65", value_parser = identity::algorithm_value_parser())]
+        algorithm: SignatureAlgorithm,
     },
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // One rustls crypto provider for the whole process: the control-plane HTTP
+    // client (reqwest, `*-no-provider`) panics with "No provider set" without it.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cli = Cli::parse();
 
     match cli.command {
@@ -88,8 +98,8 @@ async fn main() -> anyhow::Result<()> {
 
             server::run(config).await
         }
-        Commands::Keygen { dir } => {
-            identity::ServerIdentity::generate_and_save(&dir)?;
+        Commands::Keygen { dir, algorithm } => {
+            identity::ServerIdentity::generate_and_save(&dir, algorithm)?;
             Ok(())
         }
         Commands::TlsKeygen { dir } => {
@@ -104,53 +114,28 @@ async fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Commands::AdminKeygen { dir } => {
-            admin_keygen(&dir)?;
+        Commands::AdminKeygen { dir, algorithm } => {
+            admin_keygen(&dir, algorithm)?;
             Ok(())
         }
     }
 }
 
-fn admin_keygen(dir: &Path) -> anyhow::Result<()> {
-    use anyhow::Context;
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    std::fs::create_dir_all(dir)
-        .with_context(|| format!("creando directorio {}", dir.display()))?;
-
-    let (sk, vk) = latticeshield_crypto::generate_keypair(&mut rand_core::OsRng);
-    let sk_path = dir.join("admin.sk");
-    let vk_path = dir.join("admin.vk");
-
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&sk_path)
-        .with_context(|| format!("creando {}", sk_path.display()))?
-        .write_all(sk.to_bytes())
-        .context("escribiendo admin signing key")?;
-
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o644)
-        .open(&vk_path)
-        .with_context(|| format!("creando {}", vk_path.display()))?
-        .write_all(vk.to_bytes())
-        .context("escribiendo admin verifying key")?;
-
+fn admin_keygen(dir: &Path, alg: SignatureAlgorithm) -> anyhow::Result<()> {
+    let vk = identity::save_key_pair(dir, "admin", alg)?;
     println!("Admin keypair generado exitosamente:");
     println!(
         "  Signing key:    {} (0600 — para el control plane, mantener SECRETO)",
-        sk_path.display()
+        dir.join("admin.sk").display()
     );
     println!(
         "  Verifying key:  {} (0644 — copiar al bridge en admin.control_plane_vk_path)",
-        vk_path.display()
+        dir.join("admin.vk").display()
+    );
+    println!("  Algorithm:      {}", alg);
+    println!(
+        "  Fingerprint:    SHA-384:{}",
+        latticeshield_crypto::keyfile::fingerprint(&vk)
     );
     Ok(())
 }

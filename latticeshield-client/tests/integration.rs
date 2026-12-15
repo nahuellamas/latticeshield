@@ -14,13 +14,17 @@ use rand::RngCore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use latticeshield_crypto::keyfile;
+use latticeshield_crypto::sig;
+use latticeshield_crypto::suite::SignatureAlgorithm;
 use latticeshield_crypto::{
-    generate_keypair, ChannelRole, EncryptedChannel, FrameResult, ServerHandshake,
-    CLIENT_RESPONSE_LEN,
+    v1_signing_key, ChannelRole, EncryptedChannel, FrameResult, ServerHandshake,
+    CLIENT_RESPONSE_LEN, CLIENT_RESPONSE_SIGNED_LEN,
 };
 
 use latticeshield_client::client_session;
 use latticeshield_client::config::{PoolConfig, ReconnectConfig, ValidClientConfig};
+use latticeshield_client::identity::{self, ClientIdentity};
 use latticeshield_client::pool::ConnectionPool;
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -71,10 +75,12 @@ fn make_pool(bridge_addr: SocketAddr) -> Arc<ConnectionPool> {
 // ── Mock bridge helpers ───────────────────────────────────────────────────────
 
 /// Performs the server-side handshake on `stream` using `sk`, then returns
-/// an `EncryptedChannel` ready for data exchange.
+/// an `EncryptedChannel` ready for data exchange. With `client_vk` the client
+/// response must be signed by that key.
 async fn server_handshake(
     stream: &mut TcpStream,
     sk: &latticeshield_crypto::SigningKey,
+    client_vk: Option<&latticeshield_crypto::VerifyingKey>,
 ) -> EncryptedChannel {
     let mut rng = OsRng;
 
@@ -88,17 +94,47 @@ async fn server_handshake(
         .await
         .expect("write server hello");
 
-    let mut client_resp_buf = [0u8; CLIENT_RESPONSE_LEN];
-    stream
-        .read_exact(&mut client_resp_buf)
-        .await
-        .expect("read client response");
-
-    let session_key = server_hs
-        .complete_from_wire(&client_resp_buf)
-        .expect("complete_from_wire");
+    let session_key = match client_vk {
+        Some(client_vk) => {
+            let mut buf = [0u8; CLIENT_RESPONSE_SIGNED_LEN];
+            stream
+                .read_exact(&mut buf)
+                .await
+                .expect("read signed response");
+            server_hs
+                .complete_from_wire_signed(&buf, client_vk)
+                .expect("complete_from_wire_signed")
+        }
+        None => {
+            let mut buf = [0u8; CLIENT_RESPONSE_LEN];
+            stream
+                .read_exact(&mut buf)
+                .await
+                .expect("read client response");
+            server_hs
+                .complete_from_wire(&buf)
+                .expect("complete_from_wire")
+        }
+    };
 
     EncryptedChannel::new(session_key.as_bytes(), ChannelRole::Server, 65536)
+}
+
+/// Writes a v2 ML-DSA-65 server key pair to disk and loads it back the way
+/// the client does at startup: the bridge side gets the v1 signing key through
+/// the adapter, the client side the pinned v1 verifying key.
+fn server_keys_v2() -> (
+    latticeshield_crypto::SigningKey,
+    Arc<latticeshield_crypto::VerifyingKey>,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (sk, vk) = sig::generate(SignatureAlgorithm::MlDsa65, &mut OsRng);
+    keyfile::save_signing_key(&dir.path().join("server.sk"), &sk).unwrap();
+    keyfile::save_verifying_key(&dir.path().join("server.vk"), &vk).unwrap();
+    let (pinned, _) = identity::load_v1_keys(&dir.path().join("server.vk"), None).unwrap();
+    let sk = keyfile::load_signing_key(&dir.path().join("server.sk")).unwrap();
+    (v1_signing_key(&sk).unwrap(), pinned, dir)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -107,8 +143,7 @@ async fn server_handshake(
 /// bridge relays to echo backend, data echoes back through the encrypted channel.
 #[tokio::test]
 async fn full_bridge_client_relay() {
-    let mut rng = OsRng;
-    let (sk, vk) = generate_keypair(&mut rng);
+    let (sk, vk, _dir) = server_keys_v2();
 
     let echo_addr = spawn_echo_backend().await;
 
@@ -118,7 +153,7 @@ async fn full_bridge_client_relay() {
     tokio::spawn(async move {
         let (mut client_stream, _) = bridge_listener.accept().await.unwrap();
 
-        let mut channel = server_handshake(&mut client_stream, &sk).await;
+        let mut channel = server_handshake(&mut client_stream, &sk, None).await;
 
         let mut backend = TcpStream::connect(echo_addr).await.unwrap();
 
@@ -156,17 +191,9 @@ async fn full_bridge_client_relay() {
     let pool = make_pool(bridge_addr);
 
     let handle_task = tokio::spawn(async move {
-        client_session::handle(
-            user_server_side,
-            peer,
-            config,
-            Arc::new(vk),
-            None,
-            pool,
-            None,
-        )
-        .await
-        .expect("client_session::handle failed")
+        client_session::handle(user_server_side, peer, config, vk, None, pool, None)
+            .await
+            .expect("client_session::handle failed")
     });
 
     let payload = b"hello integration test";
@@ -194,8 +221,7 @@ async fn full_bridge_client_relay() {
 /// counting unreliable without application-level framing on the user side.
 #[tokio::test]
 async fn key_rotate_survives_relay() {
-    let mut rng = OsRng;
-    let (sk, vk) = generate_keypair(&mut rng);
+    let (sk, vk, _dir) = server_keys_v2();
 
     let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bridge_addr = bridge_listener.local_addr().unwrap();
@@ -203,7 +229,7 @@ async fn key_rotate_survives_relay() {
     tokio::spawn(async move {
         let (mut client_stream, _) = bridge_listener.accept().await.unwrap();
 
-        let mut channel = server_handshake(&mut client_stream, &sk).await;
+        let mut channel = server_handshake(&mut client_stream, &sk, None).await;
 
         let (mut client_r, mut client_w) = client_stream.split();
 
@@ -245,17 +271,9 @@ async fn key_rotate_survives_relay() {
     let pool = make_pool(bridge_addr);
 
     let handle_task = tokio::spawn(async move {
-        client_session::handle(
-            user_server_side,
-            peer,
-            config,
-            Arc::new(vk),
-            None,
-            pool,
-            None,
-        )
-        .await
-        .expect("client_session::handle failed")
+        client_session::handle(user_server_side, peer, config, vk, None, pool, None)
+            .await
+            .expect("client_session::handle failed")
     });
 
     let payload = b"key-rotate-test-payload";
@@ -274,4 +292,84 @@ async fn key_rotate_survives_relay() {
         payload as &[u8],
         "payload must echo back correctly after KEY_ROTATE"
     );
+}
+
+/// Mutual authentication: the v2 ML-DSA-65 client key reaches the v1
+/// handshake through the adapter and the mock bridge accepts its signature.
+#[tokio::test]
+async fn relay_with_v2_client_authentication() {
+    let (sk, vk, dir) = server_keys_v2();
+    ClientIdentity::generate_and_save(dir.path(), SignatureAlgorithm::MlDsa65).unwrap();
+    let (_, client) = identity::load_v1_keys(
+        &dir.path().join("server.vk"),
+        Some(&dir.path().join("client.sk")),
+    )
+    .unwrap();
+    let client = client.expect("client identity");
+    let client_vk = latticeshield_crypto::v1_verifying_key(&client.verifying_key).unwrap();
+
+    let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bridge_addr = bridge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut client_stream, _) = bridge_listener.accept().await.unwrap();
+        let mut channel = server_handshake(&mut client_stream, &sk, Some(&client_vk)).await;
+        let (mut r, mut w) = client_stream.split();
+        if let Ok(FrameResult::Data(d)) = channel.read_frame(&mut r).await {
+            channel.write_frame(&mut w, &d).await.unwrap();
+        }
+    });
+
+    let user_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let user_addr = user_listener.local_addr().unwrap();
+    let user_connect = tokio::spawn(async move { TcpStream::connect(user_addr).await.unwrap() });
+    let (user_server_side, _) = user_listener.accept().await.unwrap();
+    let mut user = user_connect.await.unwrap();
+
+    let peer: SocketAddr = "127.0.0.1:33333".parse().unwrap();
+    let config = make_client_config(bridge_addr);
+    let pool = make_pool(bridge_addr);
+    let handle_task = tokio::spawn(async move {
+        client_session::handle(user_server_side, peer, config, vk, Some(client), pool, None)
+            .await
+            .expect("client_session::handle failed")
+    });
+
+    user.write_all(b"mutual-auth").await.unwrap();
+    let mut response = [0u8; 11];
+    user.read_exact(&mut response).await.unwrap();
+    assert_eq!(&response, b"mutual-auth");
+    user.shutdown().await.unwrap();
+    handle_task.await.unwrap();
+}
+
+/// Startup with an ML-DSA-87 pinned key or client key fails with the
+/// adapter's protocol v1 message, and no connection reaches the bridge.
+#[tokio::test]
+async fn ml_dsa_87_keys_fail_before_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, vk87) = sig::generate(SignatureAlgorithm::MlDsa87, &mut OsRng);
+    let (_, vk65) = sig::generate(SignatureAlgorithm::MlDsa65, &mut OsRng);
+    let vk87_path = dir.path().join("server87.vk");
+    let vk65_path = dir.path().join("server.vk");
+    keyfile::save_verifying_key(&vk87_path, &vk87).unwrap();
+    keyfile::save_verifying_key(&vk65_path, &vk65).unwrap();
+    let client_dir = dir.path().join("c87");
+    ClientIdentity::generate_and_save(&client_dir, SignatureAlgorithm::MlDsa87).unwrap();
+
+    let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let msg = latticeshield_crypto::V1KeyError::NeedsMlDsa65.to_string();
+
+    let err = identity::load_v1_keys(&vk87_path, None).err().unwrap();
+    assert!(format!("{err:#}").contains(&msg), "{err:#}");
+    let err = identity::load_v1_keys(&vk65_path, Some(&client_dir.join("client.sk")))
+        .err()
+        .unwrap();
+    assert!(format!("{err:#}").contains(&msg), "{err:#}");
+
+    let accepted = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        bridge_listener.accept(),
+    )
+    .await;
+    assert!(accepted.is_err(), "no connection may reach the bridge");
 }
