@@ -172,7 +172,7 @@ fn check_keygen(target: &str, alg: Option<&str>, name: &str, vk_len: usize) {
 
 #[test]
 fn keygen_server_default_and_each_algorithm() {
-    check_keygen("server", None, "Algorithm:      ML-DSA-65", 1952);
+    check_keygen("server", None, "Algorithm:      ML-DSA-87", 2592);
     check_keygen(
         "server",
         Some("ml-dsa-65"),
@@ -189,7 +189,7 @@ fn keygen_server_default_and_each_algorithm() {
 
 #[test]
 fn keygen_client_default_and_each_algorithm() {
-    check_keygen("client", None, "(ML-DSA-65)", 1952);
+    check_keygen("client", None, "(ML-DSA-87)", 2592);
     check_keygen("client", Some("ml-dsa-65"), "(ML-DSA-65)", 1952);
     check_keygen("client", Some("ml-dsa-87"), "(ML-DSA-87)", 2592);
 }
@@ -226,7 +226,7 @@ fn keygen_help_mentions_algorithm() {
         let (code, stdout, _) = run(&["keygen", target, "--help"]);
         assert_eq!(code, 0);
         assert!(stdout.contains("--algorithm <ALGORITHM>"), "{stdout}");
-        assert!(stdout.contains("[default: ml-dsa-65]"), "{stdout}");
+        assert!(stdout.contains("[default: ml-dsa-87]"), "{stdout}");
         assert!(
             stdout.contains("[possible values: ml-dsa-65, ml-dsa-87]"),
             "{stdout}"
@@ -310,61 +310,30 @@ fn vk_info_refuses_non_v2_verifying_key_files() {
     assert!(stderr.contains("No such file"), "{stderr}");
 }
 
-/// ML-DSA-87 admin or bridge key → v1 adapter error before any connection.
+/// Control: matching keys of either algorithm pass the key step and fail on
+/// the connection.
 #[test]
-fn vk_share_refuses_ml_dsa_87_keys_before_connecting() {
-    let d65 = tempdir().unwrap();
-    let d87 = tempdir().unwrap();
-    let save = latticeshield_bridge::identity::save_key_pair;
-    save(d65.path(), "server", SignatureAlgorithm::MlDsa65).unwrap();
-    save(d65.path(), "admin", SignatureAlgorithm::MlDsa65).unwrap();
-    save(d87.path(), "server", SignatureAlgorithm::MlDsa87).unwrap();
-    save(d87.path(), "admin", SignatureAlgorithm::MlDsa87).unwrap();
-    let cases = [
-        (d87.path().join("server.vk"), d65.path().join("admin.sk")),
-        (d65.path().join("server.vk"), d87.path().join("admin.sk")),
-    ];
-    for (vk, sk) in cases {
-        let (code, stdout, stderr) = run(&[
+fn vk_share_matching_keys_reach_connection() {
+    for alg in [SignatureAlgorithm::MlDsa65, SignatureAlgorithm::MlDsa87] {
+        let d = tempdir().unwrap();
+        let save = latticeshield_bridge::identity::save_key_pair;
+        save(d.path(), "server", alg).unwrap();
+        save(d.path(), "admin", alg).unwrap();
+        let (code, _, stderr) = run(&[
             "vk-share",
             "--admin-addr",
             "127.0.0.1:1",
             "--bridge-vk",
-            vk.to_str().unwrap(),
+            d.path().join("server.vk").to_str().unwrap(),
             "--admin-sk",
-            sk.to_str().unwrap(),
+            d.path().join("admin.sk").to_str().unwrap(),
         ]);
         assert_eq!(code, 1);
-        assert_eq!(stdout, "");
         assert!(
-            stderr.contains("this build still speaks protocol v1, which needs an ML-DSA-65 key"),
+            stderr.contains("connecting to admin channel at 127.0.0.1:1"),
             "{stderr}"
         );
-        assert!(!stderr.contains("connecting"), "{stderr}");
     }
-}
-
-/// Control: ML-DSA-65 keys pass the key step and fail on the connection.
-#[test]
-fn vk_share_ml_dsa_65_keys_reach_connection() {
-    let d = tempdir().unwrap();
-    let save = latticeshield_bridge::identity::save_key_pair;
-    save(d.path(), "server", SignatureAlgorithm::MlDsa65).unwrap();
-    save(d.path(), "admin", SignatureAlgorithm::MlDsa65).unwrap();
-    let (code, _, stderr) = run(&[
-        "vk-share",
-        "--admin-addr",
-        "127.0.0.1:1",
-        "--bridge-vk",
-        d.path().join("server.vk").to_str().unwrap(),
-        "--admin-sk",
-        d.path().join("admin.sk").to_str().unwrap(),
-    ]);
-    assert_eq!(code, 1);
-    assert!(
-        stderr.contains("connecting to admin channel at 127.0.0.1:1"),
-        "{stderr}"
-    );
 }
 
 /// Fix 1: vk-info on a raw client.vk / admin.vk names the keygen commands,
@@ -471,97 +440,256 @@ fn vk_share_admin_sk_given_a_vk_reports_wrong_kind() {
     );
 }
 
-/// Fix 3: a bridge that resets the connection after the admin handshake
-/// response: the cause appears once, plus a hint about the admin key.
-#[test]
-fn vk_share_reset_after_handshake_states_cause_once() {
-    use std::io::{Read, Write};
-    let d = tempdir().unwrap();
-    let (bridge_sk, bridge_vk) =
-        latticeshield_crypto::sig::generate(SignatureAlgorithm::MlDsa65, &mut rand_core::OsRng);
-    keyfile::save_verifying_key(&d.path().join("server.vk"), &bridge_vk).unwrap();
-    latticeshield_bridge::identity::save_key_pair(d.path(), "admin", SignatureAlgorithm::MlDsa65)
-        .unwrap();
-    let v1_sk = latticeshield_crypto::v1_signing_key(&bridge_sk).unwrap();
+// ── vk-share against a protocol v2 mock admin listener (T4.3d) ─────────────
 
+use latticeshield_crypto::handshake_v2::ServerConfig;
+use latticeshield_crypto::sig::{SigningKey, VerifyingKey};
+use latticeshield_crypto::suite::suites_for_algorithm;
+use latticeshield_crypto::transport;
+
+enum Mock {
+    /// Accepts `accepted` as the admin key and answers one GetVkToken.
+    Serve {
+        server_sk: SigningKey,
+        accepted: VerifyingKey,
+    },
+    /// Reads the client hello and closes.
+    CloseDuringHandshake,
+}
+
+/// Mock admin listener on 127.0.0.1 (ephemeral port): one connection, every
+/// wait bounded by `TEST_TIMEOUT`. Returns what it observed, or its failure.
+fn spawn_mock(
+    mock: Mock,
+) -> (
+    std::net::SocketAddr,
+    std::thread::JoinHandle<Result<String, String>>,
+) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
-    // The mock bridge returns its failure instead of panicking, so the CLI's
-    // own error is reported first; every wait in it is bounded.
-    let server = std::thread::spawn(move || -> Result<(), String> {
-        let e = |what: &str, err: std::io::Error| format!("mock bridge: {what}: {err}");
-        listener
-            .set_nonblocking(true)
-            .map_err(|x| e("nonblocking", x))?;
-        let deadline = std::time::Instant::now() + TEST_TIMEOUT;
-        let mut s = loop {
-            match listener.accept() {
-                Ok((s, _)) => break s,
-                Err(x) if x.kind() == std::io::ErrorKind::WouldBlock => {
-                    if std::time::Instant::now() >= deadline {
-                        return Err("mock bridge: no connection before the deadline".into());
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(x) => return Err(e("accept", x)),
-            }
-        };
-        s.set_nonblocking(false).map_err(|x| e("blocking", x))?;
-        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-            .map_err(|x| e("read timeout", x))?;
-        let hs = latticeshield_crypto::ServerHandshake::new(&mut rand_core::OsRng);
-        let hello = hs
-            .server_hello_signed_bytes(&v1_sk, &mut rand_core::OsRng)
-            .map_err(|x| format!("mock bridge: hello: {x:?}"))?;
-        s.write_all(&hello).map_err(|x| e("write hello", x))?;
-        let mut resp = vec![0u8; latticeshield_crypto::CLIENT_RESPONSE_SIGNED_LEN];
-        s.read_exact(&mut resp).map_err(|x| e("read response", x))?;
-        // Wait (bounded) until the command frame has started to arrive, then
-        // close with SO_LINGER = 0 so the kernel always sends a reset.
-        let mut first = [0u8; 1];
-        s.read_exact(&mut first).map_err(|x| e("read command", x))?;
+    let handle = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
+            .enable_all()
             .build()
-            .map_err(|x| e("runtime", x))?;
-        let _guard = rt.enter();
-        s.set_nonblocking(true).map_err(|x| e("nonblocking", x))?;
-        let s = tokio::net::TcpStream::from_std(s).map_err(|x| e("from_std", x))?;
-        s.set_zero_linger().map_err(|x| e("linger", x))?;
-        drop(s);
-        Ok(())
+            .map_err(|e| e.to_string())?;
+        rt.block_on(async move {
+            tokio::time::timeout(TEST_TIMEOUT, async move {
+                let listener =
+                    tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
+                let (mut s, _) = listener.accept().await.map_err(|e| e.to_string())?;
+                match mock {
+                    Mock::CloseDuringHandshake => {
+                        transport::read_handshake_frame(&mut s)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok("closed".to_string())
+                    }
+                    Mock::Serve {
+                        server_sk,
+                        accepted,
+                    } => {
+                        let suites = suites_for_algorithm(server_sk.algorithm());
+                        let cfg = ServerConfig::new(suites, server_sk, Some(vec![accepted]))
+                            .map_err(|e| e.to_string())?;
+                        let mut est = match transport::server_handshake(
+                            &mut s,
+                            &cfg,
+                            &mut rand_core::OsRng,
+                            64 * 1024,
+                        )
+                        .await
+                        {
+                            Ok(est) => est,
+                            Err(e) => return Ok(format!("handshake failed: {e}")),
+                        };
+                        let cmd = match est.channel.read_frame(&mut s).await {
+                            Ok(latticeshield_crypto::channel::FrameResult::Data(d)) => d,
+                            other => return Err(format!("mock: read command: {other:?}")),
+                        };
+                        let resp = br#"{"type":"VkToken","token":"tok123","url":"https://127.0.0.1:8443/vk/tok123"}"#;
+                        est.channel
+                            .write_frame(&mut s, resp)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(String::from_utf8_lossy(&cmd).into_owned())
+                    }
+                }
+            })
+            .await
+            .map_err(|_| "mock: deadline".to_string())?
+        })
     });
+    (addr, handle)
+}
 
-    let out = cli()
-        .args([
-            "vk-share",
-            "--admin-addr",
+fn vk_share(addr: &str, bridge_vk: &Path, admin_sk: &Path) -> (i32, String, String) {
+    run(&[
+        "vk-share",
+        "--admin-addr",
+        addr,
+        "--bridge-vk",
+        bridge_vk.to_str().unwrap(),
+        "--admin-sk",
+        admin_sk.to_str().unwrap(),
+    ])
+}
+
+/// Bridge key (`server.vk`) and admin key pair (`admin.sk`/`admin.vk`) in `d`.
+fn keys(d: &Path, alg: SignatureAlgorithm) -> (SigningKey, VerifyingKey) {
+    let (sk, vk) = latticeshield_crypto::sig::generate(alg, &mut rand_core::OsRng);
+    keyfile::save_verifying_key(&d.join("server.vk"), &vk).unwrap();
+    let admin_vk = latticeshield_bridge::identity::save_key_pair(d, "admin", alg).unwrap();
+    (sk, admin_vk)
+}
+
+#[test]
+fn vk_share_succeeds_against_v2_mock() {
+    for alg in [SignatureAlgorithm::MlDsa87, SignatureAlgorithm::MlDsa65] {
+        let d = tempdir().unwrap();
+        let (server_sk, admin_vk) = keys(d.path(), alg);
+        let (addr, mock) = spawn_mock(Mock::Serve {
+            server_sk,
+            accepted: admin_vk,
+        });
+        let (code, stdout, stderr) = vk_share(
             &addr.to_string(),
-            "--bridge-vk",
-            d.path().join("server.vk").to_str().unwrap(),
-            "--admin-sk",
-            d.path().join("admin.sk").to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    let served = server.join().unwrap();
-    assert_eq!(
-        served,
-        Ok(()),
-        "CLI exit {:?}, stderr: {stderr}",
-        out.status
+            &d.path().join("server.vk"),
+            &d.path().join("admin.sk"),
+        );
+        let seen = mock.join().unwrap().unwrap();
+        assert_eq!(code, 0, "{stderr}");
+        assert!(seen.contains("\"cmd\":\"GetVkToken\""), "{seen}");
+        assert!(
+            stdout.contains("  https://127.0.0.1:8443/vk/tok123\n"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("Token: tok123\n"), "{stdout}");
+    }
+}
+
+#[test]
+fn vk_share_admin_key_not_accepted_is_reported_once() {
+    let d = tempdir().unwrap();
+    let (server_sk, _) = keys(d.path(), SignatureAlgorithm::MlDsa87);
+    let (_, other) =
+        latticeshield_crypto::sig::generate(SignatureAlgorithm::MlDsa87, &mut rand_core::OsRng);
+    let (addr, mock) = spawn_mock(Mock::Serve {
+        server_sk,
+        accepted: other,
+    });
+    let (code, stdout, stderr) = vk_share(
+        &addr.to_string(),
+        &d.path().join("server.vk"),
+        &d.path().join("admin.sk"),
     );
-    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    let seen = mock.join().unwrap().unwrap();
+    assert!(seen.starts_with("handshake failed"), "{seen}");
+    assert_eq!(code, 1, "{stderr}");
+    assert_eq!(stdout, "");
     assert_eq!(
-        stderr.to_lowercase().matches("reset by").count(),
+        stderr.matches("the bridge rejected the admin key").count(),
         1,
         "{stderr}"
     );
+}
+
+#[test]
+fn vk_share_wrong_bridge_vk_fails_authentication() {
+    let d = tempdir().unwrap();
+    let (_, admin_vk) = keys(d.path(), SignatureAlgorithm::MlDsa87);
+    let (impostor, _) =
+        latticeshield_crypto::sig::generate(SignatureAlgorithm::MlDsa87, &mut rand_core::OsRng);
+    let (addr, mock) = spawn_mock(Mock::Serve {
+        server_sk: impostor,
+        accepted: admin_vk,
+    });
+    let (code, stdout, stderr) = vk_share(
+        &addr.to_string(),
+        &d.path().join("server.vk"),
+        &d.path().join("admin.sk"),
+    );
+    let seen = mock.join().unwrap().unwrap();
+    assert!(seen.starts_with("handshake failed"), "{seen}");
+    assert_eq!(code, 1, "{stderr}");
+    assert_eq!(stdout, "");
     assert!(
-        stderr.contains("usually means the bridge rejected the admin key"),
+        stderr.contains("bridge authentication failed — is --bridge-vk correct?"),
         "{stderr}"
     );
+    assert!(!stderr.contains("rejected the admin key"), "{stderr}");
+}
+
+#[test]
+fn vk_share_admin_key_of_other_algorithm_never_connects() {
+    for (bridge, admin) in [
+        (SignatureAlgorithm::MlDsa87, SignatureAlgorithm::MlDsa65),
+        (SignatureAlgorithm::MlDsa65, SignatureAlgorithm::MlDsa87),
+    ] {
+        let d = tempdir().unwrap();
+        let (_, vk) = latticeshield_crypto::sig::generate(bridge, &mut rand_core::OsRng);
+        keyfile::save_verifying_key(&d.path().join("server.vk"), &vk).unwrap();
+        latticeshield_bridge::identity::save_key_pair(d.path(), "admin", admin).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (code, stdout, stderr) = vk_share(
+            &addr,
+            &d.path().join("server.vk"),
+            &d.path().join("admin.sk"),
+        );
+        assert_eq!(code, 1, "{stderr}");
+        assert_eq!(stdout, "");
+        assert!(
+            stderr.contains(&format!(
+                "is an {admin} key, but the bridge key {} is {bridge}",
+                d.path().join("server.vk").display()
+            )),
+            "{stderr}"
+        );
+        // The CLI has exited: a connection would already be in the backlog.
+        let accepted = listener.accept();
+        assert!(
+            matches!(&accepted, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "{accepted:?}"
+        );
+    }
+}
+
+#[test]
+fn vk_share_close_during_handshake_is_one_transport_error() {
+    let d = tempdir().unwrap();
+    keys(d.path(), SignatureAlgorithm::MlDsa87);
+    let (addr, mock) = spawn_mock(Mock::CloseDuringHandshake);
+    let (code, stdout, stderr) = vk_share(
+        &addr.to_string(),
+        &d.path().join("server.vk"),
+        &d.path().join("admin.sk"),
+    );
+    assert_eq!(mock.join().unwrap(), Ok("closed".to_string()));
+    assert_eq!(code, 1, "{stderr}");
+    assert_eq!(stdout, "");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(
+        stderr.starts_with("Error: admin handshake failed: I/O error during the handshake"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn keygen_defaults_are_ml_dsa_87_in_vk_info() {
+    for target in ["server", "client"] {
+        let dir = tempdir().unwrap();
+        let (code, _, stderr) = run(&["keygen", target, dir.path().to_str().unwrap()]);
+        assert_eq!(code, 0, "{stderr}");
+        let vk = dir.path().join(format!("{target}.vk"));
+        let (_, info, _) = run(&["vk-info", vk.to_str().unwrap()]);
+        assert!(info.contains("Algorithm:   ML-DSA-87\n"), "{info}");
+        assert!(
+            info.contains("Size:        2592 bytes (raw verifying key)\n"),
+            "{info}"
+        );
+    }
 }
 
 // ── Phase 7.7 ───────────────────────────────────────────────────────────────

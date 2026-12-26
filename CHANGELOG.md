@@ -22,25 +22,24 @@ All notable changes to LatticeShield will be documented in this file.
   v2 channels reject sequence gaps and equal direction keys, and rotate keys per
   direction (a sequenced KEY_ROTATE re-keys only its own direction); key files load and
   save on disk (atomic, signing keys 0600, refused when group or others can
-  access them); boxed signing-key seed; heartbeat signature context. Not yet
-  used by the bridge or the client.
+  access them); boxed signing-key seed; heartbeat signature context.
 - `latticeshield-crypto` gained the protocol v2 suite registry (`0x0001`
   X25519 + ML-KEM-768, `0x0002` P-384 + ML-KEM-1024) and its key exchange
-  building blocks; they are not yet used by the protocol.
+  building blocks.
 - `latticeshield-crypto` gained v2 signatures (ML-DSA-65 and ML-DSA-87 with
   per-role context strings) and the v2 key file format (header with magic,
   kind and algorithm id; signing-key files hold the 32-byte ML-DSA key
   generation seed, verifying-key files the verifying key; SHA-384
-  fingerprint); they are not yet used by the protocol.
+  fingerprint).
 - `latticeshield-crypto` gained the v2 combiner and key schedule (HKDF-SHA256
   or HKDF-SHA384 per suite: two traffic keys and a confirmation MAC), shared
   JSON vectors, and `keyfile::decode_key_pair`, which checks that the
   verifying key derived from the signing-key seed equals the verifying-key
-  file; they are not yet used by the protocol.
+  file.
 - `latticeshield-crypto` gained the v2 wire messages (ClientHello,
   ServerHello, ClientAuth as `type | length | body` frames with strict
   decoding and size limits from the suite registry), the transcript hash and
-  shared JSON vectors; they are not yet used by the protocol.
+  shared JSON vectors.
 - `latticeshield-crypto` gained the v2 handshake state machines
   (`handshake_v2`: sans-I/O client and server, suite negotiation, server
   signature and confirmation MAC, optional client authentication whose
@@ -49,24 +48,34 @@ All notable changes to LatticeShield will be documented in this file.
   signature, also for an unknown fingerprint, against a dummy key; client and
   server configurations validated once when they are built), a typed
   error frame, validated transcript hash inputs, the Python generators of the
-  wire and key schedule vectors and shared handshake transcripts; they are
-  not yet used by the protocol.
+  wire and key schedule vectors and shared handshake transcripts.
 - `latticeshield-crypto` gained the v2 record layer:
   `EncryptedChannel::new_v2` builds a channel from the two v2 traffic keys,
   with the v1 record format and key rotation using the suite hash and v2
   labels, plus shared JSON vectors and their Python generator. A server
   configuration that accepts the public dummy client key is refused. The v1
-  channel is unchanged; none of this is used by the protocol yet.
+  channel is unchanged.
 
 ### Changed
 
+- Breaking: the bridge (TCP, WebSocket and admin listeners), the client and
+  the CLI now speak protocol v2 only. A 0.4.x client or CLI, and the current
+  browser SDK, cannot talk to this bridge; the browser SDK follows in a later
+  change. Two suites: `x25519-mlkem768` (ML-DSA-65 keys) and `p384-mlkem1024`
+  (ML-DSA-87 keys). The bridge accepts the suites in `[crypto].allowed_suites`
+  (default `["p384-mlkem1024"]`) and the client offers those in
+  `[client].suites` (default `["p384-mlkem1024"]`); a key that cannot serve
+  any configured suite stops the program at startup. Key generation now
+  defaults to ML-DSA-87. A handshake failure is reported to the peer with a
+  reason. Every connection starts with the client proving it holds the session
+  keys (an empty encrypted record the bridge waits for). Key rotation is per
+  direction: each side rotates its own sending key.
 - Key files of the bridge, client and CLI are now v2 key files (`LSK2`); keys
   in the old format are refused: regenerate them. `latticeshield-bridge keygen`,
   `admin-keygen` and `latticeshield keygen server|client` take `--algorithm
-  ml-dsa-65|ml-dsa-87` (default `ml-dsa-65`); fingerprints are SHA-384; the
+  ml-dsa-65|ml-dsa-87` (default `ml-dsa-87`); fingerprints are SHA-384; the
   VK-share and control-plane registration JSON carry `algorithm` and
-  `fingerprint`. The wire is still protocol v1 in this step, so the bridge and
-  client need ML-DSA-65 keys.
+  `fingerprint`.
   Upgrading: existing key files are not converted. After upgrading, generate a
   new bridge key pair and give every client the new `server.vk`; clients that
   still pin the old key have it refused. When client authentication or the
