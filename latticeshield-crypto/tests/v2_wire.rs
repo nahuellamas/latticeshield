@@ -893,3 +893,34 @@ fn hash_helpers_refuse_inputs_of_the_wrong_kind() {
         assert_eq!(client_auth_hash(&e1, &x), Err(WireError::InvalidFlag(2)));
     }
 }
+
+#[test]
+fn error_reason_description_and_display() {
+    let expected = [
+        (
+            ErrorReason::NoAcceptableSuite,
+            "no acceptable suite: none of the offered suites is accepted",
+        ),
+        (
+            ErrorReason::UnsupportedVersion,
+            "unsupported protocol version: protocol v2 is not spoken",
+        ),
+        (
+            ErrorReason::MalformedMessage,
+            "malformed message: a handshake message could not be parsed",
+        ),
+        (ErrorReason::AuthenticationFailed, "authentication failed"),
+        (
+            ErrorReason::ClientAuthRequired,
+            "client authentication required",
+        ),
+        (
+            ErrorReason::Unknown(0x63),
+            "reason code unknown to this build",
+        ),
+    ];
+    for (reason, text) in expected {
+        assert_eq!(reason.description(), text);
+        assert_eq!(reason.to_string(), text);
+    }
+}

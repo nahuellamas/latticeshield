@@ -571,6 +571,27 @@ impl ErrorReason {
             .find(|r| r.code() == code)
             .unwrap_or(Self::Unknown(code))
     }
+
+    /// Short human description of the reason, from the side that sent it (also the
+    /// `Display` form).
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::NoAcceptableSuite => {
+                "no acceptable suite: none of the offered suites is accepted"
+            }
+            Self::UnsupportedVersion => "unsupported protocol version: protocol v2 is not spoken",
+            Self::MalformedMessage => "malformed message: a handshake message could not be parsed",
+            Self::AuthenticationFailed => "authentication failed",
+            Self::ClientAuthRequired => "client authentication required",
+            Self::Unknown(_) => "reason code unknown to this build",
+        }
+    }
+}
+
+impl std::fmt::Display for ErrorReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.description())
+    }
 }
 
 /// Error frame: `0x04 | length 1 | reason`.
