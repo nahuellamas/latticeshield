@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use latticeshield_crypto::suite::{parse_suite_list, SuiteId, DEFAULT_ALLOWED_SUITES};
 use serde::Deserialize;
 
 // ── Default fns ────────────────────────────────────────────────────────────────
@@ -18,6 +19,13 @@ fn default_bridge_addr() -> String {
 
 fn default_server_vk_path() -> PathBuf {
     PathBuf::from("./keys/server.vk")
+}
+
+fn default_suites() -> Vec<String> {
+    DEFAULT_ALLOWED_SUITES
+        .iter()
+        .map(|s| s.config_name().to_string())
+        .collect()
 }
 
 fn default_max_frame_size() -> usize {
@@ -86,6 +94,9 @@ pub struct ClientSection {
     #[serde(default = "default_max_frame_size")]
     pub max_frame_size: usize,
     pub client_sk_path: Option<PathBuf>,
+    /// Protocol v2 suites offered to the bridge, in preference order.
+    #[serde(default = "default_suites")]
+    pub suites: Vec<String>,
 }
 
 impl Default for ClientSection {
@@ -94,6 +105,7 @@ impl Default for ClientSection {
             listen_addr: default_listen_addr(),
             bridge_addr: default_bridge_addr(),
             server_vk_path: default_server_vk_path(),
+            suites: default_suites(),
             max_frame_size: default_max_frame_size(),
             client_sk_path: None,
         }
@@ -160,6 +172,8 @@ pub struct ValidClientConfig {
     pub bridge_addr: SocketAddr,
     pub server_vk_path: PathBuf,
     pub client_sk_path: Option<PathBuf>,
+    /// `[client].suites`, validated: non-empty, known, no duplicates.
+    pub suites: Vec<SuiteId>,
     pub max_frame_size: usize,
     pub log_level: String,
     pub pool: PoolConfig,
@@ -202,6 +216,9 @@ impl ClientConfig {
             anyhow::bail!("crypto.server_vk_path must not be empty");
         }
 
+        let suites = parse_suite_list(&self.client.suites)
+            .map_err(|e| anyhow::anyhow!("invalid [client].suites: {e}"))?;
+
         if self.pool.max_size < 1 {
             anyhow::bail!("pool.max_size must be >= 1");
         }
@@ -228,6 +245,7 @@ impl ClientConfig {
             bridge_addr,
             server_vk_path: self.client.server_vk_path,
             client_sk_path: self.client.client_sk_path,
+            suites,
             max_frame_size: self.client.max_frame_size,
             log_level: self.logging.level,
             pool: self.pool,
@@ -258,6 +276,36 @@ mod tests {
         assert_eq!(cfg.bridge_addr.to_string(), "127.0.0.1:8443");
         assert_eq!(cfg.max_frame_size, 65536);
         assert_eq!(cfg.server_vk_path, PathBuf::from("./keys/server.vk"));
+        assert_eq!(cfg.suites, vec![SuiteId::P384MlKem1024]);
+    }
+
+    #[test]
+    fn suites_parsed_in_order() {
+        let f = write_toml("[client]\nsuites = [\"x25519-mlkem768\", \"p384-mlkem1024\"]\n");
+        let cfg = ClientConfig::load(f.path()).unwrap();
+        assert_eq!(
+            cfg.suites,
+            vec![SuiteId::X25519MlKem768, SuiteId::P384MlKem1024]
+        );
+    }
+
+    #[test]
+    fn invalid_suites_rejected_naming_the_setting() {
+        for (toml, why) in [
+            ("suites = []", "suite list is empty"),
+            ("suites = [\"rsa\"]", "unknown suite 'rsa'"),
+            (
+                "suites = [\"p384-mlkem1024\", \"p384-mlkem1024\"]",
+                "listed more than once",
+            ),
+        ] {
+            let f = write_toml(&format!("[client]\n{toml}\n"));
+            let err = ClientConfig::load(f.path()).unwrap_err().to_string();
+            assert!(
+                err.starts_with("invalid [client].suites: ") && err.contains(why),
+                "{toml}: {err}"
+            );
+        }
     }
 
     #[test]

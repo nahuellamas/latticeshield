@@ -6,21 +6,18 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tracing::info;
 
-use latticeshield_crypto::VerifyingKey;
+use latticeshield_crypto::handshake_v2::ClientConfig;
 
 use crate::client_session;
 use crate::config::ValidClientConfig;
-use crate::identity::ClientIdentity;
 use crate::pool::ConnectionPool;
 
 /// Arranca el listener TCP y acepta conexiones indefinidamente.
 ///
 /// Cada conexion se maneja en una task tokio separada via `client_session::handle`.
-pub async fn run(
-    config: ValidClientConfig,
-    vk: Arc<VerifyingKey>,
-    client_identity: Option<Arc<ClientIdentity>>,
-) -> anyhow::Result<()> {
+/// `handshake` es la configuracion v2 validada al arrancar
+/// (`identity::load_handshake_config`).
+pub async fn run(config: ValidClientConfig, handshake: Arc<ClientConfig>) -> anyhow::Result<()> {
     let pool = Arc::new(ConnectionPool::new(config.bridge_addr, config.pool.clone()));
 
     let pool_for_warmer = Arc::clone(&pool);
@@ -48,11 +45,10 @@ pub async fn run(
             result = listener.accept() => {
                 let (stream, peer) = result?;
                 let config = config.clone();
-                let vk = Arc::clone(&vk);
-                let client_identity = client_identity.clone();
+                let handshake = Arc::clone(&handshake);
                 let pool = Arc::clone(&pool);
                 tokio::spawn(async move {
-                    if let Err(e) = client_session::handle(stream, peer, config, vk, client_identity, pool, None).await {
+                    if let Err(e) = client_session::handle(stream, peer, config, handshake, pool, None).await {
                         tracing::warn!(peer = %peer, "session error: {e}");
                     }
                 });
@@ -73,7 +69,8 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    use latticeshield_crypto::generate_keypair;
+    use latticeshield_crypto::sig;
+    use latticeshield_crypto::suite::{SignatureAlgorithm, SuiteId};
     use rand_core::OsRng;
     use tokio::net::TcpStream;
 
@@ -81,9 +78,9 @@ mod tests {
 
     #[tokio::test]
     async fn run_binds_and_accepts() {
-        let mut rng = OsRng;
-        let (_sk, vk) = generate_keypair(&mut rng);
-        let vk = Arc::new(vk);
+        let (_sk, vk) = sig::generate(SignatureAlgorithm::MlDsa87, &mut OsRng);
+        let handshake =
+            Arc::new(ClientConfig::new(vec![SuiteId::P384MlKem1024], vk, None).unwrap());
 
         // Bind a port=0 to get an ephemeral port, then build config with that addr
         let temp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -95,13 +92,14 @@ mod tests {
             bridge_addr: "127.0.0.1:8443".parse().unwrap(),
             server_vk_path: PathBuf::from("./keys/server.vk"),
             client_sk_path: None,
+            suites: vec![SuiteId::P384MlKem1024],
             max_frame_size: 65536,
             log_level: "info".to_string(),
             pool: PoolConfig::default(),
             reconnect: ReconnectConfig::default(),
         };
 
-        let task = tokio::spawn(run(config, Arc::clone(&vk), None));
+        let task = tokio::spawn(run(config, handshake));
 
         // Give server a moment to bind
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;

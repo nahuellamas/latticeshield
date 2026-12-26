@@ -1,63 +1,152 @@
 //! Integration tests for latticeshield-client.
 //!
-//! These tests spin up a "mock bridge" that manually performs the server-side
-//! PQC handshake using latticeshield-crypto directly (no latticeshield-bridge
-//! binary crate dependency), then verify that client_session::handle completes
-//! a full encrypted relay round-trip.
+//! The "mock bridge" is `latticeshield_crypto::transport::server_handshake` plus
+//! the v2 record channel (no latticeshield-bridge dependency). Each test listens
+//! on 127.0.0.1 with an ephemeral port, runs under a time limit and aborts its
+//! mock on drop.
 
+use std::future::Future;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rand::rngs::OsRng;
 use rand::RngCore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
 
+use latticeshield_crypto::handshake_v2::{ClientConfig, ServerConfig};
 use latticeshield_crypto::keyfile;
-use latticeshield_crypto::sig;
-use latticeshield_crypto::suite::SignatureAlgorithm;
-use latticeshield_crypto::{
-    v1_signing_key, ChannelRole, EncryptedChannel, FrameResult, ServerHandshake,
-    CLIENT_RESPONSE_LEN, CLIENT_RESPONSE_SIGNED_LEN,
-};
+use latticeshield_crypto::sig::{self, SigningKey, VerifyingKey};
+use latticeshield_crypto::suite::{SignatureAlgorithm, SuiteId};
+use latticeshield_crypto::transport::{self, Established};
+use latticeshield_crypto::FrameResult;
 
-use latticeshield_client::client_session;
+use latticeshield_client::client_session::{self, HANDSHAKE_TIMEOUT};
 use latticeshield_client::config::{PoolConfig, ReconnectConfig, ValidClientConfig};
 use latticeshield_client::identity::{self, ClientIdentity};
 use latticeshield_client::pool::ConnectionPool;
 
+const LIMIT: Duration = Duration::from_secs(30);
+const MAX_FRAME: usize = 65536;
+const ML65: SignatureAlgorithm = SignatureAlgorithm::MlDsa65;
+const ML87: SignatureAlgorithm = SignatureAlgorithm::MlDsa87;
+
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-/// Spawns a trivial TCP echo backend (copies bytes back to sender).
-/// Returns the bound SocketAddr.
-async fn spawn_echo_backend() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    tokio::spawn(async move {
-        // Accept exactly one connection and echo bidirectionally.
-        if let Ok((stream, _)) = listener.accept().await {
-            let (mut r, mut w) = tokio::io::split(stream);
-            let _ = tokio::io::copy(&mut r, &mut w).await;
-        }
-    });
-
-    addr
+async fn within<T>(f: impl Future<Output = T>) -> T {
+    tokio::time::timeout(LIMIT, f)
+        .await
+        .expect("test exceeded its time limit")
 }
 
-/// Builds a ValidClientConfig that points at the given bridge address.
-fn make_client_config(bridge_addr: SocketAddr) -> ValidClientConfig {
+/// Mock bridge: accepts connections forever, counts them, and runs `session`
+/// on each one. Aborted on drop.
+struct Mock {
+    addr: SocketAddr,
+    count: Arc<AtomicU32>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Mock {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Mock {
+    fn connections(&self) -> u32 {
+        self.count.load(Ordering::SeqCst)
+    }
+}
+
+async fn mock<F, Fut>(session: F) -> Mock
+where
+    F: Fn(TcpStream) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicU32::new(0));
+    let counter = count.clone();
+    let task = tokio::spawn(async move {
+        let mut sessions = tokio::task::JoinSet::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            sessions.spawn(session(stream));
+        }
+    });
+    Mock { addr, count, task }
+}
+
+/// Server side of the v2 handshake; `None` when it failed.
+async fn serve(mut stream: TcpStream, cfg: &ServerConfig) -> Option<(Established, TcpStream)> {
+    let est = transport::server_handshake(&mut stream, cfg, &mut OsRng, MAX_FRAME)
+        .await
+        .ok()?;
+    Some((est, stream))
+}
+
+/// Echoes every DATA record; answers a client rotation as the reciprocity rule says.
+async fn echo_records(est: &mut Established, stream: &mut TcpStream) {
+    loop {
+        match est.channel.read_frame(stream).await {
+            Ok(FrameResult::Data(d)) => {
+                if est.channel.write_frame(stream, &d).await.is_err() {
+                    return;
+                }
+            }
+            Ok(FrameResult::KeyRotate(_)) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// A server key pair of `alg` on disk; returns the dir, the signing key and the
+/// `server.vk` path.
+fn server_keys(alg: SignatureAlgorithm) -> (tempfile::TempDir, SigningKey, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let (sk, vk) = sig::generate(alg, &mut OsRng);
+    let vk_path = dir.path().join("server.vk");
+    keyfile::save_verifying_key(&vk_path, &vk).unwrap();
+    (dir, sk, vk_path)
+}
+
+fn server_config(
+    suites: &[SuiteId],
+    sk: SigningKey,
+    clients: Option<Vec<VerifyingKey>>,
+) -> Arc<ServerConfig> {
+    Arc::new(ServerConfig::new(suites.to_vec(), sk, clients).unwrap())
+}
+
+fn client_config(
+    bridge_addr: SocketAddr,
+    suites: &[SuiteId],
+    sk_path: Option<&Path>,
+) -> ValidClientConfig {
     ValidClientConfig {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
         bridge_addr,
         server_vk_path: PathBuf::from("./keys/server.vk"),
-        client_sk_path: None,
-        max_frame_size: 65536,
+        client_sk_path: sk_path.map(Path::to_path_buf),
+        suites: suites.to_vec(),
+        max_frame_size: MAX_FRAME,
         log_level: "info".to_string(),
         pool: PoolConfig::default(),
         reconnect: ReconnectConfig::default(),
     }
+}
+
+fn retries(config: &mut ValidClientConfig, max_retries: u32) {
+    config.reconnect = ReconnectConfig {
+        max_retries,
+        base_delay_ms: 10,
+        max_delay_ms: 50,
+    };
 }
 
 fn make_pool(bridge_addr: SocketAddr) -> Arc<ConnectionPool> {
@@ -72,304 +161,791 @@ fn make_pool(bridge_addr: SocketAddr) -> Arc<ConnectionPool> {
     ))
 }
 
-// ── Mock bridge helpers ───────────────────────────────────────────────────────
-
-/// Performs the server-side handshake on `stream` using `sk`, then returns
-/// an `EncryptedChannel` ready for data exchange. With `client_vk` the client
-/// response must be signed by that key.
-async fn server_handshake(
-    stream: &mut TcpStream,
-    sk: &latticeshield_crypto::SigningKey,
-    client_vk: Option<&latticeshield_crypto::VerifyingKey>,
-) -> EncryptedChannel {
-    let mut rng = OsRng;
-
-    let server_hs = ServerHandshake::new(&mut rng);
-
-    let hello_bytes = server_hs
-        .server_hello_signed_bytes(sk, &mut rng)
-        .expect("server_hello_signed_bytes");
-    stream
-        .write_all(&hello_bytes)
-        .await
-        .expect("write server hello");
-
-    let session_key = match client_vk {
-        Some(client_vk) => {
-            let mut buf = [0u8; CLIENT_RESPONSE_SIGNED_LEN];
-            stream
-                .read_exact(&mut buf)
-                .await
-                .expect("read signed response");
-            server_hs
-                .complete_from_wire_signed(&buf, client_vk)
-                .expect("complete_from_wire_signed")
-        }
-        None => {
-            let mut buf = [0u8; CLIENT_RESPONSE_LEN];
-            stream
-                .read_exact(&mut buf)
-                .await
-                .expect("read client response");
-            server_hs
-                .complete_from_wire(&buf)
-                .expect("complete_from_wire")
-        }
-    };
-
-    EncryptedChannel::new(session_key.as_bytes(), ChannelRole::Server, 65536)
+/// Starts `client_session::handle` for one user connection; returns the user's
+/// side of it and the session task.
+async fn start_client(
+    config: ValidClientConfig,
+    handshake: ClientConfig,
+) -> (TcpStream, JoinHandle<anyhow::Result<()>>) {
+    let user_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let user_addr = user_listener.local_addr().unwrap();
+    let user_connect = tokio::spawn(async move { TcpStream::connect(user_addr).await.unwrap() });
+    let (user_server_side, _) = user_listener.accept().await.unwrap();
+    let user = user_connect.await.unwrap();
+    let peer: SocketAddr = "127.0.0.1:11111".parse().unwrap();
+    let pool = make_pool(config.bridge_addr);
+    let task = tokio::spawn(client_session::handle(
+        user_server_side,
+        peer,
+        config,
+        Arc::new(handshake),
+        pool,
+        None,
+    ));
+    (user, task)
 }
 
-/// Writes a v2 ML-DSA-65 server key pair to disk and loads it back the way
-/// the client does at startup: the bridge side gets the v1 signing key through
-/// the adapter, the client side the pinned v1 verifying key.
-fn server_keys_v2() -> (
-    latticeshield_crypto::SigningKey,
-    Arc<latticeshield_crypto::VerifyingKey>,
-    tempfile::TempDir,
-) {
-    let dir = tempfile::tempdir().unwrap();
-    let (sk, vk) = sig::generate(SignatureAlgorithm::MlDsa65, &mut OsRng);
-    keyfile::save_signing_key(&dir.path().join("server.sk"), &sk).unwrap();
-    keyfile::save_verifying_key(&dir.path().join("server.vk"), &vk).unwrap();
-    let (pinned, _) = identity::load_v1_keys(&dir.path().join("server.vk"), None).unwrap();
-    let sk = keyfile::load_signing_key(&dir.path().join("server.sk")).unwrap();
-    (v1_signing_key(&sk).unwrap(), pinned, dir)
+/// The session ended: handle returned Ok and the user side got EOF with no data.
+async fn assert_closed_without_data(mut user: TcpStream, task: JoinHandle<anyhow::Result<()>>) {
+    task.await
+        .unwrap()
+        .expect("handle returns Ok on a session error");
+    let mut rest = Vec::new();
+    user.read_to_end(&mut rest).await.unwrap();
+    assert!(rest.is_empty(), "no data may reach the user: {rest:?}");
+}
+
+async fn round_trip(user: &mut TcpStream, payload: &[u8]) {
+    user.write_all(payload).await.unwrap();
+    let mut response = vec![0u8; payload.len()];
+    user.read_exact(&mut response).await.unwrap();
+    assert_eq!(response, payload);
+}
+
+/// Spawns a trivial TCP echo backend (copies bytes back to sender).
+async fn spawn_echo_backend() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let (mut r, mut w) = tokio::io::split(stream);
+            let _ = tokio::io::copy(&mut r, &mut w).await;
+        }
+    });
+    addr
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
-/// Full round-trip: client connects to mock bridge, handshakes, sends data,
-/// bridge relays to echo backend, data echoes back through the encrypted channel.
+/// Full round-trip with the default suites and an ML-DSA-87 bridge key: the
+/// mock bridge negotiates 0x0002, relays to an echo backend, and the data
+/// comes back through the encrypted channel.
 #[tokio::test]
 async fn full_bridge_client_relay() {
-    let (sk, vk, _dir) = server_keys_v2();
-
-    let echo_addr = spawn_echo_backend().await;
-
-    let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let bridge_addr = bridge_listener.local_addr().unwrap();
-
-    tokio::spawn(async move {
-        let (mut client_stream, _) = bridge_listener.accept().await.unwrap();
-
-        let mut channel = server_handshake(&mut client_stream, &sk, None).await;
-
-        let mut backend = TcpStream::connect(echo_addr).await.unwrap();
-
-        let (mut client_r, mut client_w) = client_stream.split();
-        let (mut backend_r, mut backend_w) = backend.split();
-
-        let plaintext = loop {
-            match channel.read_frame(&mut client_r).await {
-                Ok(FrameResult::Data(data)) => break data,
-                Ok(FrameResult::KeyRotate(nonce)) => channel.rotate_key(&nonce),
-                Err(_) => return,
+    within(async {
+        let (_dir, sk, vk_path) = server_keys(ML87);
+        let server = server_config(&[SuiteId::P384MlKem1024], sk, None);
+        let echo_addr = spawn_echo_backend().await;
+        let (suite_tx, mut suite_rx) = tokio::sync::mpsc::channel(1);
+        let bridge = mock(move |stream| {
+            let (server, suite_tx) = (server.clone(), suite_tx.clone());
+            async move {
+                let Some((mut est, mut stream)) = serve(stream, &server).await else {
+                    return;
+                };
+                suite_tx.send(est.suite.wire_id()).await.unwrap();
+                let Ok(FrameResult::Data(plaintext)) = est.channel.read_frame(&mut stream).await
+                else {
+                    return;
+                };
+                let mut backend = TcpStream::connect(echo_addr).await.unwrap();
+                backend.write_all(&plaintext).await.unwrap();
+                backend.shutdown().await.unwrap();
+                let mut echo = Vec::new();
+                backend.read_to_end(&mut echo).await.unwrap();
+                est.channel.write_frame(&mut stream, &echo).await.unwrap();
             }
-        };
+        })
+        .await;
 
-        backend_w.write_all(&plaintext).await.unwrap();
-        let _ = backend_w.shutdown().await;
-
-        let mut echo_buf = Vec::new();
-        backend_r.read_to_end(&mut echo_buf).await.unwrap();
-
-        if !echo_buf.is_empty() {
-            channel.write_frame(&mut client_w, &echo_buf).await.unwrap();
-        }
-    });
-
-    let user_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let user_addr = user_listener.local_addr().unwrap();
-
-    let user_connect = tokio::spawn(async move { TcpStream::connect(user_addr).await.unwrap() });
-    let (user_server_side, _) = user_listener.accept().await.unwrap();
-    let mut user_client_side = user_connect.await.unwrap();
-
-    let peer: SocketAddr = "127.0.0.1:11111".parse().unwrap();
-    let config = make_client_config(bridge_addr);
-    let pool = make_pool(bridge_addr);
-
-    let handle_task = tokio::spawn(async move {
-        client_session::handle(user_server_side, peer, config, vk, None, pool, None)
-            .await
-            .expect("client_session::handle failed")
-    });
-
-    let payload = b"hello integration test";
-    user_client_side.write_all(payload).await.unwrap();
-
-    let mut response = vec![0u8; payload.len()];
-    user_client_side.read_exact(&mut response).await.unwrap();
-
-    assert_eq!(
-        response.as_slice(),
-        payload as &[u8],
-        "echo response should match sent payload"
-    );
-
-    user_client_side.shutdown().await.unwrap();
-    handle_task.await.unwrap();
+        let suites = [SuiteId::P384MlKem1024];
+        let hs = identity::load_handshake_config(&suites, &vk_path, None).unwrap();
+        let (mut user, task) = start_client(client_config(bridge.addr, &suites, None), hs).await;
+        round_trip(&mut user, b"hello integration test").await;
+        assert_eq!(suite_rx.recv().await, Some(0x0002));
+        user.shutdown().await.unwrap();
+        task.await.unwrap().unwrap();
+    })
+    .await;
 }
 
-/// Same as full_bridge_client_relay, but the mock bridge sends a KEY_ROTATE
-/// frame mid-session. The client must handle it transparently and continue
-/// decrypting subsequent DATA frames with the rotated key.
-///
-/// Design note: uses a single user write → guaranteed single encrypted frame.
-/// Multiple writes can be coalesced by TCP into one read, making multi-frame
-/// counting unreliable without application-level framing on the user side.
+/// `suites = ["x25519-mlkem768"]` with an ML-DSA-65 bridge key negotiates 0x0001.
+#[tokio::test]
+async fn x25519_suite_with_ml_dsa_65_key_connects() {
+    within(async {
+        let (_dir, sk, vk_path) = server_keys(ML65);
+        let server = server_config(&[SuiteId::X25519MlKem768], sk, None);
+        let (suite_tx, mut suite_rx) = tokio::sync::mpsc::channel(1);
+        let bridge = mock(move |stream| {
+            let (server, suite_tx) = (server.clone(), suite_tx.clone());
+            async move {
+                if let Some((mut est, mut stream)) = serve(stream, &server).await {
+                    suite_tx.send(est.suite.wire_id()).await.unwrap();
+                    echo_records(&mut est, &mut stream).await;
+                }
+            }
+        })
+        .await;
+
+        let suites = [SuiteId::X25519MlKem768];
+        let hs = identity::load_handshake_config(&suites, &vk_path, None).unwrap();
+        let (mut user, task) = start_client(client_config(bridge.addr, &suites, None), hs).await;
+        round_trip(&mut user, b"suite one").await;
+        assert_eq!(suite_rx.recv().await, Some(0x0001));
+        user.shutdown().await.unwrap();
+        task.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+/// Traffic flows both ways, including a bridge that speaks first after the
+/// handshake (an upstream greeting).
+#[tokio::test]
+async fn traffic_flows_both_ways() {
+    within(async {
+        let (_dir, sk, vk_path) = server_keys(ML87);
+        let server = server_config(&[SuiteId::P384MlKem1024], sk, None);
+        let bridge = mock(move |stream| {
+            let server = server.clone();
+            async move {
+                if let Some((mut est, mut stream)) = serve(stream, &server).await {
+                    est.channel
+                        .write_frame(&mut stream, b"greeting")
+                        .await
+                        .unwrap();
+                    echo_records(&mut est, &mut stream).await;
+                }
+            }
+        })
+        .await;
+
+        let suites = [SuiteId::P384MlKem1024];
+        let hs = identity::load_handshake_config(&suites, &vk_path, None).unwrap();
+        let (mut user, task) = start_client(client_config(bridge.addr, &suites, None), hs).await;
+        let mut greeting = [0u8; 8];
+        user.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(&greeting, b"greeting");
+        for i in 0..20u8 {
+            round_trip(&mut user, &[i; 1000]).await;
+        }
+        user.shutdown().await.unwrap();
+        task.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+/// The bridge rotates its direction mid-session: the client follows, answers
+/// with its own rotation (reciprocity rule), and traffic keeps flowing both
+/// ways. The client does not start rotations on its own.
 #[tokio::test]
 async fn key_rotate_survives_relay() {
-    let (sk, vk, _dir) = server_keys_v2();
-
-    let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let bridge_addr = bridge_listener.local_addr().unwrap();
-
-    tokio::spawn(async move {
-        let (mut client_stream, _) = bridge_listener.accept().await.unwrap();
-
-        let mut channel = server_handshake(&mut client_stream, &sk, None).await;
-
-        let (mut client_r, mut client_w) = client_stream.split();
-
-        let mut rotation_nonce = [0u8; 32];
-        OsRng.fill_bytes(&mut rotation_nonce);
-
-        // Phase 1: receive ONE DATA frame (old key).
-        // Using a single frame avoids TCP coalescing ambiguity — the relay
-        // sends exactly one write_frame per user read(), and the user writes
-        // only once before blocking on read_exact.
-        let data = loop {
-            match channel.read_frame(&mut client_r).await {
-                Ok(FrameResult::Data(d)) => break d,
-                Ok(FrameResult::KeyRotate(n)) => channel.rotate_key(&n),
-                Err(_) => return,
+    within(async {
+        let (_dir, sk, vk_path) = server_keys(ML87);
+        let server = server_config(&[SuiteId::P384MlKem1024], sk, None);
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::channel(4);
+        let bridge = mock(move |stream| {
+            let (server, seen_tx) = (server.clone(), seen_tx.clone());
+            async move {
+                let Some((mut est, mut stream)) = serve(stream, &server).await else {
+                    return;
+                };
+                let mut salt = [0u8; 32];
+                for _ in 0..3 {
+                    // One DATA record from the client, then rotate and echo it.
+                    let data = loop {
+                        match est.channel.read_frame(&mut stream).await {
+                            Ok(FrameResult::Data(d)) => break d,
+                            Ok(FrameResult::KeyRotate(_)) => {
+                                seen_tx.send("client rotated").await.unwrap();
+                            }
+                            Err(_) => return,
+                        }
+                    };
+                    OsRng.fill_bytes(&mut salt);
+                    est.channel
+                        .send_key_rotate(&mut stream, &salt)
+                        .await
+                        .unwrap();
+                    est.channel.write_frame(&mut stream, &data).await.unwrap();
+                }
+                echo_records(&mut est, &mut stream).await;
             }
-        };
+        })
+        .await;
 
-        // Phase 2: KEY_ROTATE first, then echo with new key.
-        // Frames are serialized in the TCP stream — relay processes
-        // KeyRotate before the Data echo, fully deterministic.
-        channel
-            .send_key_rotate(&mut client_w, &rotation_nonce)
-            .await
-            .unwrap();
-        channel.rotate_key(&rotation_nonce);
-        channel.write_frame(&mut client_w, &data).await.unwrap();
-    });
-
-    let user_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let user_addr = user_listener.local_addr().unwrap();
-
-    let user_connect = tokio::spawn(async move { TcpStream::connect(user_addr).await.unwrap() });
-    let (user_server_side, _) = user_listener.accept().await.unwrap();
-    let mut user_client_side = user_connect.await.unwrap();
-
-    let peer: SocketAddr = "127.0.0.1:22222".parse().unwrap();
-    let config = make_client_config(bridge_addr);
-    let pool = make_pool(bridge_addr);
-
-    let handle_task = tokio::spawn(async move {
-        client_session::handle(user_server_side, peer, config, vk, None, pool, None)
-            .await
-            .expect("client_session::handle failed")
-    });
-
-    let payload = b"key-rotate-test-payload";
-
-    user_client_side.write_all(payload).await.unwrap();
-
-    // KEY_ROTATE is transparent to the user side — client_session handles it.
-    let mut response = vec![0u8; payload.len()];
-    user_client_side.read_exact(&mut response).await.unwrap();
-
-    user_client_side.shutdown().await.unwrap();
-    handle_task.await.unwrap();
-
-    assert_eq!(
-        response.as_slice(),
-        payload as &[u8],
-        "payload must echo back correctly after KEY_ROTATE"
-    );
+        let suites = [SuiteId::P384MlKem1024];
+        let hs = identity::load_handshake_config(&suites, &vk_path, None).unwrap();
+        let (mut user, task) = start_client(client_config(bridge.addr, &suites, None), hs).await;
+        for i in 0..4u8 {
+            round_trip(&mut user, format!("after rotation {i}").as_bytes()).await;
+        }
+        // Each of the first three rotations was answered before the next record.
+        for _ in 0..2 {
+            assert_eq!(seen_rx.recv().await, Some("client rotated"));
+        }
+        user.shutdown().await.unwrap();
+        task.await.unwrap().unwrap();
+    })
+    .await;
 }
 
-/// Mutual authentication: the v2 ML-DSA-65 client key reaches the v1
-/// handshake through the adapter and the mock bridge accepts its signature.
+/// Client authentication: the bridge accepts the configured client key.
 #[tokio::test]
 async fn relay_with_v2_client_authentication() {
-    let (sk, vk, dir) = server_keys_v2();
-    ClientIdentity::generate_and_save(dir.path(), SignatureAlgorithm::MlDsa65).unwrap();
-    let (_, client) = identity::load_v1_keys(
-        &dir.path().join("server.vk"),
-        Some(&dir.path().join("client.sk")),
-    )
-    .unwrap();
-    let client = client.expect("client identity");
-    let client_vk = latticeshield_crypto::v1_verifying_key(&client.verifying_key).unwrap();
+    within(async {
+        let (dir, sk, vk_path) = server_keys(ML87);
+        ClientIdentity::generate_and_save(dir.path(), ML87).unwrap();
+        let sk_path = dir.path().join("client.sk");
+        let client_vk = ClientIdentity::load(&sk_path).unwrap().verifying_key;
+        let server = server_config(&[SuiteId::P384MlKem1024], sk, Some(vec![client_vk]));
+        let (fp_tx, mut fp_rx) = tokio::sync::mpsc::channel(1);
+        let bridge = mock(move |stream| {
+            let (server, fp_tx) = (server.clone(), fp_tx.clone());
+            async move {
+                if let Some((mut est, mut stream)) = serve(stream, &server).await {
+                    fp_tx.send(est.peer_fingerprint.clone()).await.unwrap();
+                    echo_records(&mut est, &mut stream).await;
+                }
+            }
+        })
+        .await;
 
-    let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let bridge_addr = bridge_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let (mut client_stream, _) = bridge_listener.accept().await.unwrap();
-        let mut channel = server_handshake(&mut client_stream, &sk, Some(&client_vk)).await;
-        let (mut r, mut w) = client_stream.split();
-        if let Ok(FrameResult::Data(d)) = channel.read_frame(&mut r).await {
-            channel.write_frame(&mut w, &d).await.unwrap();
-        }
-    });
-
-    let user_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let user_addr = user_listener.local_addr().unwrap();
-    let user_connect = tokio::spawn(async move { TcpStream::connect(user_addr).await.unwrap() });
-    let (user_server_side, _) = user_listener.accept().await.unwrap();
-    let mut user = user_connect.await.unwrap();
-
-    let peer: SocketAddr = "127.0.0.1:33333".parse().unwrap();
-    let config = make_client_config(bridge_addr);
-    let pool = make_pool(bridge_addr);
-    let handle_task = tokio::spawn(async move {
-        client_session::handle(user_server_side, peer, config, vk, Some(client), pool, None)
-            .await
-            .expect("client_session::handle failed")
-    });
-
-    user.write_all(b"mutual-auth").await.unwrap();
-    let mut response = [0u8; 11];
-    user.read_exact(&mut response).await.unwrap();
-    assert_eq!(&response, b"mutual-auth");
-    user.shutdown().await.unwrap();
-    handle_task.await.unwrap();
+        let suites = [SuiteId::P384MlKem1024];
+        let hs = identity::load_handshake_config(&suites, &vk_path, Some(&sk_path)).unwrap();
+        let config = client_config(bridge.addr, &suites, Some(&sk_path));
+        let (mut user, task) = start_client(config, hs).await;
+        round_trip(&mut user, b"mutual-auth").await;
+        let fp = fp_rx.recv().await.unwrap().expect("client fingerprint");
+        assert_eq!(fp.len(), 96);
+        user.shutdown().await.unwrap();
+        task.await.unwrap().unwrap();
+    })
+    .await;
 }
 
-/// Startup with an ML-DSA-87 pinned key or client key fails with the
-/// adapter's protocol v1 message, and no connection reaches the bridge.
+/// The bridge does not accept this client's key: the client reports an
+/// authentication failure (the bridge's error frame) and does not retry.
 #[tokio::test]
-async fn ml_dsa_87_keys_fail_before_connecting() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_, vk87) = sig::generate(SignatureAlgorithm::MlDsa87, &mut OsRng);
-    let (_, vk65) = sig::generate(SignatureAlgorithm::MlDsa65, &mut OsRng);
-    let vk87_path = dir.path().join("server87.vk");
-    let vk65_path = dir.path().join("server.vk");
-    keyfile::save_verifying_key(&vk87_path, &vk87).unwrap();
-    keyfile::save_verifying_key(&vk65_path, &vk65).unwrap();
-    let client_dir = dir.path().join("c87");
-    ClientIdentity::generate_and_save(&client_dir, SignatureAlgorithm::MlDsa87).unwrap();
+async fn rejected_client_key_is_not_retried() {
+    within(async {
+        let (dir, sk, vk_path) = server_keys(ML87);
+        ClientIdentity::generate_and_save(dir.path(), ML87).unwrap();
+        let (_, other_client) = sig::generate(ML87, &mut OsRng);
+        let server = server_config(&[SuiteId::P384MlKem1024], sk, Some(vec![other_client]));
+        let bridge = mock(move |stream| {
+            let server = server.clone();
+            async move {
+                let _ = serve(stream, &server).await;
+            }
+        })
+        .await;
 
-    let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let msg = latticeshield_crypto::V1KeyError::NeedsMlDsa65.to_string();
-
-    let err = identity::load_v1_keys(&vk87_path, None).err().unwrap();
-    assert!(format!("{err:#}").contains(&msg), "{err:#}");
-    let err = identity::load_v1_keys(&vk65_path, Some(&client_dir.join("client.sk")))
-        .err()
-        .unwrap();
-    assert!(format!("{err:#}").contains(&msg), "{err:#}");
-
-    let accepted = tokio::time::timeout(
-        std::time::Duration::from_millis(200),
-        bridge_listener.accept(),
-    )
+        let suites = [SuiteId::P384MlKem1024];
+        let sk_path = dir.path().join("client.sk");
+        let hs = identity::load_handshake_config(&suites, &vk_path, Some(&sk_path)).unwrap();
+        let mut config = client_config(bridge.addr, &suites, Some(&sk_path));
+        retries(&mut config, 3);
+        let (user, task) = start_client(config, hs).await;
+        assert_closed_without_data(user, task).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            bridge.connections(),
+            1,
+            "authentication failures never retry"
+        );
+    })
     .await;
-    assert!(accepted.is_err(), "no connection may reach the bridge");
+}
+
+/// A wrong pinned key: the bridge's signature is rejected locally, an
+/// authentication error that is not retried.
+#[tokio::test]
+async fn wrong_pinned_key_is_an_auth_error_not_retried() {
+    within(async {
+        let (_dir, _pinned_sk, vk_path) = server_keys(ML87);
+        let (other_sk, _) = sig::generate(ML87, &mut OsRng);
+        let server = server_config(&[SuiteId::P384MlKem1024], other_sk, None);
+        let bridge = mock(move |stream| {
+            let server = server.clone();
+            async move {
+                let _ = serve(stream, &server).await;
+            }
+        })
+        .await;
+
+        let suites = [SuiteId::P384MlKem1024];
+        let hs = identity::load_handshake_config(&suites, &vk_path, None).unwrap();
+        let mut config = client_config(bridge.addr, &suites, None);
+        retries(&mut config, 3);
+        let (user, task) = start_client(config, hs).await;
+        assert_closed_without_data(user, task).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            bridge.connections(),
+            1,
+            "authentication failures never retry"
+        );
+    })
+    .await;
+}
+
+/// A bridge that accepts none of the offered suites answers with the error
+/// frame "no acceptable suite": a clear error, not retried.
+#[tokio::test]
+async fn no_acceptable_suite_is_not_retried() {
+    within(async {
+        let (_dir, _sk, vk_path) = server_keys(ML87);
+        let (sk65, _) = sig::generate(ML65, &mut OsRng);
+        let server = server_config(&[SuiteId::X25519MlKem768], sk65, None);
+        let bridge = mock(move |stream| {
+            let server = server.clone();
+            async move {
+                let _ = serve(stream, &server).await;
+            }
+        })
+        .await;
+
+        let suites = [SuiteId::P384MlKem1024];
+        let hs = identity::load_handshake_config(&suites, &vk_path, None).unwrap();
+        let mut config = client_config(bridge.addr, &suites, None);
+        retries(&mut config, 3);
+        let (user, task) = start_client(config, hs).await;
+        assert_closed_without_data(user, task).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(bridge.connections(), 1, "negotiation failures never retry");
+    })
+    .await;
+}
+
+/// Garbage instead of a ServerHello is a transport error, retried as today.
+#[tokio::test]
+async fn garbage_server_hello_is_a_retried_transport_error() {
+    within(async {
+        let (_dir, _sk, vk_path) = server_keys(ML87);
+        let bridge = mock(|mut stream| async move {
+            let _ = transport::read_handshake_frame(&mut stream).await;
+            let _ = stream.write_all(&[0xAB; 64]).await;
+            let _ = stream.flush().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        })
+        .await;
+
+        let suites = [SuiteId::P384MlKem1024];
+        let hs = identity::load_handshake_config(&suites, &vk_path, None).unwrap();
+        let mut config = client_config(bridge.addr, &suites, None);
+        retries(&mut config, 2);
+        let (user, task) = start_client(config, hs).await;
+        assert_closed_without_data(user, task).await;
+        assert_eq!(bridge.connections(), 3, "one attempt plus two retries");
+    })
+    .await;
+}
+
+/// A bridge that closes mid-handshake (half a ServerHello header) is a
+/// transport error, retried as today.
+#[tokio::test]
+async fn close_mid_handshake_is_a_retried_transport_error() {
+    within(async {
+        let (_dir, _sk, vk_path) = server_keys(ML87);
+        let bridge = mock(|mut stream| async move {
+            let _ = transport::read_handshake_frame(&mut stream).await;
+            let _ = stream.write_all(&[0x02, 0x00, 0x00]).await;
+        })
+        .await;
+
+        let suites = [SuiteId::P384MlKem1024];
+        let hs = identity::load_handshake_config(&suites, &vk_path, None).unwrap();
+        let mut config = client_config(bridge.addr, &suites, None);
+        retries(&mut config, 2);
+        let (user, task) = start_client(config, hs).await;
+        assert_closed_without_data(user, task).await;
+        assert_eq!(bridge.connections(), 3, "one attempt plus two retries");
+    })
+    .await;
+}
+
+/// A bridge that stalls after M1 is cut off by the handshake timeout, a
+/// transport error (no retries configured, so the session ends).
+#[tokio::test]
+async fn stalled_handshake_times_out() {
+    within(async {
+        let (_dir, _sk, vk_path) = server_keys(ML87);
+        let bridge = mock(|mut stream| async move {
+            let _ = transport::read_handshake_frame(&mut stream).await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        })
+        .await;
+
+        let suites = [SuiteId::P384MlKem1024];
+        let hs = identity::load_handshake_config(&suites, &vk_path, None).unwrap();
+        let started = Instant::now();
+        let (user, task) = start_client(client_config(bridge.addr, &suites, None), hs).await;
+        assert_closed_without_data(user, task).await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= HANDSHAKE_TIMEOUT && elapsed < HANDSHAKE_TIMEOUT + Duration::from_secs(5),
+            "{elapsed:?}"
+        );
+        assert_eq!(bridge.connections(), 1);
+    })
+    .await;
+}
+
+/// Seals two records, then sends them per `order` (indices into the pair):
+/// `[1]` drops the first, `[1, 0]` reorders them.
+async fn tampered_records_close_the_session(order: &'static [usize]) {
+    let (_dir, sk, vk_path) = server_keys(ML87);
+    let server = server_config(&[SuiteId::P384MlKem1024], sk, None);
+    let bridge = mock(move |stream| {
+        let server = server.clone();
+        async move {
+            let Some((mut est, mut stream)) = serve(stream, &server).await else {
+                return;
+            };
+            let mut records = [Vec::new(), Vec::new()];
+            for (i, r) in records.iter_mut().enumerate() {
+                est.channel
+                    .write_frame(r, format!("record {i}").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            for &i in order {
+                stream.write_all(&records[i]).await.unwrap();
+            }
+            // Keep the connection open: only the client may end the session.
+            let mut sink = Vec::new();
+            let _ = stream.read_to_end(&mut sink).await;
+        }
+    })
+    .await;
+
+    let suites = [SuiteId::P384MlKem1024];
+    let hs = identity::load_handshake_config(&suites, &vk_path, None).unwrap();
+    let (user, task) = start_client(client_config(bridge.addr, &suites, None), hs).await;
+    assert_closed_without_data(user, task).await;
+    assert_eq!(bridge.connections(), 1);
+}
+
+#[tokio::test]
+async fn dropped_record_closes_the_session() {
+    within(tampered_records_close_the_session(&[1])).await;
+}
+
+#[tokio::test]
+async fn reordered_records_close_the_session() {
+    within(tampered_records_close_the_session(&[1, 0])).await;
+}
+
+// ── Bulk traffic, flow control and the first bytes after the handshake ──────
+
+const BULK: usize = 5 * 1024 * 1024;
+
+fn bulk_payload() -> Vec<u8> {
+    let mut data = vec![0u8; BULK];
+    OsRng.fill_bytes(&mut data);
+    data
+}
+
+/// Echoes every DATA record like `echo_records`; with `rotate_every`, the mock
+/// also rotates its direction before every `rotate_every`-th echo.
+async fn echo_rotating(est: &mut Established, stream: &mut TcpStream, rotate_every: usize) {
+    let mut salt = [0u8; 32];
+    let mut n = 0usize;
+    loop {
+        match est.channel.read_frame(stream).await {
+            Ok(FrameResult::Data(d)) => {
+                n += 1;
+                if rotate_every > 0 && n.is_multiple_of(rotate_every) {
+                    OsRng.fill_bytes(&mut salt);
+                    if est.channel.send_key_rotate(stream, &salt).await.is_err() {
+                        return;
+                    }
+                }
+                if est.channel.write_frame(stream, &d).await.is_err() {
+                    return;
+                }
+            }
+            Ok(FrameResult::KeyRotate(_)) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// Echo that keeps reading while its own writes are blocked: records are
+/// decrypted from buffered bytes and echoed by a separate writer task.
+async fn echo_decoupled(est: Established, stream: TcpStream) {
+    use latticeshield_crypto::channel::complete_frame_len;
+    let channel = Arc::new(tokio::sync::Mutex::new(est.channel));
+    let (mut r, mut w) = stream.into_split();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let writer_channel = channel.clone();
+    let writer = tokio::spawn(async move {
+        while let Some(d) = rx.recv().await {
+            let mut sealed = Vec::new();
+            writer_channel
+                .lock()
+                .await
+                .write_frame(&mut sealed, &d)
+                .await
+                .unwrap();
+            if w.write_all(&sealed).await.is_err() {
+                return;
+            }
+        }
+    });
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    'outer: loop {
+        match r.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+        while let Ok(Some(n)) = complete_frame_len(&buf, MAX_FRAME) {
+            let res = channel.lock().await.read_frame(&mut &buf[..n]).await;
+            buf.drain(..n);
+            match res {
+                Ok(FrameResult::Data(d)) => tx.send(d).unwrap(),
+                Ok(FrameResult::KeyRotate(_)) => {}
+                Err(_) => break 'outer,
+            }
+        }
+    }
+    drop(tx);
+    let _ = writer.await;
+}
+
+async fn bulk_echo(suite: SuiteId, alg: SignatureAlgorithm, decoupled: bool, rotate_every: usize) {
+    let (_dir, sk, vk_path) = server_keys(alg);
+    let server = server_config(&[suite], sk, None);
+    let bridge = mock(move |stream| {
+        let server = server.clone();
+        async move {
+            if let Some((mut est, mut stream)) = serve(stream, &server).await {
+                if decoupled {
+                    echo_decoupled(est, stream).await;
+                } else {
+                    echo_rotating(&mut est, &mut stream, rotate_every).await;
+                }
+            }
+        }
+    })
+    .await;
+
+    let hs = identity::load_handshake_config(&[suite], &vk_path, None).unwrap();
+    let (user, task) = start_client(client_config(bridge.addr, &[suite], None), hs).await;
+    let data = bulk_payload();
+    let (mut ur, mut uw) = user.into_split();
+    let echoed = if decoupled {
+        // The user writes everything before it reads a single byte.
+        uw.write_all(&data).await.unwrap();
+        uw.shutdown().await.unwrap();
+        let mut echoed = Vec::new();
+        ur.read_to_end(&mut echoed).await.unwrap();
+        echoed
+    } else {
+        let sent = data.clone();
+        let writer = tokio::spawn(async move {
+            uw.write_all(&sent).await.unwrap();
+            uw.shutdown().await.unwrap();
+        });
+        let mut echoed = Vec::new();
+        ur.read_to_end(&mut echoed).await.unwrap();
+        writer.await.unwrap();
+        echoed
+    };
+    assert_eq!(echoed.len(), data.len());
+    assert!(echoed == data, "echoed bytes differ");
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn bulk_two_way_echo_p384() {
+    within(bulk_echo(SuiteId::P384MlKem1024, ML87, false, 0)).await;
+}
+
+#[tokio::test]
+async fn bulk_two_way_echo_x25519() {
+    within(bulk_echo(SuiteId::X25519MlKem768, ML65, false, 0)).await;
+}
+
+#[tokio::test]
+async fn bulk_echo_user_reads_after_writing_p384() {
+    within(bulk_echo(SuiteId::P384MlKem1024, ML87, true, 0)).await;
+}
+
+#[tokio::test]
+async fn bulk_echo_user_reads_after_writing_x25519() {
+    within(bulk_echo(SuiteId::X25519MlKem768, ML65, true, 0)).await;
+}
+
+#[tokio::test]
+async fn bulk_echo_with_bridge_rotations_p384() {
+    within(bulk_echo(SuiteId::P384MlKem1024, ML87, false, 50)).await;
+}
+
+#[tokio::test]
+async fn bulk_echo_with_bridge_rotations_x25519() {
+    within(bulk_echo(SuiteId::X25519MlKem768, ML65, false, 50)).await;
+}
+
+/// A user that stops reading does not stop the client from answering a
+/// rotation the bridge starts after more data than the user socket holds.
+#[tokio::test]
+async fn rotation_is_answered_while_the_user_does_not_read() {
+    within(async {
+        let (_dir, sk, vk_path) = server_keys(ML87);
+        let server = server_config(&[SuiteId::P384MlKem1024], sk, None);
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::channel(1);
+        let bridge = mock(move |stream| {
+            let (server, seen_tx) = (server.clone(), seen_tx.clone());
+            async move {
+                let Some((mut est, mut stream)) = serve(stream, &server).await else {
+                    return;
+                };
+                for _ in 0..3 {
+                    est.channel
+                        .write_frame(&mut stream, &[7u8; 16 * 1024])
+                        .await
+                        .unwrap();
+                }
+                let mut salt = [0u8; 32];
+                OsRng.fill_bytes(&mut salt);
+                est.channel
+                    .send_key_rotate(&mut stream, &salt)
+                    .await
+                    .unwrap();
+                if let Ok(FrameResult::KeyRotate(_)) = est.channel.read_frame(&mut stream).await {
+                    seen_tx.send(()).await.unwrap();
+                }
+                let mut sink = Vec::new();
+                let _ = stream.read_to_end(&mut sink).await;
+            }
+        })
+        .await;
+
+        // Small user socket buffers: 48 KB cannot all sit in the kernel.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_send_buffer_size(4096).unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let user_listener = socket.listen(1).unwrap();
+        let user_addr = user_listener.local_addr().unwrap();
+        let user_socket = tokio::net::TcpSocket::new_v4().unwrap();
+        user_socket.set_recv_buffer_size(4096).unwrap();
+        let user_connect = tokio::spawn(user_socket.connect(user_addr));
+        let (user_server_side, _) = user_listener.accept().await.unwrap();
+        let mut user = user_connect.await.unwrap().unwrap();
+
+        let suites = [SuiteId::P384MlKem1024];
+        let hs = identity::load_handshake_config(&suites, &vk_path, None).unwrap();
+        let config = client_config(bridge.addr, &suites, None);
+        let pool = make_pool(config.bridge_addr);
+        let peer: SocketAddr = "127.0.0.1:11111".parse().unwrap();
+        let task = tokio::spawn(client_session::handle(
+            user_server_side,
+            peer,
+            config,
+            Arc::new(hs),
+            pool,
+            None,
+        ));
+        tokio::time::timeout(Duration::from_secs(5), seen_rx.recv())
+            .await
+            .expect("the client answered the rotation while the user was not reading")
+            .unwrap();
+        let mut got = vec![0u8; 3 * 16 * 1024];
+        user.read_exact(&mut got).await.unwrap();
+        assert!(got.iter().all(|&b| b == 7));
+        user.shutdown().await.unwrap();
+        drop(user);
+        task.abort();
+    })
+    .await;
+}
+
+/// Log lines written while `f` runs on this thread.
+async fn capture_logs<T>(f: impl Future<Output = T>) -> (T, String) {
+    #[derive(Clone, Default)]
+    struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let sink = Sink::default();
+    let writer = sink.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    let out = f.await;
+    drop(guard);
+    let logs = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    (out, logs)
+}
+
+/// With client authentication, a bridge that completes the handshake and then
+/// closes without a record (its backend is down) is a transport error: retried,
+/// and no log line blames the client key.
+#[tokio::test]
+async fn close_before_first_record_is_a_retried_transport_error() {
+    within(async {
+        let (dir, sk, vk_path) = server_keys(ML87);
+        ClientIdentity::generate_and_save(dir.path(), ML87).unwrap();
+        let sk_path = dir.path().join("client.sk");
+        let client_vk = ClientIdentity::load(&sk_path).unwrap().verifying_key;
+        let server = server_config(&[SuiteId::P384MlKem1024], sk, Some(vec![client_vk]));
+        let bridge = mock(move |stream| {
+            let server = server.clone();
+            async move {
+                drop(serve(stream, &server).await);
+            }
+        })
+        .await;
+
+        let suites = [SuiteId::P384MlKem1024];
+        let hs = identity::load_handshake_config(&suites, &vk_path, Some(&sk_path)).unwrap();
+        let mut config = client_config(bridge.addr, &suites, Some(&sk_path));
+        retries(&mut config, 2);
+        let ((), logs) = capture_logs(async {
+            let (user, task) = start_client(config, hs).await;
+            assert_closed_without_data(user, task).await;
+        })
+        .await;
+        assert_eq!(bridge.connections(), 3, "one attempt plus two retries");
+        assert!(logs.contains("before its first record"), "{logs}");
+        for line in logs.lines() {
+            assert!(!line.to_lowercase().contains("key"), "{line}");
+        }
+    })
+    .await;
+}
+
+/// Garbage after the handshake is a protocol error: the session ends, no retry.
+#[tokio::test]
+async fn garbage_after_handshake_is_a_protocol_error() {
+    within(async {
+        let (_dir, sk, vk_path) = server_keys(ML87);
+        let server = server_config(&[SuiteId::P384MlKem1024], sk, None);
+        let bridge = mock(move |stream| {
+            let server = server.clone();
+            async move {
+                if let Some((_est, mut stream)) = serve(stream, &server).await {
+                    let _ = stream.write_all(&[0xAB; 64]).await;
+                    let mut sink = Vec::new();
+                    let _ = stream.read_to_end(&mut sink).await;
+                }
+            }
+        })
+        .await;
+
+        let suites = [SuiteId::P384MlKem1024];
+        let hs = identity::load_handshake_config(&suites, &vk_path, None).unwrap();
+        let mut config = client_config(bridge.addr, &suites, None);
+        retries(&mut config, 3);
+        let ((), logs) = capture_logs(async {
+            let (user, task) = start_client(config, hs).await;
+            assert_closed_without_data(user, task).await;
+        })
+        .await;
+        assert_eq!(bridge.connections(), 1, "protocol errors never retry");
+        assert!(logs.contains("protocol error"), "{logs}");
+    })
+    .await;
 }

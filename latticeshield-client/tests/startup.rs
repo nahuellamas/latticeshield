@@ -85,9 +85,9 @@ fn raw_1952_byte_pinned_key_exits_with_fetch_again_and_no_connection() {
 fn verifying_key_as_client_sk_exits_with_wrong_kind_and_no_connection() {
     let dir = tempfile::tempdir().unwrap();
     let vk = dir.path().join("server.vk");
-    let (_, server_vk) = sig::generate(SignatureAlgorithm::MlDsa65, &mut rand::rngs::OsRng);
+    let (_, server_vk) = sig::generate(SignatureAlgorithm::MlDsa87, &mut rand::rngs::OsRng);
     keyfile::save_verifying_key(&vk, &server_vk).unwrap();
-    ClientIdentity::generate_and_save(dir.path(), SignatureAlgorithm::MlDsa65).unwrap();
+    ClientIdentity::generate_and_save(dir.path(), SignatureAlgorithm::MlDsa87).unwrap();
     let client_vk = dir.path().join("client.vk");
     let (code, stderr, accepted) = run_client(dir.path(), &vk, Some(&client_vk));
     assert_eq!(code, 1, "{stderr}");
@@ -99,5 +99,24 @@ fn verifying_key_as_client_sk_exits_with_wrong_kind_and_no_connection() {
         "{stderr}"
     );
     assert!(!stderr.contains("chmod"), "{stderr}");
+    assert_eq!(accepted, 0);
+}
+
+#[test]
+fn pinned_key_of_no_configured_suite_exits_with_message_and_no_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let vk = dir.path().join("server.vk");
+    let (_, server_vk) = sig::generate(SignatureAlgorithm::MlDsa65, &mut rand::rngs::OsRng);
+    keyfile::save_verifying_key(&vk, &server_vk).unwrap();
+    // Default [client].suites = ["p384-mlkem1024"] needs an ML-DSA-87 key.
+    let (code, stderr, accepted) = run_client(dir.path(), &vk, None);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "[client].suites = [\"p384-mlkem1024\"] cannot use the pinned bridge key {} (ML-DSA-65); add [\"x25519-mlkem768\"] to [client].suites, or pin a bridge key of the suites' algorithm",
+            vk.display()
+        )),
+        "{stderr}"
+    );
     assert_eq!(accepted, 0);
 }
