@@ -240,24 +240,26 @@ async fn reconnect_exhausted() {
 
 /// Verifies that every reconnect attempt uses fresh PQC ephemerals (REQ-1).
 ///
-/// A RecordingBridge mock captures the raw ClientResponse bytes from two
-/// consecutive connections. The ML-KEM ciphertext (the bulk of CLIENT_RESPONSE)
-/// must differ because OsRng draws fresh ephemerals on each `client_respond()`.
+/// A RecordingBridge mock runs the v2 server handshake
+/// (`transport::server_handshake`) on two consecutive connections and records
+/// every byte it read from the client (ClientHello with the client's ECDH and
+/// ML-KEM key shares, then the key confirmation record). The recordings must
+/// differ because OsRng draws fresh ephemerals on every handshake.
 #[tokio::test]
 async fn reconnect_pqc_invariant() {
     use latticeshield_client::config::ReconnectConfig;
-    use latticeshield_crypto::{ServerHandshake, CLIENT_RESPONSE_LEN};
+    use latticeshield_crypto::transport::server_handshake;
     use rand_core::OsRng;
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
 
-    // ── 1. Server keypair as v2 key files, v1 key through the adapter ────────
+    // ── 1. Server keypair as v2 key files, loaded like a deployment ──────────
     let key_dir = common::pqc_stack::TempKeyDir::new().unwrap();
-    let (identity, vk_for_client) = common::pqc_stack::write_and_load_keys(key_dir.path()).unwrap();
-    let signing_key = Arc::new(identity.v1_signing_key().expect("ML-DSA-65 v1 adapter"));
+    let (server_config, client_handshake) =
+        common::pqc_stack::write_and_load_keys(key_dir.path()).unwrap();
 
     // ── 2. RecordingBridge mock ──────────────────────────────────────────────
-    // Accepts exactly 2 connections; records CLIENT_RESPONSE bytes from each.
+    // Accepts exactly 2 connections; records the client's handshake bytes from each.
     let recorded: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded_clone = Arc::clone(&recorded);
     let (bridge_done_tx, mut bridge_done_rx) = mpsc::channel::<()>(1);
@@ -265,40 +267,34 @@ async fn reconnect_pqc_invariant() {
     let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bridge_addr = bridge_listener.local_addr().unwrap();
 
-    let sk_for_mock = Arc::clone(&signing_key);
     tokio::spawn(async move {
         let mut connections = 0usize;
         while connections < 2 {
-            let Ok((mut stream, _)) = bridge_listener.accept().await else {
+            let Ok((stream, _)) = bridge_listener.accept().await else {
                 break;
             };
             connections += 1;
 
-            // Fresh ServerHandshake per connection (guarantees fresh server ephemerals too)
-            let server = ServerHandshake::new(&mut OsRng);
-
-            // Send SERVER_HELLO_SIGNED
-            let hello_bytes = server
-                .server_hello_signed_bytes(&sk_for_mock, &mut OsRng)
-                .expect("server hello signing");
-            if stream.write_all(&hello_bytes).await.is_err() {
-                break;
-            }
-
-            // Read CLIENT_RESPONSE
-            let mut cr_buf = [0u8; CLIENT_RESPONSE_LEN];
-            if stream.read_exact(&mut cr_buf).await.is_err() {
+            // Fresh server handshake per connection (fresh server ephemerals too)
+            let mut recording = RecordingStream {
+                inner: stream,
+                read: Vec::new(),
+            };
+            if server_handshake(&mut recording, &server_config, &mut OsRng, 65536)
+                .await
+                .is_err()
+            {
                 break;
             }
 
             // Record it
             {
                 let mut r = recorded_clone.lock().unwrap_or_else(|e| e.into_inner());
-                r.push(cr_buf.to_vec());
+                r.push(recording.read);
             }
 
             // Drop stream — triggers BridgeError on client side, causing reconnect
-            drop(stream);
+            drop(recording.inner);
         }
         let _ = bridge_done_tx.send(()).await;
     });
@@ -321,8 +317,9 @@ async fn reconnect_pqc_invariant() {
     let client_config = latticeshield_client::config::ValidClientConfig {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
         bridge_addr,
-        server_vk_path: std::path::PathBuf::from("/dev/null"),
+        server_vk_path: key_dir.path().join("server.vk"),
         client_sk_path: None,
+        suites: latticeshield_crypto::suite::DEFAULT_ALLOWED_SUITES.to_vec(),
         max_frame_size: 65536,
         log_level: "error".to_string(),
         pool: latticeshield_client::config::PoolConfig {
@@ -354,8 +351,7 @@ async fn reconnect_pqc_invariant() {
         user_server_side,
         peer,
         client_config,
-        vk_for_client,
-        None,
+        client_handshake,
         client_pool,
         Some(reconnect_tx_arc),
     )
@@ -369,20 +365,68 @@ async fn reconnect_pqc_invariant() {
     // Drain reconnect events (don't care about the exact events here)
     while reconnect_rx.try_recv().is_ok() {}
 
-    // ── 4. Assert CLIENT_RESPONSE payloads differ ────────────────────────────
+    // ── 4. Assert the client's handshake bytes differ ────────────────────────
     let payloads = recorded.lock().unwrap_or_else(|e| e.into_inner()).clone();
     assert_eq!(
         payloads.len(),
         2,
-        "mock bridge should have recorded exactly 2 ClientResponse payloads, got {}",
+        "mock bridge should have completed and recorded exactly 2 handshakes, got {}",
         payloads.len()
+    );
+    assert!(
+        payloads.iter().all(|p| !p.is_empty()),
+        "every recorded handshake must contain the client's bytes"
     );
 
     assert_ne!(
         payloads[0], payloads[1],
-        "ClientResponse payloads must differ across reconnects — \
+        "client handshake bytes must differ across reconnects — \
          same bytes would indicate key reuse (REQ-1 violation)"
     );
+}
+
+/// Stream that keeps a copy of every byte read through it.
+struct RecordingStream {
+    inner: tokio::net::TcpStream,
+    read: Vec<u8>,
+}
+
+impl tokio::io::AsyncRead for RecordingStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let this = &mut *self;
+        let poll = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &poll {
+            this.read.extend_from_slice(&buf.filled()[before..]);
+        }
+        poll
+    }
+}
+
+impl tokio::io::AsyncWrite for RecordingStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 /// Runs the full stack with keys written and loaded as v2 key files (S2.4, S8).

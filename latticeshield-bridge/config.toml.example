@@ -13,9 +13,11 @@ backend_addr = "127.0.0.1:8080"
 max_frame_size = 65536
 
 [crypto]
-# Path to the ML-DSA-65 signing key (must have permissions 0600)
+# Path to the server signing key (must have permissions 0600)
 # Generate with: latticeshield-bridge keygen ./keys
 signing_key_path = "./keys/server.sk"
+# Accepted protocol v2 suites, in preference order: p384-mlkem1024 (ML-DSA-87 key) and/or x25519-mlkem768 (ML-DSA-65 key)
+allowed_suites = ["p384-mlkem1024"]
 
 [metrics]
 # HTTP address for the Prometheus /metrics endpoint
@@ -27,11 +29,11 @@ listen_addr = "0.0.0.0:8444"
 level = "info"
 
 [key_rotation]
-# Automatic AES-256-GCM key rotation via HKDF-SHA256 ratchet.
-# Each direction (client->bridge, bridge->client) has its own key. The server
-# initiates rotation; the client receives a KEY_ROTATE frame and both sides
-# ratchet each direction key separately via HKDF(direction_key, nonce,
-# "latticeshield-v1-key-rotation-c2s" / "latticeshield-v1-key-rotation-s2c").
+# Automatic AES-256-GCM key rotation, per direction (protocol v2).
+# Each direction (client->bridge, bridge->client) has its own key. The bridge
+# rotates its direction by sending a KEY_ROTATE frame; the receiver ratchets that
+# direction key with HKDF (the suite hash, info "latticeshield-v2 key rotation
+# c2s" / "s2c") and then rotates its own direction once. Either side may rotate.
 # The old keys are zeroized from memory immediately after rotation.
 
 # Enable automatic key rotation (default: false)

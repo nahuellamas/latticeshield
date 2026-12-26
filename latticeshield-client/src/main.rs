@@ -1,7 +1,7 @@
 //! LatticeShield Client Proxy — entrypoint.
 //!
 //! Acepta conexiones TCP locales y las reenvía al bridge PQC
-//! usando el handshake híbrido X25519 + ML-KEM-768 + ML-DSA-65.
+//! usando el handshake protocol v2 (suites de `[client].suites`).
 
 use latticeshield_client::config;
 use latticeshield_client::identity;
@@ -34,12 +34,16 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| config.log_level.clone()))
         .init();
 
-    // Pinned bridge key and optional client identity (v2 key files, v1 wire)
-    let (vk, client_identity) =
-        identity::load_v1_keys(&config.server_vk_path, config.client_sk_path.as_deref())?;
+    // Validated v2 handshake config: suites, pinned bridge key, optional client key.
+    // Fails here, before listening or connecting.
+    let handshake = identity::load_handshake_config(
+        &config.suites,
+        &config.server_vk_path,
+        config.client_sk_path.as_deref(),
+    )?;
 
     // Arrancar servidor
-    server::run(config, vk, client_identity).await?;
+    server::run(config, handshake.into()).await?;
 
     Ok(())
 }

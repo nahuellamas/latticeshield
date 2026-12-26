@@ -1,9 +1,9 @@
 //! WebSocket integration tests — Phase 8 of latticeshield-mes22-browser-sdk
 //!
-//! 8.1 Full WS session: PQC handshake over WsStream<DuplexStream>
+//! 8.1 Full WS session: v2 handshake over WsStream<DuplexStream>, traffic both ways
 //! 8.2 Origin check rejects unknown origin (on_request logic)
 //! 8.3 IP rate limiting: IpCountGuard + IpCounterMap enforce per-IP limits
-//! 8.4 Handshake timeout: session::handle drops within timeout when client sends no data
+//! 8.4 Handshake timeout: the session ends when the client stalls mid-handshake
 //! 8.5 WsStream<T> genericity confirmed by the duplex test in 8.1
 
 use std::collections::HashMap;
@@ -19,37 +19,42 @@ use latticeshield_bridge::{
     session::{self, SessionContext},
     ws::{IpCountGuard, IpCounterMap, OriginCheck, WsStream},
 };
-use latticeshield_crypto::{
-    client_respond, parse_server_hello_signed, serialize_client_response, CLIENT_RESPONSE_LEN,
-    SERVER_HELLO_SIGNED_LEN,
-};
+use latticeshield_crypto::channel::FrameResult;
+use latticeshield_crypto::handshake_v2::{ClientConfig, ClientHandshake};
+use latticeshield_crypto::sig::VerifyingKey;
+use latticeshield_crypto::suite::DEFAULT_ALLOWED_SUITES;
+use latticeshield_crypto::transport;
 use rand_core::OsRng;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::handshake::server::{Callback, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/// Creates an in-memory ServerIdentity without touching the filesystem.
-/// Returns the identity plus the raw verifying-key bytes so callers can
-/// reconstruct the VK independently (VerifyingKey has no Clone).
-fn make_server_identity_with_vk_bytes() -> (
-    Arc<ServerIdentity>,
-    [u8; latticeshield_crypto::VERIFYING_KEY_LEN],
-) {
+/// Creates an in-memory ML-DSA-87 ServerIdentity (default suite 0x0002) without
+/// touching the filesystem, plus its verifying key.
+fn make_server_identity() -> (Arc<ServerIdentity>, VerifyingKey) {
     let (signing_key, verifying_key) = latticeshield_crypto::sig::generate(
-        latticeshield_crypto::suite::SignatureAlgorithm::MlDsa65,
+        latticeshield_crypto::suite::SignatureAlgorithm::MlDsa87,
         &mut OsRng,
     );
-    let vk_bytes = *latticeshield_crypto::v1_verifying_key(&verifying_key)
-        .unwrap()
-        .to_bytes();
+    let vk = verifying_key.clone();
     let identity = Arc::new(ServerIdentity {
         signing_key,
         verifying_key,
     });
-    (identity, vk_bytes)
+    (identity, vk)
+}
+
+/// Session context with the v2 configuration the bridge builds at startup.
+fn make_ctx(identity: &ServerIdentity, config: &ValidConfig) -> SessionContext {
+    let (rotate_tx, _rotate_rx) = watch::channel(0u64);
+    SessionContext {
+        handshake: Arc::new(session::server_config(config, identity, None).unwrap()),
+        metrics_state: MetricsState::new(),
+        rotate_tx: Arc::new(rotate_tx),
+    }
 }
 
 /// Builds a minimal ValidConfig pointing backend_addr to the given port on 127.0.0.1.
@@ -63,6 +68,7 @@ fn make_config(backend_port: u16) -> ValidConfig {
         handshake_timeout_secs: 10,
         max_connections_per_ip: 50,
         signing_key_path: dummy_path.clone(),
+        allowed_suites: DEFAULT_ALLOWED_SUITES.to_vec(),
         log_level: "error".to_string(),
         control_plane_enabled: false,
         control_plane_endpoint: String::new(),
@@ -114,22 +120,6 @@ async fn spawn_echo_backend() -> u16 {
     port
 }
 
-/// Spawns a minimal TCP backend that accepts one connection and immediately closes it.
-/// This makes the session relay loop exit as soon as the backend read returns 0 bytes.
-/// Returns the bound port.
-async fn spawn_close_immediately_backend() -> u16 {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        if let Ok((_stream, _)) = listener.accept().await {
-            // Drop _stream immediately — this sends TCP FIN, causing the session's
-            // backend_r.read() to return Ok(0), which triggers break in the relay loop.
-            drop(_stream);
-        }
-    });
-    port
-}
-
 /// Builds a WS pair using tokio::io::duplex — no TLS, no real TCP.
 async fn make_ws_pair() -> (
     WsStream<tokio::io::DuplexStream>,
@@ -151,86 +141,69 @@ async fn make_ws_pair() -> (
     (WsStream::new(server_ws), WsStream::new(client_ws))
 }
 
-// ── 8.1  Full WS session — PQC handshake + session key derived ───────────────
+// ── 8.1  Full WS session — v2 handshake + traffic both ways ──────────────────
 
-/// Confirms that session::handle<T> can be called with WsStream<DuplexStream> (8.1 + 8.5).
-///
-/// The test:
+/// Confirms that session::handle<T> runs the v2 session over WsStream<DuplexStream>
+/// (8.1 + 8.5), the transport the WebSocket listener hands to it:
 ///   1. Creates a WS pair via duplex — no TLS, no real network.
 ///   2. Passes the server side to session::handle().
-///   3. On the client side, reads SERVER_HELLO_SIGNED, verifies it, sends CLIENT_RESPONSE.
-///   4. Signals shutdown so the session exits the relay loop cleanly.
-///   5. Asserts that the handshake completed and the client derived a session key.
+///   3. The client side runs `transport::client_handshake` (default suite 0x0002).
+///   4. Several records go client → bridge → echo backend → bridge → client.
+///   5. Dropping the client ends the session within the deadline.
 #[tokio::test]
 async fn ws_full_pqc_handshake_session_key_derived() {
-    use latticeshield_crypto::VerifyingKey;
-
-    let (identity, vk_bytes) = make_server_identity_with_vk_bytes();
-    let vk = VerifyingKey::from_bytes(&vk_bytes).unwrap();
-
-    // Use a backend that immediately closes — this ensures the relay loop exits
-    // as soon as session::handle connects (backend_r.read returns Ok(0)).
-    let backend_port = spawn_close_immediately_backend().await;
+    let (identity, vk) = make_server_identity();
+    let backend_port = spawn_echo_backend().await;
     let config = make_config(backend_port);
-    let metrics_state = MetricsState::new();
-    let (rotate_tx, _rotate_rx) = watch::channel(0u64);
-    let rotate_tx = Arc::new(rotate_tx);
+    let ctx = make_ctx(&identity, &config);
     let (_shutdown_tx, shutdown_rx) = watch::channel(());
 
     let (server_stream, mut client_stream) = make_ws_pair().await;
 
-    let ctx = SessionContext {
-        identity: Arc::clone(&identity),
-        client_auth: None,
-        metrics_state,
-        rotate_tx,
-    };
-
-    // Spawn the server-side session handler.
     let server_handle = tokio::spawn(async move {
         let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
         session::handle(server_stream, peer, ctx, config, shutdown_rx).await
     });
 
-    // ── Client side: complete the PQC handshake ──────────────────────────────
+    let cfg = ClientConfig::new(DEFAULT_ALLOWED_SUITES.to_vec(), vk, None).unwrap();
+    let mut est = tokio::time::timeout(
+        Duration::from_secs(10),
+        transport::client_handshake(&mut client_stream, &cfg, &mut OsRng, 65536),
+    )
+    .await
+    .expect("handshake within 10 s")
+    .expect("v2 handshake over WebSocket");
+    assert_eq!(est.suite.wire_id(), 0x0002);
 
-    // 1. Read the SERVER_HELLO_SIGNED (4557 bytes).
-    let mut hello_buf = [0u8; SERVER_HELLO_SIGNED_LEN];
-    client_stream
-        .read_exact(&mut hello_buf)
-        .await
-        .expect("should receive SERVER_HELLO_SIGNED");
+    for round in 0..3u8 {
+        let payload = vec![round; 300];
+        est.channel
+            .write_frame(&mut client_stream, &payload)
+            .await
+            .unwrap();
+        let mut echoed = Vec::new();
+        while echoed.len() < payload.len() {
+            match tokio::time::timeout(
+                Duration::from_secs(10),
+                est.channel.read_frame(&mut client_stream),
+            )
+            .await
+            .expect("echo within 10 s")
+            .unwrap()
+            {
+                FrameResult::Data(d) => echoed.extend_from_slice(&d),
+                FrameResult::KeyRotate(_) => panic!("no rotation configured"),
+            }
+        }
+        assert_eq!(echoed, payload, "round {round}");
+    }
 
-    // 2. Verify the signature and parse the hello using our pre-shared VK.
-    let client_hello = parse_server_hello_signed(&hello_buf, &vk)
-        .expect("SERVER_HELLO_SIGNED should verify with the server's VK");
-
-    // 3. Respond and derive the client-side session key.
-    let (response, client_key) =
-        client_respond(&client_hello, &mut OsRng).expect("client_respond should succeed");
-
-    let response_bytes = serialize_client_response(&response);
-    let mut buf = [0u8; CLIENT_RESPONSE_LEN];
-    buf.copy_from_slice(&response_bytes);
-
-    // 4. Send CLIENT_RESPONSE (1120 bytes).
-    client_stream
-        .write_all(&buf)
-        .await
-        .expect("should send CLIENT_RESPONSE");
-    client_stream.flush().await.expect("flush");
-
-    // 5. Wait for the session to finish — the backend closes immediately, so the
-    //    relay loop exits on the first backend_r.read() call (returns Ok(0)).
+    drop(client_stream);
     let result = tokio::time::timeout(Duration::from_secs(5), server_handle)
         .await
         .expect("session should complete within 5s")
         .expect("task shouldn't panic");
-
-    // The session exits cleanly ("backend cerro la conexion"). The handshake
-    // completed successfully — both client and server derived session keys.
-    let _ = result; // Ok(()) — both are acceptable
-    let _ = client_key; // client-side session key was derived — 8.1 + 8.5 confirmed
+    assert!(result.is_ok(), "{result:?}");
 }
 
 // ── 8.2  Origin check rejects unknown origin ─────────────────────────────────
@@ -467,111 +440,83 @@ fn ip_rate_limit_independent_per_ip() {
 
 // ── 8.4  Handshake timeout ────────────────────────────────────────────────────
 
-/// Verifies that session::handle drops within a timeout when the client sends no data.
-///
-/// The client opens the WS connection but never sends the CLIENT_RESPONSE.
-/// A tokio::time::timeout wrapping session::handle must fire before the test hangs.
+/// The client opens the WS connection but never sends its ClientHello: the
+/// handshake timeout closes the session (Ok, as today) well before the deadline.
 #[tokio::test]
 async fn ws_handshake_timeout_fires_when_client_silent() {
-    let (identity, _) = make_server_identity_with_vk_bytes();
-
+    let (identity, _) = make_server_identity();
     let backend_port = spawn_echo_backend().await;
     let config = make_config(backend_port);
-    let metrics_state = MetricsState::new();
-    let (rotate_tx, _rotate_rx) = watch::channel(0u64);
-    let rotate_tx = Arc::new(rotate_tx);
+    let ctx = make_ctx(&identity, &config);
     let (_shutdown_tx, shutdown_rx) = watch::channel(());
 
-    let (server_stream, client_stream) = make_ws_pair().await;
+    let (server_stream, _client_stream) = make_ws_pair().await;
 
-    let ctx = SessionContext {
-        identity,
-        client_auth: None,
-        metrics_state,
-        rotate_tx,
-    };
-
-    // Wrap session::handle in a tight timeout.
-    let timeout = Duration::from_millis(200);
-    let result = tokio::time::timeout(timeout, async move {
+    let result = tokio::time::timeout(Duration::from_secs(5), async move {
         let peer: SocketAddr = "127.0.0.1:22222".parse().unwrap();
-        session::handle(server_stream, peer, ctx, config, shutdown_rx).await
+        session::handle_with_handshake_timeout(
+            server_stream,
+            peer,
+            ctx,
+            config,
+            shutdown_rx,
+            Duration::from_millis(200),
+        )
+        .await
     })
-    .await;
-
-    // The timeout must fire, meaning session::handle did NOT complete on its own.
-    // We deliberately do NOT send anything from the client side to trigger the stall.
-    // To ensure the server-side read blocks (waiting for CLIENT_RESPONSE), we just
-    // read the SERVER_HELLO_SIGNED and then do nothing.
-    //
-    // However, the test above races: session::handle will first write the hello,
-    // then block on read_exact for CLIENT_RESPONSE. The timeout must kick in.
-    //
-    // We consume the SERVER_HELLO_SIGNED from the client side in a separate task
-    // so the server write doesn't block on the WS buffer.
-    drop(client_stream); // simulate client disconnect after hello is buffered
-
-    // The result should be either:
-    // - Err(Elapsed) — timeout fired (client silent)
-    // - Ok(_) — session completed early due to client drop / broken pipe
-    // Both are acceptable — what matters is the test finishes quickly (< 200ms + overhead).
-    let _ = result;
+    .await
+    .expect("the handshake timeout must end the session");
+    assert!(
+        result.is_ok(),
+        "a timeout closes the connection: {result:?}"
+    );
 }
 
-/// More precise handshake timeout test: client reads hello but never responds.
+/// The client sends its ClientHello, reads the ServerHello and then stalls (no key
+/// confirmation): the handshake timeout still ends the session.
 #[tokio::test]
 async fn ws_handshake_timeout_fires_after_hello_sent() {
-    let (identity, _) = make_server_identity_with_vk_bytes();
-
+    let (identity, vk) = make_server_identity();
     let backend_port = spawn_echo_backend().await;
     let config = make_config(backend_port);
-    let metrics_state = MetricsState::new();
-    let (rotate_tx, _rotate_rx) = watch::channel(0u64);
-    let rotate_tx = Arc::new(rotate_tx);
+    let ctx = make_ctx(&identity, &config);
     let (_shutdown_tx, shutdown_rx) = watch::channel(());
 
     let (server_stream, mut client_stream) = make_ws_pair().await;
 
-    let ctx = SessionContext {
-        identity,
-        client_auth: None,
-        metrics_state,
-        rotate_tx,
-    };
-
-    // Spawn session::handle with a 50ms timeout.
-    let timeout_duration = Duration::from_millis(50);
     let server_task = tokio::spawn(async move {
         let peer: SocketAddr = "127.0.0.1:33333".parse().unwrap();
-        tokio::time::timeout(
-            timeout_duration,
-            session::handle(server_stream, peer, ctx, config, shutdown_rx),
+        session::handle_with_handshake_timeout(
+            server_stream,
+            peer,
+            ctx,
+            config,
+            shutdown_rx,
+            Duration::from_millis(300),
         )
         .await
     });
 
-    // Client reads the SERVER_HELLO_SIGNED but never sends CLIENT_RESPONSE.
-    let mut hello_buf = [0u8; SERVER_HELLO_SIGNED_LEN];
-    // We attempt to read; if the session drops early the read may fail — that's fine.
-    let _ = client_stream.read_exact(&mut hello_buf).await;
-    // Do NOT send CLIENT_RESPONSE — leave the session hanging.
+    let cfg = ClientConfig::new(DEFAULT_ALLOWED_SUITES.to_vec(), vk, None).unwrap();
+    let (_hs, m1) = ClientHandshake::start(&cfg, &mut OsRng).unwrap();
+    client_stream.write_all(&m1).await.unwrap();
+    client_stream.flush().await.unwrap();
+    let m2 = tokio::time::timeout(
+        Duration::from_secs(5),
+        transport::read_handshake_frame(&mut client_stream),
+    )
+    .await
+    .expect("ServerHello within 5 s")
+    .expect("ServerHello");
+    assert_eq!(m2[0], 0x02, "ServerHello frame type");
+    // Do NOT send the confirmation record — leave the session hanging.
 
-    // Wait for the server task to complete (it should timeout quickly).
-    let outcome = server_task.await.expect("server task should not panic");
-
-    // The timeout should have fired (Err(Elapsed)) OR the session returned an error
-    // because client dropped — both indicate the session did not hang indefinitely.
-    match outcome {
-        Err(_elapsed) => {
-            // tokio::time::timeout returned Elapsed — this is the expected path.
-        }
-        Ok(Err(_session_err)) => {
-            // Session returned an error (e.g. broken pipe because client dropped).
-            // Also acceptable.
-        }
-        Ok(Ok(())) => {
-            // Session completed successfully — this is unusual but not a failure.
-            // Could happen if the backend closed immediately.
-        }
-    }
+    let outcome = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("the handshake timeout must end the session")
+        .expect("server task should not panic");
+    assert!(
+        outcome.is_ok(),
+        "a timeout closes the connection: {outcome:?}"
+    );
 }

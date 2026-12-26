@@ -1,6 +1,7 @@
-//! Binary-level tests of the v2 key files (T4.3b): `keygen` / `admin-keygen`
-//! with `--algorithm`, and a bridge refusing an ML-DSA-87 server key while the
-//! wire is still protocol v1.
+//! Binary-level tests of the v2 key files (T4.3b) and the v2 wire (T4.3c):
+//! `keygen` / `admin-keygen` with `--algorithm` (default ML-DSA-87), a bridge
+//! refusing a key that cannot serve `[crypto].allowed_suites`, and a default
+//! bridge serving suite 0x0002.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -51,7 +52,7 @@ fn assert_pair(dir: &Path, stem: &str, out: &Output, name: &str, vk_len: usize) 
 fn keygen_and_admin_keygen_per_algorithm() {
     for (cmd, stem) in [("keygen", "server"), ("admin-keygen", "admin")] {
         let cases: [(&[&str], &str, usize); 3] = [
-            (&[], "ML-DSA-65", 1952),
+            (&[], "ML-DSA-87", 2592),
             (&["--algorithm", "ml-dsa-65"], "ML-DSA-65", 1952),
             (&["--algorithm", "ml-dsa-87"], "ML-DSA-87", 2592),
         ];
@@ -82,38 +83,71 @@ fn keygen_rejects_unknown_algorithm_and_writes_nothing() {
     }
 }
 
+/// A server key that cannot serve the allowed suites, or an accepted key of
+/// another algorithm than the server key, stops the bridge before any listener
+/// with a message naming the setting, the key file, its algorithm and the fix.
 #[test]
-fn bridge_with_ml_dsa_87_server_key_fails_and_does_not_listen() {
-    let dir = tempfile::tempdir().unwrap();
-    let d = dir.path().to_str().unwrap();
-    let out = run(&["keygen", d, "--algorithm", "ml-dsa-87"]);
-    assert_eq!(out.status.code(), Some(0));
-    let free = || {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap()
-    };
-    let (listen, metrics) = (free(), free());
-    let config = dir.path().join("config.toml");
-    std::fs::write(
-        &config,
-        format!(
-            "[auth]\nrequire_client_auth = false\n\n[server]\nlisten_addr = \"{listen}\"\n\
-             backend_addr = \"127.0.0.1:9\"\n\n[crypto]\nsigning_key_path = \"{}\"\n\n\
-             [metrics]\nlisten_addr = \"{metrics}\"\n",
-            dir.path().join("server.sk").display()
-        ),
-    )
-    .unwrap();
-    let _held = hold(&[listen, metrics]);
-    let out = run_expect_exit(&config, "ML-DSA-87 server key");
-    assert_ne!(out.status.code(), Some(0), "{out:?}");
-    assert_nothing_started(&out);
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(
-        stderr.contains("this build still speaks protocol v1, which needs an ML-DSA-65 key"),
-        "{stderr}"
+fn bridge_with_key_that_cannot_serve_allowed_suites_fails_and_does_not_listen() {
+    let keys = tempfile::tempdir().unwrap();
+    let k = keys.path().to_str().unwrap();
+    assert_eq!(
+        run(&["admin-keygen", k, "--algorithm", "ml-dsa-65"])
+            .status
+            .code(),
+        Some(0)
     );
-    assert!(stderr.contains("--algorithm ml-dsa-65"), "{stderr}");
+    let vk65 = keys.path().join("admin.vk");
+    let cases = [
+        // ML-DSA-65 server key with the default allowed_suites.
+        (
+            "server",
+            "--algorithm ml-dsa-65",
+            "[auth]\nrequire_client_auth = false\n".to_string(),
+            vec![
+                "[crypto].allowed_suites = [\"p384-mlkem1024\"] necesita una clave de servidor ML-DSA-87"
+                    .to_string(),
+                "server.sk es ML-DSA-65".to_string(),
+                "`latticeshield-bridge keygen <dir> --algorithm ml-dsa-87`".to_string(),
+                "cambia [crypto].allowed_suites a [\"x25519-mlkem768\"]".to_string(),
+            ],
+        ),
+        (
+            "auth",
+            "",
+            format!("[auth]\nclient_vk_path = \"{}\"\n", vk65.display()),
+            vec![
+                format!("[auth].client_vk_path {} es ML-DSA-65", vk65.display()),
+                "server.sk es ML-DSA-87".to_string(),
+                "`latticeshield keygen client <dir> --algorithm ml-dsa-87`".to_string(),
+            ],
+        ),
+        (
+            "admin",
+            "",
+            format!(
+                "[auth]\nrequire_client_auth = false\n\n[admin]\nenabled = true\n\
+                 listen_addr = \"{}\"\ncontrol_plane_vk_path = \"{}\"\n",
+                free_addr(),
+                vk65.display()
+            ),
+            vec![
+                format!("[admin].control_plane_vk_path {} es ML-DSA-65", vk65.display()),
+                "`latticeshield-bridge admin-keygen <dir> --algorithm ml-dsa-87`".to_string(),
+            ],
+        ),
+    ];
+    for (label, keygen_args, extra, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, listen, metrics) = write_config_with(dir.path(), keygen_args, &extra);
+        let _held = hold(&[listen, metrics]);
+        let out = run_expect_exit(&config, label);
+        assert_nothing_started(&out);
+        let stderr = String::from_utf8(out.stderr.clone()).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{label}: {stderr}");
+        for e in expected {
+            assert!(stderr.contains(&e), "{label}: missing {e:?} in {stderr}");
+        }
+    }
 }
 
 // ── T4.3b verification follow-up ─────────────────────────────────────────────
@@ -192,7 +226,7 @@ fn run_expect_exit(config: &Path, label: &str) -> Output {
     }
 }
 
-/// Writes a bridge config with a fresh ML-DSA-65 server key and `extra` TOML.
+/// Writes a bridge config with a fresh default (ML-DSA-87) server key and `extra` TOML.
 fn write_config(
     dir: &Path,
     extra: &str,
@@ -201,7 +235,22 @@ fn write_config(
     std::net::SocketAddr,
     std::net::SocketAddr,
 ) {
-    let out = run(&["keygen", dir.to_str().unwrap()]);
+    write_config_with(dir, "", extra)
+}
+
+/// Same as `write_config`, passing `keygen_args` (space separated) to `keygen`.
+fn write_config_with(
+    dir: &Path,
+    keygen_args: &str,
+    extra: &str,
+) -> (
+    std::path::PathBuf,
+    std::net::SocketAddr,
+    std::net::SocketAddr,
+) {
+    let mut args = vec!["keygen", dir.to_str().unwrap()];
+    args.extend(keygen_args.split_whitespace());
+    let out = run(&args);
     assert_eq!(out.status.code(), Some(0));
     let (listen, metrics) = (free_addr(), free_addr());
     let config = dir.join("config.toml");
@@ -259,29 +308,13 @@ fn run_refuses_bad_verifying_key_files_and_binds_nothing() {
     let raw = keys.path().join("raw.vk");
     std::fs::write(&raw, [7u8; 1952]).unwrap();
     let missing = keys.path().join("missing.vk");
-    let out = run(&[
-        "admin-keygen",
-        keys.path().to_str().unwrap(),
-        "--algorithm",
-        "ml-dsa-87",
-    ]);
-    assert_eq!(out.status.code(), Some(0));
-    let ml87 = keys.path().join("admin.vk");
-    let bad = [
-        (&raw, "missing header"),
-        (&missing, "No such file"),
-        (&ml87, "this build still speaks protocol v1"),
-    ];
+    let bad = [(&raw, "missing header"), (&missing, "No such file")];
     for (kind, intro) in [
         ("auth", "no se pudo cargar la VK del cliente desde"),
         ("admin", "no se pudo cargar la VK del control plane desde"),
         ("cloud", "no se pudo cargar la VK del cloud desde"),
     ] {
         for (path, reason) in bad {
-            // The cloud key is only ever verified, never used in the v1 handshake.
-            if kind == "cloud" && path == &ml87 {
-                continue;
-            }
             let dir = tempfile::tempdir().unwrap();
             let admin = free_addr();
             let p = path.display();
@@ -382,7 +415,7 @@ async fn run_with_control_plane_registers_and_sends_signed_heartbeat() {
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
         .collect();
     assert_eq!(keyfile::decode_verifying_key(&raw).unwrap(), vk);
-    assert_eq!(body["algorithm"], "ML-DSA-65");
+    assert_eq!(body["algorithm"], "ML-DSA-87");
     assert_eq!(body["fingerprint"], keyfile::fingerprint(&vk));
 
     let hb = reqs
@@ -470,4 +503,35 @@ fn run_with_control_plane_disabled_ignores_stale_or_missing_cloud_vk() {
         let mut bridge = spawn_bridge(&config);
         wait_listening(&mut bridge, listen, &format!("stale={stale}"));
     }
+}
+
+/// The real binary with the default configuration (ML-DSA-87 key from the default
+/// `keygen`, default `allowed_suites`) serves suite 0x0002 to a v2 client.
+#[tokio::test(flavor = "multi_thread")]
+async fn default_bridge_serves_suite_0x0002_with_ml_dsa_87_key() {
+    use latticeshield_crypto::handshake_v2::ClientConfig;
+    use latticeshield_crypto::suite::DEFAULT_ALLOWED_SUITES;
+    use latticeshield_crypto::transport;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (config, listen, _) = write_config(dir.path(), "[auth]\nrequire_client_auth = false\n");
+    let mut bridge = spawn_bridge(&config);
+    wait_listening(&mut bridge, listen, "default bridge");
+
+    let vk = keyfile::load_verifying_key(&dir.path().join("server.vk")).unwrap();
+    assert_eq!(vk.algorithm().name(), "ML-DSA-87");
+    let cfg = ClientConfig::new(DEFAULT_ALLOWED_SUITES.to_vec(), vk, None).unwrap();
+    let mut stream = tokio::net::TcpStream::connect(listen).await.unwrap();
+    let est = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        transport::client_handshake(&mut stream, &cfg, &mut rand_core::OsRng, 65536),
+    )
+    .await
+    .expect("handshake within 15 s")
+    .expect("v2 handshake with the real bridge");
+    assert_eq!(est.suite.wire_id(), 0x0002);
+    assert!(
+        bridge.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+        "bridge must still run"
+    );
 }

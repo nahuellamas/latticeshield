@@ -16,9 +16,9 @@ This is the security engine of LatticeShield — like the lock-and-key mechanism
 
 latticeshield-crypto is the foundation that all other crates depend on. latticeshield-bridge (the server gateway) and latticeshield-client (the user-side agent) both import this crate to perform handshakes (that means: the initial negotiation where two parties agree on how to encrypt the conversation), verify identities, and encrypt traffic. It has no network code of its own — it is a pure math library that the other crates call into.
 
-## Protocol v2 Building Blocks (Not Yet in Use)
+## Protocol v2 Building Blocks
 
-New modules prepare the next version of the handshake. Nothing in the bridge, the client or the current protocol calls them yet.
+These modules make up protocol v2, the handshake and record layer the bridge, the client and the CLI now use. The protocol v1 modules remain in the crate for now but nothing outside it uses them.
 
 - `suite` is the list of supported cipher suites, meaning the fixed combinations of algorithms both sides agree to use: `0x0001` (X25519 + ML-KEM-768, ML-DSA-65, SHA-256) and `0x0002` (P-384 + ML-KEM-1024, ML-DSA-87, SHA-384, the default). It is the single table every key, ciphertext and signature size comes from.
 - `kex` (key exchange) creates the temporary keys for one suite and derives the two shared secrets, one classical (X25519 or P-384) and one post-quantum (ML-KEM). It rejects malformed or weak keys from the other side before using them.

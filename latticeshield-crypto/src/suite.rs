@@ -158,3 +158,74 @@ impl SuiteId {
         }
     }
 }
+
+impl SuiteId {
+    /// Configuration spelling (`allowed_suites`, `suites`), parsed back by `FromStr`.
+    pub const fn config_name(self) -> &'static str {
+        match self {
+            SuiteId::X25519MlKem768 => "x25519-mlkem768",
+            SuiteId::P384MlKem1024 => "p384-mlkem1024",
+        }
+    }
+}
+
+impl std::fmt::Display for SuiteId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.config_name())
+    }
+}
+
+/// A configuration suite name that is not `x25519-mlkem768` or `p384-mlkem1024`.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("unknown suite '{0}' (expected x25519-mlkem768 or p384-mlkem1024)")]
+pub struct UnknownSuiteName(pub String);
+
+impl std::str::FromStr for SuiteId {
+    type Err = UnknownSuiteName;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|id| id.config_name() == s)
+            .ok_or_else(|| UnknownSuiteName(s.to_string()))
+    }
+}
+
+/// A configured suite list that cannot be used.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum SuiteListError {
+    #[error("suite list is empty (expected at least one of x25519-mlkem768, p384-mlkem1024)")]
+    Empty,
+    #[error("suite '{0}' is listed more than once")]
+    Duplicate(SuiteId),
+    #[error(transparent)]
+    Unknown(#[from] UnknownSuiteName),
+}
+
+/// Parses configured suite names, keeping their order.
+pub fn parse_suite_list<I, S>(names: I) -> Result<Vec<SuiteId>, SuiteListError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut suites = Vec::new();
+    for name in names {
+        let suite: SuiteId = name.as_ref().parse()?;
+        if suites.contains(&suite) {
+            return Err(SuiteListError::Duplicate(suite));
+        }
+        suites.push(suite);
+    }
+    if suites.is_empty() {
+        return Err(SuiteListError::Empty);
+    }
+    Ok(suites)
+}
+
+/// Suites whose signature algorithm is `algorithm`, in wire id order.
+pub fn suites_for_algorithm(algorithm: SignatureAlgorithm) -> Vec<SuiteId> {
+    SuiteId::ALL
+        .into_iter()
+        .filter(|s| s.params().signature == algorithm)
+        .collect()
+}

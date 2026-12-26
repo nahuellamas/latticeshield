@@ -468,6 +468,7 @@ mod tests {
             handshake_timeout_secs: 10,
             max_connections_per_ip: 50,
             signing_key_path: std::path::PathBuf::from("./keys/server.sk"),
+            allowed_suites: latticeshield_crypto::suite::DEFAULT_ALLOWED_SUITES.to_vec(),
             log_level: "info".to_string(),
             control_plane_enabled: true,
             control_plane_endpoint: endpoint,

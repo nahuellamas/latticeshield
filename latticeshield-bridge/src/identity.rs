@@ -8,9 +8,8 @@
 //!   - `server.sk` — clave de firma    (0o600, secreta)
 //!   - `server.vk` — clave de verificacion (0o644, publica — distribuir a clientes)
 //!
-//! El handshake sigue en protocolo v1 hasta T4.3c: los metodos `v1_*` dan las
-//! claves v1 a traves del adaptador temporal (solo ML-DSA-65).
-//! TODO(T4.3e): quitar los metodos `v1_*` con el protocolo v1.
+//! El algoritmo de la clave del servidor decide las suites v2 que puede servir
+//! (ML-DSA-65: x25519-mlkem768; ML-DSA-87: p384-mlkem1024, el default).
 
 use std::path::{Path, PathBuf};
 
@@ -18,7 +17,6 @@ use anyhow::Context;
 use latticeshield_crypto::keyfile::{self, KeyFileError, KeyFileIoError};
 use latticeshield_crypto::sig::{self, SigningKey, VerifyingKey};
 use latticeshield_crypto::suite::SignatureAlgorithm;
-use latticeshield_crypto::V1KeyError;
 
 /// Comando que genera las claves del bridge (server.* y admin.*).
 const BRIDGE_KEYGEN_HINT: &str =
@@ -27,7 +25,7 @@ const BRIDGE_KEYGEN_HINT: &str =
 const CLIENT_KEYGEN_HINT: &str = "latticeshield keygen client <dir>";
 
 /// Parser de `--algorithm` (`ml-dsa-65` / `ml-dsa-87`) para `latticeshield-bridge` y
-/// `latticeshield keygen`. El default sigue siendo ML-DSA-65 mientras el wire sea protocolo v1.
+/// `latticeshield keygen`. El default de los comandos es ML-DSA-87 (suite p384-mlkem1024).
 pub fn algorithm_value_parser() -> impl clap::builder::TypedValueParser<Value = SignatureAlgorithm>
 {
     use clap::builder::TypedValueParser;
@@ -119,11 +117,6 @@ impl ServerIdentity {
         println!("  Fingerprint:    SHA-384:{}", keyfile::fingerprint(&vk));
         Ok(())
     }
-
-    /// Clave de firma v1 para el handshake v1 (adaptador temporal, solo ML-DSA-65).
-    pub fn v1_signing_key(&self) -> Result<latticeshield_crypto::SigningKey, V1KeyError> {
-        latticeshield_crypto::v1_signing_key(&self.signing_key)
-    }
 }
 
 fn vk_path_from(sk_path: &Path) -> PathBuf {
@@ -146,11 +139,6 @@ impl ClientVerifyingIdentity {
             .map_err(|e| key_file_error(e, CLIENT_KEYGEN_HINT))?;
         Ok(Self { verifying_key })
     }
-
-    /// Verifying key v1 para el handshake v1 (adaptador temporal, solo ML-DSA-65).
-    pub fn v1_verifying_key(&self) -> Result<latticeshield_crypto::VerifyingKey, V1KeyError> {
-        latticeshield_crypto::v1_verifying_key(&self.verifying_key)
-    }
 }
 
 /// Clave de verificacion publica del control plane para el canal admin PQC.
@@ -165,11 +153,6 @@ impl ControlPlaneVerifyingIdentity {
         let verifying_key = keyfile::load_verifying_key(vk_path)
             .map_err(|e| key_file_error(e, BRIDGE_KEYGEN_HINT))?;
         Ok(Self { verifying_key })
-    }
-
-    /// Verifying key v1 para el handshake v1 (adaptador temporal, solo ML-DSA-65).
-    pub fn v1_verifying_key(&self) -> Result<latticeshield_crypto::VerifyingKey, V1KeyError> {
-        latticeshield_crypto::v1_verifying_key(&self.verifying_key)
     }
 }
 
@@ -228,26 +211,11 @@ mod tests {
     // -------------------------------------------------------------------------
 
     #[test]
-    fn load_roundtrip_ok_and_v1_adapter_for_ml_dsa_65() {
+    fn load_roundtrip_ok() {
         let dir = tempfile::tempdir().unwrap();
         ServerIdentity::generate_and_save(dir.path(), ML65).unwrap();
         let id = ServerIdentity::load(&dir.path().join("server.sk")).unwrap();
         assert_eq!(id.signing_key.verifying_key(), id.verifying_key);
-        assert!(id.v1_signing_key().is_ok());
-    }
-
-    #[test]
-    fn ml_dsa_87_identity_has_no_v1_key() {
-        let dir = tempfile::tempdir().unwrap();
-        ServerIdentity::generate_and_save(dir.path(), SignatureAlgorithm::MlDsa87).unwrap();
-        let id = ServerIdentity::load(&dir.path().join("server.sk")).unwrap();
-        let err = id.v1_signing_key().map(|_| ()).unwrap_err().to_string();
-        assert_eq!(
-            err,
-            "this build still speaks protocol v1, which needs an ML-DSA-65 key"
-        );
-        let vk = ClientVerifyingIdentity::load(&dir.path().join("server.vk")).unwrap();
-        assert!(vk.v1_verifying_key().is_err());
     }
 
     #[test]
@@ -329,7 +297,7 @@ mod tests {
     // -------------------------------------------------------------------------
 
     #[test]
-    fn verifying_identities_load_v2_files_and_convert_to_v1() {
+    fn verifying_identities_load_v2_files() {
         let dir = tempfile::tempdir().unwrap();
         let vk = save_key_pair(dir.path(), "admin", ML65).unwrap();
         let path = dir.path().join("admin.vk");
@@ -337,11 +305,6 @@ mod tests {
         let cp = ControlPlaneVerifyingIdentity::load(&path).unwrap();
         assert_eq!(c.verifying_key, vk);
         assert_eq!(cp.verifying_key, vk);
-        assert_eq!(c.v1_verifying_key().unwrap().to_bytes()[..], *vk.as_bytes());
-        assert_eq!(
-            cp.v1_verifying_key().unwrap().to_bytes()[..],
-            *vk.as_bytes()
-        );
         assert_eq!(mode(&dir.path().join("admin.sk")), 0o600);
         assert_eq!(mode(&path), 0o644);
     }

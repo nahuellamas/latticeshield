@@ -95,6 +95,48 @@ const V2_ROTATION_INFO_S2C: &[u8] = b"latticeshield-v2 key rotation s2c";
 /// [0x02][12B GCM nonce][32B encrypted rotation nonce + 16B GCM tag] = 61 bytes
 pub const KEY_ROTATE_FRAME_LEN: usize = 1 + NONCE_LEN + ROTATION_NONCE_LEN + TAG_LEN;
 
+/// DATA header before the ciphertext: type 1 | len 4 | seq 8 | nonce 12.
+const DATA_HEADER_LEN: usize = 1 + 4 + SEQ_LEN + NONCE_LEN;
+
+/// The DATA `len` field (ciphertext + tag) must lie in `TAG_LEN..=max + TAG_LEN`.
+fn check_data_len(len: usize, max_frame_size: usize) -> Result<(), FrameError> {
+    if len < TAG_LEN || len > max_frame_size + TAG_LEN {
+        return Err(FrameError::Invalid(format!("frame len invalido: {len}")));
+    }
+    Ok(())
+}
+
+/// Total length of the frame at the start of `buf`, once all of it is buffered.
+///
+/// Building block for cancel-safe reads: append whatever a single `read` returns to a
+/// buffer (a `read` is cancel-safe inside `select!`), then hand each complete frame
+/// (`&buf[..n]`) to [`EncryptedChannel::read_frame`], which then never waits on I/O.
+/// `Ok(None)`: more bytes are needed. `Err`: the header is one `read_frame` refuses
+/// (unknown type, or a DATA length outside `16..=max_frame_size + 16`), with the same
+/// error. `max_frame_size` must be the channel's.
+pub fn complete_frame_len(buf: &[u8], max_frame_size: usize) -> Result<Option<usize>, FrameError> {
+    let Some(&frame_type) = buf.first() else {
+        return Ok(None);
+    };
+    let total = match frame_type {
+        FRAME_DATA => {
+            let Some(len_bytes) = buf.get(1..5) else {
+                return Ok(None);
+            };
+            let len = u32::from_be_bytes(len_bytes.try_into().expect("4 bytes")) as usize;
+            check_data_len(len, max_frame_size)?;
+            DATA_HEADER_LEN + len
+        }
+        FRAME_KEY_ROTATE => KEY_ROTATE_FRAME_LEN,
+        other => {
+            return Err(FrameError::Invalid(format!(
+                "unknown frame type: {other:#04x}"
+            )))
+        }
+    };
+    Ok((buf.len() >= total).then_some(total))
+}
+
 /// Side of the connection a channel plays. Selects which traffic key sends and which receives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelRole {
@@ -344,9 +386,7 @@ impl EncryptedChannel {
                 reader.read_exact(&mut len_buf).await?;
                 let len = u32::from_be_bytes(len_buf) as usize;
 
-                if len < TAG_LEN || len > self.max_frame_size + TAG_LEN {
-                    return Err(FrameError::Invalid(format!("frame len invalido: {len}")));
-                }
+                check_data_len(len, self.max_frame_size)?;
 
                 let mut seq_buf = [0u8; SEQ_LEN];
                 reader.read_exact(&mut seq_buf).await?;
@@ -743,6 +783,108 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("unknown frame type"), "got: {err}");
+    }
+
+    // ── complete_frame_len ──────────────────────────────────────────────────
+
+    async fn written_frames() -> Vec<Vec<u8>> {
+        let (mut client, _) = pair(&TEST_KEY);
+        let mut out = Vec::new();
+        for data in [&b""[..], b"hello", &[7u8; 300]] {
+            let mut f = Vec::new();
+            client.write_frame(&mut f, data).await.unwrap();
+            out.push(f);
+        }
+        let mut f = Vec::new();
+        client.send_key_rotate(&mut f, &[9u8; 32]).await.unwrap();
+        assert_eq!(f.len(), KEY_ROTATE_FRAME_LEN);
+        out.push(f);
+        out
+    }
+
+    #[tokio::test]
+    async fn complete_frame_len_every_frame_type_and_prefix() {
+        for frame in written_frames().await {
+            for cut in 0..frame.len() {
+                assert_eq!(
+                    complete_frame_len(&frame[..cut], TEST_FRAME_SIZE).unwrap(),
+                    None,
+                    "prefix {cut} of a {}-byte frame",
+                    frame.len()
+                );
+            }
+            assert_eq!(
+                complete_frame_len(&frame, TEST_FRAME_SIZE).unwrap(),
+                Some(frame.len())
+            );
+            let mut more = frame.clone();
+            more.extend_from_slice(&[0x01, 0, 0]);
+            assert_eq!(
+                complete_frame_len(&more, TEST_FRAME_SIZE).unwrap(),
+                Some(frame.len())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_frame_len_matches_what_read_frame_consumes() {
+        let (mut client, mut server) = pair(&TEST_KEY);
+        let mut wire = Vec::new();
+        client.write_frame(&mut wire, b"abc").await.unwrap();
+        client.send_key_rotate(&mut wire, &[1u8; 32]).await.unwrap();
+        client.rotate_key(&[1u8; 32]);
+        client.write_frame(&mut wire, b"def").await.unwrap();
+        let mut rest = wire.as_slice();
+        while let Some(n) = complete_frame_len(rest, TEST_FRAME_SIZE).unwrap() {
+            let mut one = &rest[..n];
+            if let FrameResult::KeyRotate(nonce) = server.read_frame(&mut one).await.unwrap() {
+                server.rotate_key(&nonce);
+            }
+            assert!(one.is_empty(), "read_frame left bytes");
+            rest = &rest[n..];
+        }
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn complete_frame_len_rejects_out_of_range_data_length() {
+        for len in [
+            0usize,
+            TAG_LEN - 1,
+            TEST_FRAME_SIZE + TAG_LEN + 1,
+            u32::MAX as usize,
+        ] {
+            let mut head = vec![FRAME_DATA];
+            head.extend_from_slice(&(len as u32).to_be_bytes());
+            for cut in 0..head.len() {
+                assert_eq!(
+                    complete_frame_len(&head[..cut], TEST_FRAME_SIZE).unwrap(),
+                    None
+                );
+            }
+            let err = complete_frame_len(&head, TEST_FRAME_SIZE).unwrap_err();
+            assert!(
+                matches!(&err, FrameError::Invalid(m) if *m == format!("frame len invalido: {len}")),
+                "len {len}: {err:?}"
+            );
+        }
+        // The bounds themselves are valid.
+        for len in [TAG_LEN, TEST_FRAME_SIZE + TAG_LEN] {
+            let mut head = vec![FRAME_DATA];
+            head.extend_from_slice(&(len as u32).to_be_bytes());
+            assert_eq!(complete_frame_len(&head, TEST_FRAME_SIZE).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn complete_frame_len_rejects_unknown_type() {
+        for t in [0x00u8, 0x03, 0x04, 0x99, 0xff] {
+            let err = complete_frame_len(&[t], TEST_FRAME_SIZE).unwrap_err();
+            assert!(
+                matches!(&err, FrameError::Invalid(m) if *m == format!("unknown frame type: {t:#04x}")),
+                "type {t:#04x}: {err:?}"
+            );
+        }
     }
 
     #[tokio::test]

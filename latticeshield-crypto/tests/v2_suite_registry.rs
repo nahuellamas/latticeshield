@@ -151,3 +151,83 @@ fn signature_algorithm_names() {
         "unknown signature algorithm 'MlDsa65' (expected ml-dsa-65 or ml-dsa-87)"
     );
 }
+
+mod config_names {
+    use latticeshield_crypto::suite::{
+        parse_suite_list, suites_for_algorithm, SignatureAlgorithm, SuiteId, SuiteListError,
+        UnknownSuiteName,
+    };
+
+    const ACCEPTED_MSG: &str = "(expected x25519-mlkem768 or p384-mlkem1024)";
+
+    #[test]
+    fn names_round_trip_through_display_and_from_str() {
+        assert_eq!(SuiteId::X25519MlKem768.config_name(), "x25519-mlkem768");
+        assert_eq!(SuiteId::P384MlKem1024.config_name(), "p384-mlkem1024");
+        for s in SuiteId::ALL {
+            assert_eq!(s.to_string(), s.config_name());
+            assert_eq!(s.to_string().parse::<SuiteId>(), Ok(s));
+        }
+    }
+
+    #[test]
+    fn bad_names_are_rejected_listing_accepted_values() {
+        for bad in [
+            "aes-256",
+            "P384-MLKEM1024",
+            "",
+            " p384-mlkem1024",
+            "p384-mlkem1024 ",
+        ] {
+            let err = bad.parse::<SuiteId>().unwrap_err();
+            assert_eq!(err, UnknownSuiteName(bad.to_string()));
+            assert_eq!(
+                err.to_string(),
+                format!("unknown suite '{bad}' {ACCEPTED_MSG}")
+            );
+        }
+    }
+
+    #[test]
+    fn list_helper_accepts_in_order_and_rejects_empty_and_duplicates() {
+        assert_eq!(
+            parse_suite_list(["p384-mlkem1024"]),
+            Ok(vec![SuiteId::P384MlKem1024])
+        );
+        assert_eq!(
+            parse_suite_list(["p384-mlkem1024", "x25519-mlkem768"]),
+            Ok(vec![SuiteId::P384MlKem1024, SuiteId::X25519MlKem768])
+        );
+        let empty: [&str; 0] = [];
+        let e = parse_suite_list(empty).unwrap_err();
+        assert_eq!(e, SuiteListError::Empty);
+        assert_eq!(
+            e.to_string(),
+            "suite list is empty (expected at least one of x25519-mlkem768, p384-mlkem1024)"
+        );
+        let e = parse_suite_list(["x25519-mlkem768", "x25519-mlkem768"]).unwrap_err();
+        assert_eq!(e, SuiteListError::Duplicate(SuiteId::X25519MlKem768));
+        assert_eq!(
+            e.to_string(),
+            "suite 'x25519-mlkem768' is listed more than once"
+        );
+        let e = parse_suite_list(["nope"]).unwrap_err();
+        assert_eq!(e, SuiteListError::Unknown(UnknownSuiteName("nope".into())));
+        assert_eq!(
+            e.to_string(),
+            format!("unknown suite 'nope' {ACCEPTED_MSG}")
+        );
+    }
+
+    #[test]
+    fn algorithm_helper_returns_exactly_matching_suites() {
+        assert_eq!(
+            suites_for_algorithm(SignatureAlgorithm::MlDsa65),
+            vec![SuiteId::X25519MlKem768]
+        );
+        assert_eq!(
+            suites_for_algorithm(SignatureAlgorithm::MlDsa87),
+            vec![SuiteId::P384MlKem1024]
+        );
+    }
+}
