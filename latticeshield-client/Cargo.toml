@@ -19,13 +19,11 @@ path = "src/main.rs"
 latticeshield-crypto = { path = "../latticeshield-crypto" }
 tokio      = { workspace = true }
 anyhow     = { workspace = true }
-zeroize    = { workspace = true }
 tracing    = { workspace = true }
 tracing-subscriber = { workspace = true }
 clap       = { version = "4", features = ["derive"] }
 serde      = { workspace = true }
 toml       = "0.8"
-sha2       = { workspace = true }
 rand_core  = { workspace = true }
 
 [dev-dependencies]

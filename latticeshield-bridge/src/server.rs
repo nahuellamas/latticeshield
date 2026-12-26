@@ -80,9 +80,17 @@ pub async fn run(config: ValidConfig) -> anyhow::Result<()> {
     let identity = Arc::new(ServerIdentity::load(&config.signing_key_path).map_err(|e| {
         anyhow::anyhow!(
             "no se pudo cargar el keypair del servidor: {e}\n\
-                 Hint: ejecuta `latticeshield-bridge --keygen ./keys` para generar las claves."
+                 Hint: ejecuta `latticeshield-bridge keygen ./keys` para generar las claves."
         )
     })?);
+    // Protocolo v1 hasta T4.3c: solo una clave ML-DSA-65 sirve; falla antes de escuchar.
+    identity.v1_signing_key().map_err(|e| {
+        anyhow::anyhow!(
+            "{}: {e}\n\
+             Hint: ejecuta `latticeshield-bridge keygen ./keys --algorithm ml-dsa-65`.",
+            config.signing_key_path.display()
+        )
+    })?;
     info!(path = %config.signing_key_path.display(), "identidad del servidor cargada");
 
     // ── Cargar VK del cliente para autenticacion mutua (opcional) ───────────
@@ -92,6 +100,7 @@ pub async fn run(config: ValidConfig) -> anyhow::Result<()> {
             .as_ref()
             .expect("client_auth_enabled => client_vk_path is Some");
         let vk = ClientVerifyingIdentity::load(path)
+            .and_then(|vk| Ok(vk.v1_verifying_key().map(|_| vk)?))
             .map_err(|e| anyhow::anyhow!(
                 "no se pudo cargar la VK del cliente desde {}: {e}\n\
                  Hint: distribuye la VK del cliente en la ruta configurada en [auth].client_vk_path.",
@@ -101,6 +110,23 @@ pub async fn run(config: ValidConfig) -> anyhow::Result<()> {
         Some(Arc::new(vk))
     } else {
         None
+    };
+
+    // ── VK del cloud (opcional): si esta configurada debe cargarse, o no arrancamos.
+    // Sin esto los comandos del cloud se ejecutarian sin verificar la firma.
+    let cloud_vk = match &config.cloud_vk_path {
+        Some(path) => {
+            let vk = control_plane::load_cloud_vk(path).map_err(|e| {
+                anyhow::anyhow!(
+                    "no se pudo cargar la VK del cloud desde {}: {e}\n\
+                     Hint: copia la VK v2 del cloud en la ruta configurada en [control_plane].cloud_vk_path.",
+                    path.display()
+                )
+            })?;
+            info!(path = %path.display(), "VK del cloud cargada — los comandos del cloud se verifican por firma");
+            Some(Arc::new(vk))
+        }
+        None => None,
     };
 
     // ── VkShareStore — initialised once at startup, shared across handlers ───
@@ -146,13 +172,15 @@ pub async fn run(config: ValidConfig) -> anyhow::Result<()> {
         let path = config.admin_control_plane_vk_path.as_ref().expect(
             "admin_enabled => admin_control_plane_vk_path is Some — validado en Config::validate()",
         );
-        let cp_vk = crate::identity::ControlPlaneVerifyingIdentity::load(path).map_err(|e| {
-            anyhow::anyhow!(
-                "no se pudo cargar la VK del control plane desde {}: {e}\n\
+        let cp_vk = crate::identity::ControlPlaneVerifyingIdentity::load(path)
+            .and_then(|vk| Ok(vk.v1_verifying_key().map(|_| vk)?))
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no se pudo cargar la VK del control plane desde {}: {e}\n\
                  Hint: ejecuta `latticeshield-bridge admin-keygen ./keys` para generar las claves.",
-                path.display()
-            )
-        })?;
+                    path.display()
+                )
+            })?;
         let handle = crate::admin::spawn_admin_listener(
             config.admin_listen_addr,
             crate::admin::AdminServices {
@@ -236,7 +264,7 @@ pub async fn run(config: ValidConfig) -> anyhow::Result<()> {
         let id = Arc::clone(&identity);
         let cp_shutdown_rx = shutdown_rx.clone();
         Some(tokio::spawn(async move {
-            control_plane::start(cfg, ms, id, cmd_tx, cp_shutdown_rx).await;
+            control_plane::start(cfg, ms, id, cloud_vk, cmd_tx, cp_shutdown_rx).await;
         }))
     } else {
         None

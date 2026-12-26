@@ -158,21 +158,21 @@ pub fn decode_key_pair(
 /// Error reading or writing a key file; names the path, never the content.
 #[derive(Debug, Error)]
 pub enum KeyFileIoError {
-    #[error("{}: {source}", path.display())]
+    #[error("{}: {reason}", path.display())]
     Io {
         path: PathBuf,
-        source: std::io::Error,
+        reason: std::io::Error,
     },
-    #[error("{}: {source}", path.display())]
-    Format { path: PathBuf, source: KeyFileError },
+    #[error("{}: {reason}", path.display())]
+    Format { path: PathBuf, reason: KeyFileError },
     #[error("{}: signing key file has mode {mode:o}, readable or writable by group or others; run chmod 600", path.display())]
     InsecurePermissions { path: PathBuf, mode: u32 },
 }
 
 fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> KeyFileIoError + '_ {
-    move |source| KeyFileIoError::Io {
+    move |reason| KeyFileIoError::Io {
         path: path.to_path_buf(),
-        source,
+        reason,
     }
 }
 
@@ -280,9 +280,9 @@ fn read_bounded(
 }
 
 fn format_err(path: &Path) -> impl FnOnce(KeyFileError) -> KeyFileIoError + '_ {
-    move |source| KeyFileIoError::Format {
+    move |reason| KeyFileIoError::Format {
         path: path.to_path_buf(),
-        source,
+        reason,
     }
 }
 

@@ -1,22 +1,71 @@
-//! Par de claves de largo plazo del servidor para autenticacion ML-DSA-65.
+//! Claves de largo plazo del bridge en formato v2 (`LSK2`, ML-DSA-65 o ML-DSA-87).
 //!
 //! El `ServerIdentity` se carga una vez al arrancar el bridge y se comparte
-//! entre sesiones via `Arc`. La `SigningKey` se zeroiza del buffer de lectura
-//! inmediatamente despues de deserializar.
+//! entre sesiones via `Arc`. Los archivos se leen y escriben solo con
+//! `latticeshield_crypto::keyfile` (signing key 0600, verifying key 0644).
 //!
 //! Convencion de archivos:
 //!   - `server.sk` — clave de firma    (0o600, secreta)
 //!   - `server.vk` — clave de verificacion (0o644, publica — distribuir a clientes)
+//!
+//! El handshake sigue en protocolo v1 hasta T4.3c: los metodos `v1_*` dan las
+//! claves v1 a traves del adaptador temporal (solo ML-DSA-65).
+//! TODO(T4.3e): quitar los metodos `v1_*` con el protocolo v1.
 
-use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use latticeshield_crypto::{
-    generate_keypair, SigningKey, VerifyingKey, SIGNING_KEY_LEN, VERIFYING_KEY_LEN,
-};
-use zeroize::Zeroize;
+use latticeshield_crypto::keyfile::{self, KeyFileError, KeyFileIoError};
+use latticeshield_crypto::sig::{self, SigningKey, VerifyingKey};
+use latticeshield_crypto::suite::SignatureAlgorithm;
+use latticeshield_crypto::V1KeyError;
+
+/// Comando que genera las claves del bridge (server.* y admin.*).
+const BRIDGE_KEYGEN_HINT: &str =
+    "latticeshield-bridge keygen <dir> (o latticeshield-bridge admin-keygen <dir> para admin.*)";
+/// Comando que genera la clave del cliente.
+const CLIENT_KEYGEN_HINT: &str = "latticeshield keygen client <dir>";
+
+/// Parser de `--algorithm` (`ml-dsa-65` / `ml-dsa-87`) para `latticeshield-bridge` y
+/// `latticeshield keygen`. El default sigue siendo ML-DSA-65 mientras el wire sea protocolo v1.
+pub fn algorithm_value_parser() -> impl clap::builder::TypedValueParser<Value = SignatureAlgorithm>
+{
+    use clap::builder::TypedValueParser;
+    clap::builder::PossibleValuesParser::new(
+        SignatureAlgorithm::ALL.map(SignatureAlgorithm::cli_name),
+    )
+    .map(|s| {
+        s.parse()
+            .expect("possible values are the command-line names")
+    })
+}
+
+/// Convierte un error de archivo de clave en un error para el operador; un archivo
+/// sin el encabezado v2 nombra el comando que regenera la clave.
+fn key_file_error(e: KeyFileIoError, keygen: &str) -> anyhow::Error {
+    match e {
+        KeyFileIoError::Format {
+            reason: KeyFileError::BadMagic,
+            ..
+        } => anyhow::anyhow!("{e}; genera una clave nueva con: {keygen}"),
+        e => e.into(),
+    }
+}
+
+/// Genera un par de claves de `alg` y lo guarda en `dir/<stem>.sk` (0600) y
+/// `dir/<stem>.vk` (0644). Devuelve la verifying key.
+pub fn save_key_pair(
+    dir: &Path,
+    stem: &str,
+    alg: SignatureAlgorithm,
+) -> anyhow::Result<VerifyingKey> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("creando directorio {}", dir.display()))?;
+    let (sk, vk) = sig::generate(alg, &mut rand_core::OsRng);
+    keyfile::save_signing_key(&dir.join(format!("{stem}.sk")), &sk)?;
+    keyfile::save_verifying_key(&dir.join(format!("{stem}.vk")), &vk)?;
+    Ok(vk)
+}
 
 /// Par de claves de largo plazo del servidor.
 ///
@@ -30,114 +79,50 @@ pub struct ServerIdentity {
 }
 
 impl ServerIdentity {
-    /// Carga el par de claves desde disco.
+    /// Carga el par de claves v2 desde `sk_path` y el `.vk` del mismo nombre.
     ///
-    /// - `sk_path`: ruta al archivo `server.sk`
-    /// - La `VerifyingKey` se carga desde el mismo directorio con extension `.vk`
-    ///
-    /// Falla si:
-    ///   - El archivo `.sk` no existe o no es legible
-    ///   - Los permisos del `.sk` no son exactamente `0o600`
-    ///   - Los bytes no tienen el tamano correcto
+    /// Falla si un archivo falta, no es un archivo de clave v2, el `.sk` es
+    /// accesible por grupo u otros, o las dos claves no forman un par.
     pub fn load(sk_path: &Path) -> anyhow::Result<Self> {
-        // Verificar permisos del archivo de clave privada
-        let metadata = std::fs::metadata(sk_path)
-            .with_context(|| format!("no se puede acceder a {}", sk_path.display()))?;
-
-        let mode = metadata.permissions().mode() & 0o777;
-        if mode != 0o600 {
+        let signing_key = keyfile::load_signing_key(sk_path)
+            .map_err(|e| key_file_error(e, BRIDGE_KEYGEN_HINT))?;
+        let vk_path = vk_path_from(sk_path);
+        let verifying_key = keyfile::load_verifying_key(&vk_path)
+            .map_err(|e| key_file_error(e, BRIDGE_KEYGEN_HINT))?;
+        if signing_key.verifying_key() != verifying_key {
             anyhow::bail!(
-                "permisos inseguros en {}: {:o} (debe ser 0600 — ejecuta: chmod 600 {})",
-                sk_path.display(),
-                mode,
+                "{} no corresponde a {}; regenera el par de claves con: {BRIDGE_KEYGEN_HINT}",
+                vk_path.display(),
                 sk_path.display()
             );
         }
-
-        // Cargar signing key — zeroizar el buffer de lectura despues de deserializar
-        let mut sk_buf = [0u8; SIGNING_KEY_LEN];
-        std::fs::File::open(sk_path)
-            .with_context(|| format!("abriendo {}", sk_path.display()))?
-            .read_exact(&mut sk_buf)
-            .context("leyendo signing key — archivo truncado?")?;
-
-        let signing_key = SigningKey::from_bytes(&sk_buf)
-            .map_err(|e| anyhow::anyhow!("signing key invalida en {}: {e}", sk_path.display()))?;
-
-        sk_buf.zeroize();
-
-        // Cargar verifying key
-        let vk_path = vk_path_from(sk_path);
-        let mut vk_buf = [0u8; VERIFYING_KEY_LEN];
-        std::fs::File::open(&vk_path)
-            .with_context(|| {
-                format!(
-                    "abriendo {} — existe server.vk junto a server.sk?",
-                    vk_path.display()
-                )
-            })?
-            .read_exact(&mut vk_buf)
-            .context("leyendo verifying key — archivo truncado?")?;
-
-        let verifying_key = VerifyingKey::from_bytes(&vk_buf)
-            .map_err(|e| anyhow::anyhow!("verifying key invalida en {}: {e}", vk_path.display()))?;
-
         Ok(Self {
             signing_key,
             verifying_key,
         })
     }
 
-    /// Genera un par de claves nuevo y los guarda en `dir/server.sk` y `dir/server.vk`.
-    ///
-    /// - `server.sk` se crea con permisos `0o600` desde el momento de creacion
-    /// - `server.vk` se crea con permisos `0o644`
-    ///
-    /// Distribuir `server.vk` a todos los clientes antes de arrancar el bridge.
-    pub fn generate_and_save(dir: &Path) -> anyhow::Result<()> {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("creando directorio {}", dir.display()))?;
-
-        let (sk, vk) = generate_keypair(&mut rand_core::OsRng);
-
-        let sk_path = dir.join("server.sk");
-        let vk_path = dir.join("server.vk");
-
-        // Escribir signing key con permisos 0o600 desde creacion (sin race window)
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&sk_path)
-            .with_context(|| format!("creando {}", sk_path.display()))?
-            .write_all(sk.to_bytes())
-            .context("escribiendo signing key")?;
-
-        // Escribir verifying key con permisos 0o644
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o644)
-            .open(&vk_path)
-            .with_context(|| format!("creando {}", vk_path.display()))?
-            .write_all(vk.to_bytes())
-            .context("escribiendo verifying key")?;
-
+    /// Genera un par de claves de `alg` en `dir/server.sk` y `dir/server.vk`
+    /// e imprime las rutas, el algoritmo y la huella SHA-384 de la verifying key.
+    pub fn generate_and_save(dir: &Path, alg: SignatureAlgorithm) -> anyhow::Result<()> {
+        let vk = save_key_pair(dir, "server", alg)?;
         println!("Keypair generado exitosamente:");
         println!(
             "  Signing key:    {} (0600 — mantener SECRETO)",
-            sk_path.display()
+            dir.join("server.sk").display()
         );
         println!(
             "  Verifying key:  {} (0644 — distribuir a clientes out-of-band)",
-            vk_path.display()
+            dir.join("server.vk").display()
         );
-
+        println!("  Algorithm:      {}", alg);
+        println!("  Fingerprint:    SHA-384:{}", keyfile::fingerprint(&vk));
         Ok(())
+    }
+
+    /// Clave de firma v1 para el handshake v1 (adaptador temporal, solo ML-DSA-65).
+    pub fn v1_signing_key(&self) -> Result<latticeshield_crypto::SigningKey, V1KeyError> {
+        latticeshield_crypto::v1_signing_key(&self.signing_key)
     }
 }
 
@@ -145,169 +130,97 @@ fn vk_path_from(sk_path: &Path) -> PathBuf {
     sk_path.with_extension("vk")
 }
 
-/// Error al cargar una identidad de cliente.
-#[derive(Debug)]
-pub enum IdentityError {
-    Io(std::io::Error),
-    InvalidSize { expected: usize, found: usize },
-    InvalidKey(String),
-}
-
-impl std::fmt::Display for IdentityError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            IdentityError::Io(e) => write!(f, "archivo no encontrado o no legible: {e}"),
-            IdentityError::InvalidSize { expected, found } => {
-                write!(
-                    f,
-                    "tamano de archivo invalido: esperado {expected} bytes, encontrado {found}"
-                )
-            }
-            IdentityError::InvalidKey(msg) => write!(f, "clave de verificacion invalida: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for IdentityError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            IdentityError::Io(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<std::io::Error> for IdentityError {
-    fn from(e: std::io::Error) -> Self {
-        IdentityError::Io(e)
-    }
-}
-
 /// Clave de verificacion publica de un cliente para autenticacion mutua.
 ///
 /// Se carga una vez al arrancar via `ClientVerifyingIdentity::load()` y se
 /// comparte entre tareas de sesion como `Arc<ClientVerifyingIdentity>`.
-///
-/// No requiere chequeo de permisos — la VK es material publico.
 #[derive(Debug)]
 pub struct ClientVerifyingIdentity {
     pub verifying_key: VerifyingKey,
 }
 
 impl ClientVerifyingIdentity {
-    /// Carga la clave de verificacion del cliente desde disco.
-    ///
-    /// Falla si:
-    ///   - El archivo no existe o no es legible
-    ///   - El archivo no tiene exactamente `VERIFYING_KEY_LEN` bytes
-    ///   - Los bytes no representan una VK valida
-    pub fn load(vk_path: &Path) -> Result<Self, IdentityError> {
-        let data = std::fs::read(vk_path)?;
-
-        if data.len() != VERIFYING_KEY_LEN {
-            return Err(IdentityError::InvalidSize {
-                expected: VERIFYING_KEY_LEN,
-                found: data.len(),
-            });
-        }
-
-        let buf: &[u8; VERIFYING_KEY_LEN] = data.as_slice().try_into().expect("len ya validado");
-        let verifying_key =
-            VerifyingKey::from_bytes(buf).map_err(|e| IdentityError::InvalidKey(e.to_string()))?;
-
+    /// Carga la verifying key v2 del cliente (`[auth].client_vk_path`).
+    pub fn load(vk_path: &Path) -> anyhow::Result<Self> {
+        let verifying_key = keyfile::load_verifying_key(vk_path)
+            .map_err(|e| key_file_error(e, CLIENT_KEYGEN_HINT))?;
         Ok(Self { verifying_key })
+    }
+
+    /// Verifying key v1 para el handshake v1 (adaptador temporal, solo ML-DSA-65).
+    pub fn v1_verifying_key(&self) -> Result<latticeshield_crypto::VerifyingKey, V1KeyError> {
+        latticeshield_crypto::v1_verifying_key(&self.verifying_key)
     }
 }
 
 /// Clave de verificacion publica del control plane para el canal admin PQC.
-/// No requiere chequeo de permisos — la VK es material publico.
 #[derive(Debug)]
 pub struct ControlPlaneVerifyingIdentity {
     pub verifying_key: VerifyingKey,
 }
 
 impl ControlPlaneVerifyingIdentity {
-    /// Carga la clave de verificacion del control plane desde disco.
-    ///
-    /// Falla si:
-    ///   - El archivo no existe o no es legible
-    ///   - El archivo no tiene exactamente `VERIFYING_KEY_LEN` bytes
-    ///   - Los bytes no representan una VK valida
-    pub fn load(vk_path: &Path) -> Result<Self, IdentityError> {
-        let data = std::fs::read(vk_path)?;
-
-        if data.len() != VERIFYING_KEY_LEN {
-            return Err(IdentityError::InvalidSize {
-                expected: VERIFYING_KEY_LEN,
-                found: data.len(),
-            });
-        }
-
-        let buf: &[u8; VERIFYING_KEY_LEN] = data.as_slice().try_into().expect("len ya validado");
-        let verifying_key =
-            VerifyingKey::from_bytes(buf).map_err(|e| IdentityError::InvalidKey(e.to_string()))?;
-
+    /// Carga la verifying key v2 del control plane (`[admin].control_plane_vk_path`).
+    pub fn load(vk_path: &Path) -> anyhow::Result<Self> {
+        let verifying_key = keyfile::load_verifying_key(vk_path)
+            .map_err(|e| key_file_error(e, BRIDGE_KEYGEN_HINT))?;
         Ok(Self { verifying_key })
+    }
+
+    /// Verifying key v1 para el handshake v1 (adaptador temporal, solo ML-DSA-65).
+    pub fn v1_verifying_key(&self) -> Result<latticeshield_crypto::VerifyingKey, V1KeyError> {
+        latticeshield_crypto::v1_verifying_key(&self.verifying_key)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    const ML65: SignatureAlgorithm = SignatureAlgorithm::MlDsa65;
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    fn write_mode(p: &Path, bytes: &[u8], mode: u32) {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(p)
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+    }
+
+    fn load_err(r: anyhow::Result<impl Sized>) -> String {
+        format!("{:#}", r.map(|_| ()).unwrap_err())
+    }
 
     // -------------------------------------------------------------------------
     // generate_and_save
     // -------------------------------------------------------------------------
 
     #[test]
-    fn generate_creates_both_files() {
-        let dir = tempfile::tempdir().unwrap();
-        ServerIdentity::generate_and_save(dir.path()).unwrap();
-        assert!(dir.path().join("server.sk").exists());
-        assert!(dir.path().join("server.vk").exists());
-    }
-
-    #[test]
-    fn generate_sk_has_correct_permissions() {
-        let dir = tempfile::tempdir().unwrap();
-        ServerIdentity::generate_and_save(dir.path()).unwrap();
-        let mode = std::fs::metadata(dir.path().join("server.sk"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600, "server.sk debe ser 0600, es {:o}", mode);
-    }
-
-    #[test]
-    fn generate_vk_has_correct_permissions() {
-        let dir = tempfile::tempdir().unwrap();
-        ServerIdentity::generate_and_save(dir.path()).unwrap();
-        let mode = std::fs::metadata(dir.path().join("server.vk"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o644, "server.vk debe ser 0644, es {:o}", mode);
-    }
-
-    #[test]
-    fn generate_files_have_correct_size() {
-        let dir = tempfile::tempdir().unwrap();
-        ServerIdentity::generate_and_save(dir.path()).unwrap();
-        assert_eq!(
-            std::fs::metadata(dir.path().join("server.sk"))
-                .unwrap()
-                .len(),
-            SIGNING_KEY_LEN as u64
-        );
-        assert_eq!(
-            std::fs::metadata(dir.path().join("server.vk"))
-                .unwrap()
-                .len(),
-            VERIFYING_KEY_LEN as u64
-        );
+    fn generate_writes_v2_files_with_modes_and_sizes() {
+        for (alg, vk_len) in [(ML65, 1952), (SignatureAlgorithm::MlDsa87, 2592)] {
+            let dir = tempfile::tempdir().unwrap();
+            ServerIdentity::generate_and_save(dir.path(), alg).unwrap();
+            let sk = std::fs::read(dir.path().join("server.sk")).unwrap();
+            let vk = std::fs::read(dir.path().join("server.vk")).unwrap();
+            assert_eq!(&sk[..4], b"LSK2");
+            assert_eq!(&vk[..4], b"LSK2");
+            assert_eq!(sk.len(), 38, "seed-form signing key file");
+            assert_eq!(vk.len(), 6 + vk_len);
+            assert_eq!(mode(&dir.path().join("server.sk")), 0o600);
+            assert_eq!(mode(&dir.path().join("server.vk")), 0o644);
+            let id = ServerIdentity::load(&dir.path().join("server.sk")).unwrap();
+            assert_eq!(id.verifying_key.algorithm(), alg);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -315,206 +228,175 @@ mod tests {
     // -------------------------------------------------------------------------
 
     #[test]
-    fn load_roundtrip_ok() {
+    fn load_roundtrip_ok_and_v1_adapter_for_ml_dsa_65() {
         let dir = tempfile::tempdir().unwrap();
-        ServerIdentity::generate_and_save(dir.path()).unwrap();
-        ServerIdentity::load(&dir.path().join("server.sk")).unwrap();
+        ServerIdentity::generate_and_save(dir.path(), ML65).unwrap();
+        let id = ServerIdentity::load(&dir.path().join("server.sk")).unwrap();
+        assert_eq!(id.signing_key.verifying_key(), id.verifying_key);
+        assert!(id.v1_signing_key().is_ok());
+    }
+
+    #[test]
+    fn ml_dsa_87_identity_has_no_v1_key() {
+        let dir = tempfile::tempdir().unwrap();
+        ServerIdentity::generate_and_save(dir.path(), SignatureAlgorithm::MlDsa87).unwrap();
+        let id = ServerIdentity::load(&dir.path().join("server.sk")).unwrap();
+        let err = id.v1_signing_key().map(|_| ()).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "this build still speaks protocol v1, which needs an ML-DSA-65 key"
+        );
+        let vk = ClientVerifyingIdentity::load(&dir.path().join("server.vk")).unwrap();
+        assert!(vk.v1_verifying_key().is_err());
     }
 
     #[test]
     fn load_fails_on_wrong_sk_permissions() {
         let dir = tempfile::tempdir().unwrap();
-        ServerIdentity::generate_and_save(dir.path()).unwrap();
+        ServerIdentity::generate_and_save(dir.path(), ML65).unwrap();
         let sk_path = dir.path().join("server.sk");
+        let before = std::fs::read(&sk_path).unwrap();
         std::fs::set_permissions(&sk_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let err = ServerIdentity::load(&sk_path)
-            .map(|_| ())
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("permisos inseguros"), "{err}");
+        let err = load_err(ServerIdentity::load(&sk_path));
+        assert!(err.contains("mode 644"), "{err}");
+        assert!(err.contains("chmod 600"), "{err}");
+        assert_eq!(std::fs::read(&sk_path).unwrap(), before, "file untouched");
+        assert_eq!(mode(&sk_path), 0o644, "mode untouched");
     }
 
     #[test]
     fn load_fails_when_sk_missing() {
         let dir = tempfile::tempdir().unwrap();
-        let err = ServerIdentity::load(&dir.path().join("server.sk"))
-            .map(|_| ())
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("no se puede acceder"), "{err}");
+        let err = load_err(ServerIdentity::load(&dir.path().join("server.sk")));
+        assert!(err.contains("server.sk"), "{err}");
     }
 
     #[test]
     fn load_fails_when_vk_missing() {
         let dir = tempfile::tempdir().unwrap();
-        ServerIdentity::generate_and_save(dir.path()).unwrap();
+        ServerIdentity::generate_and_save(dir.path(), ML65).unwrap();
         std::fs::remove_file(dir.path().join("server.vk")).unwrap();
-        let err = ServerIdentity::load(&dir.path().join("server.sk"))
-            .map(|_| ())
-            .unwrap_err()
-            .to_string();
+        let err = load_err(ServerIdentity::load(&dir.path().join("server.sk")));
         assert!(err.contains("server.vk"), "{err}");
     }
 
     #[test]
-    fn load_fails_on_truncated_sk() {
+    fn load_fails_when_vk_belongs_to_another_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        ServerIdentity::generate_and_save(dir.path(), ML65).unwrap();
+        ServerIdentity::generate_and_save(other.path(), ML65).unwrap();
+        std::fs::copy(other.path().join("server.vk"), dir.path().join("server.vk")).unwrap();
+        let err = load_err(ServerIdentity::load(&dir.path().join("server.sk")));
+        assert!(err.contains("no corresponde a"), "{err}");
+    }
+
+    #[test]
+    fn raw_v1_signing_key_file_is_refused_with_regenerate_message() {
         let dir = tempfile::tempdir().unwrap();
         let sk_path = dir.path().join("server.sk");
-        // Crear un .sk con datos basura de tamaño incorrecto (permisos 0o600)
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&sk_path)
-            .unwrap()
-            .write_all(&[0u8; 16])
-            .unwrap();
-        let err = ServerIdentity::load(&sk_path)
-            .map(|_| ())
-            .unwrap_err()
-            .to_string();
+        write_mode(&sk_path, &[7u8; 4032], 0o600);
+        write_mode(&dir.path().join("server.vk"), &[7u8; 1952], 0o644);
+        let err = load_err(ServerIdentity::load(&sk_path));
+        assert!(err.contains("server.sk"), "{err}");
+        assert!(err.contains("missing header"), "{err}");
+        assert!(err.contains("latticeshield-bridge keygen <dir>"), "{err}");
+        assert_eq!(
+            std::fs::read(&sk_path).unwrap().len(),
+            4032,
+            "file untouched"
+        );
+    }
+
+    #[test]
+    fn raw_v1_verifying_key_files_are_refused_with_regenerate_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let vk_path = dir.path().join("client.vk");
+        std::fs::write(&vk_path, [7u8; 1952]).unwrap();
+        let err = load_err(ClientVerifyingIdentity::load(&vk_path));
+        assert!(err.contains("missing header"), "{err}");
+        assert!(err.contains("latticeshield keygen client <dir>"), "{err}");
+        let err = load_err(ControlPlaneVerifyingIdentity::load(&vk_path));
+        assert!(err.contains("missing header"), "{err}");
         assert!(
-            err.contains("truncado") || err.contains("failed to fill"),
+            err.contains("latticeshield-bridge admin-keygen <dir>"),
             "{err}"
         );
     }
 
     // -------------------------------------------------------------------------
-    // ClientVerifyingIdentity
+    // ClientVerifyingIdentity / ControlPlaneVerifyingIdentity
     // -------------------------------------------------------------------------
 
     #[test]
-    fn client_vk_load_roundtrip_ok() {
+    fn verifying_identities_load_v2_files_and_convert_to_v1() {
         let dir = tempfile::tempdir().unwrap();
-        // Generar un keypair de servidor y reusar la VK como VK de cliente
-        ServerIdentity::generate_and_save(dir.path()).unwrap();
+        let vk = save_key_pair(dir.path(), "admin", ML65).unwrap();
+        let path = dir.path().join("admin.vk");
+        let c = ClientVerifyingIdentity::load(&path).unwrap();
+        let cp = ControlPlaneVerifyingIdentity::load(&path).unwrap();
+        assert_eq!(c.verifying_key, vk);
+        assert_eq!(cp.verifying_key, vk);
+        assert_eq!(c.v1_verifying_key().unwrap().to_bytes()[..], *vk.as_bytes());
+        assert_eq!(
+            cp.v1_verifying_key().unwrap().to_bytes()[..],
+            *vk.as_bytes()
+        );
+        assert_eq!(mode(&dir.path().join("admin.sk")), 0o600);
+        assert_eq!(mode(&path), 0o644);
+    }
+
+    #[test]
+    fn verifying_identities_reject_missing_and_signing_key_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nonexistent.vk");
+        assert!(load_err(ClientVerifyingIdentity::load(&missing)).contains("nonexistent.vk"));
+        assert!(load_err(ControlPlaneVerifyingIdentity::load(&missing)).contains("nonexistent.vk"));
+        save_key_pair(dir.path(), "admin", ML65).unwrap();
+        let sk = dir.path().join("admin.sk");
+        assert!(
+            load_err(ClientVerifyingIdentity::load(&sk)).contains("expected a Verifying key file")
+        );
+    }
+
+    #[test]
+    fn truncated_and_over_long_signing_key_files_are_refused() {
+        for len in [37usize, 39] {
+            let dir = tempfile::tempdir().unwrap();
+            ServerIdentity::generate_and_save(dir.path(), ML65).unwrap();
+            let sk_path = dir.path().join("server.sk");
+            let mut bytes = std::fs::read(&sk_path).unwrap();
+            bytes.resize(len, 0);
+            write_mode(&sk_path, &bytes, 0o600);
+            let err = load_err(ServerIdentity::load(&sk_path));
+            assert!(err.contains("server.sk"), "{len}: {err}");
+        }
+    }
+
+    #[test]
+    fn pair_mixing_ml_dsa_65_and_87_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        ServerIdentity::generate_and_save(dir.path(), ML65).unwrap();
+        ServerIdentity::generate_and_save(other.path(), SignatureAlgorithm::MlDsa87).unwrap();
+        std::fs::copy(other.path().join("server.vk"), dir.path().join("server.vk")).unwrap();
+        assert!(ServerIdentity::load(&dir.path().join("server.sk")).is_err());
+    }
+
+    #[test]
+    fn swapped_key_kinds_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        ServerIdentity::generate_and_save(dir.path(), ML65).unwrap();
+        let sk_path = dir.path().join("server.sk");
         let vk_path = dir.path().join("server.vk");
-        // Cargar como ClientVerifyingIdentity
-        ClientVerifyingIdentity::load(&vk_path).unwrap();
-    }
-
-    #[test]
-    fn client_vk_load_wrong_size_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let vk_path = dir.path().join("client.vk");
-        // Escribir un archivo con tamano incorrecto
-        std::fs::write(&vk_path, [0u8; 16]).unwrap();
-        let err = ClientVerifyingIdentity::load(&vk_path).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                IdentityError::InvalidSize {
-                    expected: VERIFYING_KEY_LEN,
-                    ..
-                }
-            ),
-            "error inesperado: {err}"
+        let (sk, vk) = (
+            std::fs::read(&sk_path).unwrap(),
+            std::fs::read(&vk_path).unwrap(),
         );
-    }
-
-    #[test]
-    fn client_vk_load_missing_file_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let vk_path = dir.path().join("nonexistent.vk");
-        let err = ClientVerifyingIdentity::load(&vk_path).unwrap_err();
-        assert!(
-            matches!(err, IdentityError::Io(_)),
-            "error inesperado: {err}"
-        );
-    }
-
-    // -------------------------------------------------------------------------
-    // ControlPlaneVerifyingIdentity
-    // -------------------------------------------------------------------------
-
-    #[test]
-    fn cp_vk_load_roundtrip_ok() {
-        let dir = tempfile::tempdir().unwrap();
-        ServerIdentity::generate_and_save(dir.path()).unwrap();
-        let vk_path = dir.path().join("server.vk");
-        ControlPlaneVerifyingIdentity::load(&vk_path).unwrap();
-    }
-
-    #[test]
-    fn cp_vk_load_wrong_size_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let vk_path = dir.path().join("cp.vk");
-        std::fs::write(&vk_path, [0u8; 16]).unwrap();
-        let err = ControlPlaneVerifyingIdentity::load(&vk_path).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                IdentityError::InvalidSize {
-                    expected: VERIFYING_KEY_LEN,
-                    ..
-                }
-            ),
-            "error inesperado: {err}"
-        );
-    }
-
-    #[test]
-    fn cp_vk_load_missing_file_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let vk_path = dir.path().join("nonexistent_cp.vk");
-        let err = ControlPlaneVerifyingIdentity::load(&vk_path).unwrap_err();
-        assert!(
-            matches!(err, IdentityError::Io(_)),
-            "error inesperado: {err}"
-        );
-    }
-
-    #[test]
-    fn cp_vk_generated_by_admin_keygen_is_loadable() {
-        let dir = tempfile::tempdir().unwrap();
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let (sk, vk) = latticeshield_crypto::generate_keypair(&mut rand_core::OsRng);
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(dir.path().join("admin.sk"))
-            .unwrap()
-            .write_all(sk.to_bytes())
-            .unwrap();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o644)
-            .open(dir.path().join("admin.vk"))
-            .unwrap()
-            .write_all(vk.to_bytes())
-            .unwrap();
-        ControlPlaneVerifyingIdentity::load(&dir.path().join("admin.vk")).unwrap();
-        assert_eq!(
-            std::fs::metadata(dir.path().join("admin.sk"))
-                .unwrap()
-                .len(),
-            latticeshield_crypto::SIGNING_KEY_LEN as u64
-        );
-        assert_eq!(
-            std::fs::metadata(dir.path().join("admin.vk"))
-                .unwrap()
-                .len(),
-            latticeshield_crypto::VERIFYING_KEY_LEN as u64
-        );
-        // Verificar permisos de los archivos generados
-        let sk_path = dir.path().join("admin.sk");
-        let vk_path = dir.path().join("admin.vk");
-        assert_eq!(
-            std::fs::metadata(&sk_path).unwrap().permissions().mode() & 0o777,
-            0o600,
-            "admin.sk debe tener permisos 0o600"
-        );
-        assert_eq!(
-            std::fs::metadata(&vk_path).unwrap().permissions().mode() & 0o777,
-            0o644,
-            "admin.vk debe tener permisos 0o644"
-        );
+        write_mode(&sk_path, &vk, 0o600);
+        write_mode(&vk_path, &sk, 0o644);
+        let err = load_err(ServerIdentity::load(&sk_path));
+        assert!(err.contains("server.sk"), "{err}");
+        assert!(err.contains("expected a Signing key file"), "{err}");
     }
 }

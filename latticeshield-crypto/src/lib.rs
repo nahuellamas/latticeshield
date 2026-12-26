@@ -18,6 +18,7 @@ pub use handshake::{
     SERVER_HELLO_SIGNED_LEN,
 };
 pub use signing::{
-    generate_keypair, sign, verify, Signature, SigningError, SigningKey, VerifyingKey,
-    SIGNATURE_LEN, SIGNING_KEY_LEN, VERIFYING_KEY_LEN,
+    generate_keypair, sign, v1_signing_key, v1_verifying_key, verify, Signature, SigningError,
+    SigningKey, V1KeyError, VerifyingKey, SIGNATURE_LEN, SIGNING_KEY_LEN, VERIFYING_KEY_LEN,
 };
+// TODO(T4.3e): remove v1_signing_key, v1_verifying_key and V1KeyError with protocol v1.

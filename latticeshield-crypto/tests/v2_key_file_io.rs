@@ -67,7 +67,7 @@ fn sk_err(r: Result<SigningKey, KeyFileIoError>) -> KeyFileIoError {
 
 fn format_err(e: KeyFileIoError) -> KeyFileError {
     match e {
-        KeyFileIoError::Format { source, .. } => source,
+        KeyFileIoError::Format { reason, .. } => reason,
         o => panic!("expected a format error, got {o:?}"),
     }
 }
@@ -169,7 +169,7 @@ fn missing_directory_empty_and_truncated_files_give_typed_errors() {
         load_verifying_key(&missing).unwrap_err(),
     ] {
         assert!(
-            matches!(&e, KeyFileIoError::Io { path, source } if path == &missing && source.kind() == std::io::ErrorKind::NotFound),
+            matches!(&e, KeyFileIoError::Io { path, reason } if path == &missing && reason.kind() == std::io::ErrorKind::NotFound),
             "{e:?}"
         );
     }
@@ -256,8 +256,8 @@ fn a_failed_write_leaves_the_existing_file_and_no_temporary_file() {
 }
 
 fn not_regular(e: &KeyFileIoError, p: &Path) -> bool {
-    matches!(e, KeyFileIoError::Io { path, source }
-        if path == p && source.kind() == std::io::ErrorKind::InvalidInput)
+    matches!(e, KeyFileIoError::Io { path, reason }
+        if path == p && reason.kind() == std::io::ErrorKind::InvalidInput)
 }
 
 /// Runs `f` in a thread; fails the test if it has not returned within 2 s.
@@ -350,7 +350,7 @@ fn oversized_files_are_length_errors_and_errors_never_show_the_content() {
     assert!(matches!(
         &e,
         KeyFileIoError::Format {
-            source: KeyFileError::WrongLength { expected: 32, .. },
+            reason: KeyFileError::WrongLength { expected: 32, .. },
             ..
         }
     ));
@@ -368,5 +368,51 @@ fn oversized_files_are_length_errors_and_errors_never_show_the_content() {
             !t.contains("AAAA") && !t.contains("4141") && !t.contains("65, 65"),
             "{t}"
         );
+    }
+}
+
+/// The chain as `anyhow` renders it: `{:#}` joins every cause with ": ", `{:?}`
+/// adds a "Caused by:" section per inner source.
+fn anyhow_renderings(e: &(dyn std::error::Error + 'static)) -> [String; 2] {
+    let mut alt = e.to_string();
+    let mut dbg = e.to_string();
+    let mut cur = e.source();
+    if cur.is_some() {
+        dbg.push_str("\n\nCaused by:");
+    }
+    while let Some(s) = cur {
+        alt.push_str(&format!(": {s}"));
+        dbg.push_str(&format!("\n    {s}"));
+        cur = s.source();
+    }
+    [alt, dbg]
+}
+
+/// Each error names the path and the reason, and the rendered chain says the
+/// reason once (no inner source repeating the outer message).
+#[test]
+fn error_chain_states_path_and_reason_once() {
+    let _g = lock();
+    let d = Scratch::new("chain");
+    let missing = d.path("missing.vk");
+    let raw = d.path("raw.vk");
+    fs::write(&raw, [7u8; 64]).unwrap();
+    let cases = [
+        (
+            load_verifying_key(&missing).unwrap_err(),
+            missing.clone(),
+            fs::metadata(&missing).unwrap_err().to_string(),
+        ),
+        (
+            load_verifying_key(&raw).unwrap_err(),
+            raw.clone(),
+            KeyFileError::BadMagic.to_string(),
+        ),
+    ];
+    for (e, path, reason) in cases {
+        for text in anyhow_renderings(&e) {
+            assert!(text.contains(&path.display().to_string()), "{text}");
+            assert_eq!(text.matches(&reason).count(), 1, "{text}");
+        }
     }
 }

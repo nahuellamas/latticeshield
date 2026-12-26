@@ -48,6 +48,16 @@ All notable changes to LatticeShield will be documented in this file.
   configuration that accepts the public dummy client key is refused. The v1
   channel is unchanged; none of this is used by the protocol yet.
 
+### Changed
+
+- Key files of the bridge, client and CLI are now v2 key files (`LSK2`); keys
+  in the old format are refused: regenerate them. `latticeshield-bridge keygen`,
+  `admin-keygen` and `latticeshield keygen server|client` take `--algorithm
+  ml-dsa-65|ml-dsa-87` (default `ml-dsa-65`); fingerprints are SHA-384; the
+  VK-share and control-plane registration JSON carry `algorithm` and
+  `fingerprint`. The wire is still protocol v1 in this step, so the bridge and
+  client need ML-DSA-65 keys.
+
 ### Fixed
 
 - `install.sh` checks authentication only for the host verification uses

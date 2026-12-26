@@ -93,8 +93,10 @@ where
         let server = ServerHandshake::new(&mut OsRng);
 
         // Firma el ServerHello con la clave de largo plazo — VK pre-shared en el cliente
+        // Protocolo v1 hasta T4.3c: clave v1 via el adaptador temporal.
+        let v1_sk = ctx.identity.v1_signing_key()?;
         let hello_bytes = server
-            .server_hello_signed_bytes(&ctx.identity.signing_key, &mut OsRng)
+            .server_hello_signed_bytes(&v1_sk, &mut OsRng)
             .context("firma del ServerHello")?;
 
         client_w
@@ -116,7 +118,7 @@ where
                     .context("lectura ClientResponse firmado")?;
                 debug!(%peer, "ClientResponse firmado recibido ({} bytes)", CLIENT_RESPONSE_SIGNED_LEN);
                 server
-                    .complete_from_wire_signed(&buf, &client_identity.verifying_key)
+                    .complete_from_wire_signed(&buf, &client_identity.v1_verifying_key()?)
                     .map_err(|e| {
                         warn!(%peer, "autenticacion del cliente fallida: {e}");
                         anyhow::anyhow!("client authentication failed: {e}")

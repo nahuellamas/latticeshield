@@ -2009,7 +2009,6 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -2022,7 +2021,6 @@ dependencies = [
  "url",
  "uuid",
  "wiremock",
- "zeroize",
 ]
 
 [[package]]
@@ -2054,13 +2052,11 @@ dependencies = [
  "rand 0.8.6",
  "rand_core 0.6.4",
  "serde",
- "sha2 0.10.9",
  "tempfile",
  "tokio",
  "toml",
  "tracing",
  "tracing-subscriber",
- "zeroize",
 ]
 
 [[package]]
