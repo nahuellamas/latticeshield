@@ -253,10 +253,9 @@ pub struct ControlPlaneConfig {
     #[serde(default = "default_cp_interval")]
     pub heartbeat_interval_secs: u64,
     pub install_token: Option<String>,
-    /// Path to the cloud's ML-DSA-65 verifying key (optional).
-    /// When set, the bridge verifies the ML-DSA-65 signature on every
-    /// HeartbeatResponse before dispatching any BridgeCommand::Rotate.
-    /// If unset, a warning is emitted at startup and commands are accepted unverified.
+    /// Path to the cloud's verifying key (v2 key file). Required when
+    /// `enabled = true`: the bridge executes only cloud commands whose
+    /// signature verifies under this key. Ignored (never loaded) when disabled.
     pub cloud_vk_path: Option<PathBuf>,
 }
 
@@ -631,8 +630,9 @@ impl Config {
         // ── Cloud VK path (for HeartbeatResponse signature verification) ────
         let cloud_vk_path = self.control_plane.cloud_vk_path.clone();
         if control_plane_enabled && cloud_vk_path.is_none() {
-            tracing::warn!(
-                "control_plane.cloud_vk_path is not set — BridgeCommand::Rotate will be accepted without signature verification"
+            anyhow::bail!(
+                "control_plane.cloud_vk_path must be set when control_plane.enabled = true\n\
+                 Hint: pide la VK v2 del cloud (archivo .vk) a LatticeShield Cloud y configura su ruta en [control_plane].cloud_vk_path."
             );
         }
 
@@ -1167,7 +1167,7 @@ listen_addr = "not_an_addr"
     #[test]
     fn control_plane_full_section_accepted() {
         let f = write_toml(
-            "[control_plane]\nenabled = true\nendpoint = \"http://cp.example.com:9000\"\nagent_name = \"edge-01\"\nheartbeat_interval_secs = 60\n",
+            "[control_plane]\nenabled = true\nendpoint = \"http://cp.example.com:9000\"\nagent_name = \"edge-01\"\nheartbeat_interval_secs = 60\ncloud_vk_path = \"./keys/cloud.vk\"\n",
         );
         let cfg = Config::load(f.path()).unwrap();
         assert!(cfg.control_plane_enabled);
@@ -1206,7 +1206,7 @@ listen_addr = "not_an_addr"
     #[test]
     fn control_plane_heartbeat_interval_floored_at_5s() {
         let f = write_toml(
-            "[control_plane]\nenabled = true\nendpoint = \"http://localhost:9000\"\nheartbeat_interval_secs = 2\n",
+            "[control_plane]\nenabled = true\nendpoint = \"http://localhost:9000\"\nheartbeat_interval_secs = 2\ncloud_vk_path = \"./keys/cloud.vk\"\n",
         );
         let cfg = Config::load(f.path()).unwrap();
         assert_eq!(cfg.heartbeat_interval, std::time::Duration::from_secs(5));
@@ -1585,8 +1585,9 @@ handshake_timeout_secs = 30
 
         // Case 5: control_plane.enabled = true with no install_token is non-fatal (warn only)
         std::env::remove_var("INSTALL_TOKEN");
-        let f =
-            write_toml("[control_plane]\nenabled = true\nendpoint = \"http://localhost:9000\"\n");
+        let f = write_toml(
+            "[control_plane]\nenabled = true\nendpoint = \"http://localhost:9000\"\ncloud_vk_path = \"./keys/cloud.vk\"\n",
+        );
         let cfg = Config::load(f.path()).unwrap();
         assert!(cfg.control_plane_enabled);
         assert_eq!(cfg.control_plane_install_token, None);
@@ -1617,6 +1618,27 @@ handshake_timeout_secs = 30
             cfg.cloud_vk_path.is_none(),
             "cloud_vk_path should default to None"
         );
+    }
+
+    /// T4.3f: with the control plane enabled the cloud key is mandatory; with
+    /// it disabled a stale path is accepted (and never loaded).
+    #[test]
+    fn cloud_vk_path_required_only_with_control_plane() {
+        let f =
+            write_toml("[control_plane]\nenabled = true\nendpoint = \"http://localhost:9000\"\n");
+        let err = Config::load(f.path()).unwrap_err().to_string();
+        assert!(
+            err.starts_with(
+                "control_plane.cloud_vk_path must be set when control_plane.enabled = true\n\
+                 Hint: pide la VK v2 del cloud"
+            ),
+            "{err}"
+        );
+        let f = write_toml(
+            "[control_plane]\nenabled = false\ncloud_vk_path = \"/nonexistent/cloud.vk\"\n",
+        );
+        let cfg = Config::load(f.path()).unwrap();
+        assert!(!cfg.control_plane_enabled);
     }
 
     #[test]

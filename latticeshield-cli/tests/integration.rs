@@ -5,13 +5,22 @@ use predicates::prelude::*;
 use std::path::Path;
 use tempfile::tempdir;
 
+/// Upper bound for any process or listener a test starts; a hung CLI is killed.
+const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The CLI under test, killed if it runs longer than `TEST_TIMEOUT`.
+fn cli() -> Command {
+    let mut cmd = Command::cargo_bin("latticeshield").unwrap();
+    cmd.timeout(TEST_TIMEOUT);
+    cmd
+}
+
 // ── Phase 7.1 ───────────────────────────────────────────────────────────────
 
 /// No args → exit 0 + banner contains "LatticeShield" and "COMMANDS:"
 #[test]
 fn no_args_shows_banner() {
-    Command::cargo_bin("latticeshield")
-        .unwrap()
+    cli()
         .assert()
         .success()
         .stdout(predicate::str::contains("LatticeShield"))
@@ -24,8 +33,7 @@ fn no_args_shows_banner() {
 #[test]
 fn keygen_server_creates_files() {
     let dir = tempdir().unwrap();
-    Command::cargo_bin("latticeshield")
-        .unwrap()
+    cli()
         .args(["keygen", "server", dir.path().to_str().unwrap()])
         .assert()
         .success();
@@ -60,8 +68,7 @@ fn keygen_server_creates_files() {
 #[test]
 fn keygen_client_creates_files() {
     let dir = tempdir().unwrap();
-    Command::cargo_bin("latticeshield")
-        .unwrap()
+    cli()
         .args(["keygen", "client", dir.path().to_str().unwrap()])
         .assert()
         .success();
@@ -96,8 +103,7 @@ fn keygen_client_creates_files() {
 #[test]
 fn keygen_tls_creates_files() {
     let dir = tempdir().unwrap();
-    Command::cargo_bin("latticeshield")
-        .unwrap()
+    cli()
         .args(["keygen", "tls", dir.path().to_str().unwrap()])
         .assert()
         .success();
@@ -119,11 +125,7 @@ fn keygen_tls_creates_files() {
 // ── Phase 7.5 (v2 key files, T4.3b) ──────────────────────────────────────────
 
 fn run(args: &[&str]) -> (i32, String, String) {
-    let out = Command::cargo_bin("latticeshield")
-        .unwrap()
-        .args(args)
-        .output()
-        .unwrap();
+    let out = cli().args(args).output().unwrap();
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8(out.stdout).unwrap(),
@@ -406,7 +408,8 @@ fn vk_info_directory_and_empty_file() {
 fn keygen_server_under_umask_000_keeps_sk_0600() {
     let dir = tempdir().unwrap();
     let bin = assert_cmd::cargo::cargo_bin("latticeshield");
-    let out = std::process::Command::new("sh")
+    let out = Command::new("sh")
+        .timeout(TEST_TIMEOUT)
         .arg("-c")
         .arg("umask 000; exec \"$0\" keygen server \"$1\"")
         .arg(&bin)
@@ -483,25 +486,53 @@ fn vk_share_reset_after_handshake_states_cause_once() {
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = std::thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
+    // The mock bridge returns its failure instead of panicking, so the CLI's
+    // own error is reported first; every wait in it is bounded.
+    let server = std::thread::spawn(move || -> Result<(), String> {
+        let e = |what: &str, err: std::io::Error| format!("mock bridge: {what}: {err}");
+        listener
+            .set_nonblocking(true)
+            .map_err(|x| e("nonblocking", x))?;
+        let deadline = std::time::Instant::now() + TEST_TIMEOUT;
+        let mut s = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(x) if x.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err("mock bridge: no connection before the deadline".into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(x) => return Err(e("accept", x)),
+            }
+        };
+        s.set_nonblocking(false).map_err(|x| e("blocking", x))?;
         s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-            .unwrap();
+            .map_err(|x| e("read timeout", x))?;
         let hs = latticeshield_crypto::ServerHandshake::new(&mut rand_core::OsRng);
         let hello = hs
             .server_hello_signed_bytes(&v1_sk, &mut rand_core::OsRng)
-            .unwrap();
-        s.write_all(&hello).unwrap();
+            .map_err(|x| format!("mock bridge: hello: {x:?}"))?;
+        s.write_all(&hello).map_err(|x| e("write hello", x))?;
         let mut resp = vec![0u8; latticeshield_crypto::CLIENT_RESPONSE_SIGNED_LEN];
-        s.read_exact(&mut resp).unwrap();
-        // Leave the command frame unread so closing sends a reset.
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        s.read_exact(&mut resp).map_err(|x| e("read response", x))?;
+        // Wait (bounded) until the command frame has started to arrive, then
+        // close with SO_LINGER = 0 so the kernel always sends a reset.
+        let mut first = [0u8; 1];
+        s.read_exact(&mut first).map_err(|x| e("read command", x))?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .map_err(|x| e("runtime", x))?;
+        let _guard = rt.enter();
+        s.set_nonblocking(true).map_err(|x| e("nonblocking", x))?;
+        let s = tokio::net::TcpStream::from_std(s).map_err(|x| e("from_std", x))?;
+        s.set_zero_linger().map_err(|x| e("linger", x))?;
         drop(s);
+        Ok(())
     });
 
-    let mut cmd = Command::cargo_bin("latticeshield").unwrap();
-    let out = cmd
-        .timeout(std::time::Duration::from_secs(20))
+    let out = cli()
         .args([
             "vk-share",
             "--admin-addr",
@@ -513,8 +544,14 @@ fn vk_share_reset_after_handshake_states_cause_once() {
         ])
         .output()
         .unwrap();
-    server.join().unwrap();
     let stderr = String::from_utf8(out.stderr).unwrap();
+    let served = server.join().unwrap();
+    assert_eq!(
+        served,
+        Ok(()),
+        "CLI exit {:?}, stderr: {stderr}",
+        out.status
+    );
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert_eq!(
         stderr.to_lowercase().matches("reset by").count(),
@@ -533,8 +570,7 @@ fn vk_share_reset_after_handshake_states_cause_once() {
 #[test]
 fn banner_not_shown_on_subcommand() {
     let dir = tempdir().unwrap();
-    Command::cargo_bin("latticeshield")
-        .unwrap()
+    cli()
         .args(["keygen", "server", dir.path().to_str().unwrap()])
         .assert()
         .success()

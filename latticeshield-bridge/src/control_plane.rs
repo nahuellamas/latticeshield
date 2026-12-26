@@ -59,15 +59,11 @@ struct SignedHeartbeatPayload {
     signature: String,
 }
 
+/// Commands come only from the signed inner payload; an unsigned top-level
+/// `pending_commands` field is not even parsed.
 #[derive(Debug, Deserialize, Default)]
 struct HeartbeatResponse {
-    /// Legacy field — used only when `cloud_vk` is NOT configured (backward compat).
-    /// When `cloud_vk` IS configured, this field is ignored; commands come from
-    /// the signed inner payload.
-    #[serde(default)]
-    pending_commands: Option<Vec<BridgeCommand>>,
-
-    /// New wire format (required when `cloud_vk_path` is set).
+    /// Required for any command to run.
     /// Raw JSON string containing the canonical signed payload — the cloud
     /// serializes it ONCE and signs the exact bytes. The bridge verifies the
     /// signature over `signed_payload.as_bytes()` directly, eliminating any
@@ -125,14 +121,14 @@ struct HeartbeatMetrics {
 /// Registers the agent and starts the heartbeat loop.
 /// Non-fatal: logs warnings on any failure, never panics.
 ///
-/// `cloud_vk` is the cloud verifying key already loaded at startup by
-/// `server::run` (a configured `cloud_vk_path` that cannot be loaded stops the
-/// bridge there). `Some` → every command must carry a valid cloud signature.
+/// `cloud_vk` is the cloud verifying key loaded at startup by `server::run`
+/// (mandatory with the control plane). Every command must carry a valid
+/// signature by this key under `sig::CLOUD_COMMAND_CONTEXT`.
 pub async fn start(
     config: ValidConfig,
     metrics: Arc<MetricsState>,
     identity: Arc<ServerIdentity>,
-    cloud_vk: Option<Arc<VerifyingKey>>,
+    cloud_vk: Arc<VerifyingKey>,
     cmd_tx: tokio::sync::mpsc::Sender<BridgeCommand>,
     mut shutdown_rx: tokio::sync::watch::Receiver<()>,
 ) {
@@ -181,18 +177,12 @@ pub async fn start(
         };
 
         match send_heartbeat(
-            &client,
-            &config,
-            &agent_id,
-            &signable,
-            &identity,
-            &mut rng,
-            cloud_vk.as_deref(),
+            &client, &config, &agent_id, &signable, &identity, &mut rng, &cloud_vk,
         )
         .await
         {
-            Ok(hb_resp) => {
-                for cmd in hb_resp.pending_commands.unwrap_or_default() {
+            Ok(cmds) => {
+                for cmd in cmds {
                     match cmd {
                         BridgeCommand::Unknown => {
                             tracing::warn!("unknown BridgeCommand received, skipping");
@@ -274,8 +264,8 @@ async fn send_heartbeat(
     signable: &SignableHeartbeatPayload,
     identity: &ServerIdentity,
     rng: &mut impl rand_core::CryptoRngCore,
-    cloud_vk: Option<&VerifyingKey>,
-) -> anyhow::Result<HeartbeatResponse> {
+    vk: &VerifyingKey,
+) -> anyhow::Result<Vec<BridgeCommand>> {
     // 1. Canonical bytes
     let canonical = serde_json::to_vec(signable)
         .map_err(|e| anyhow::anyhow!("heartbeat serialize failed: {e}"))?;
@@ -342,100 +332,91 @@ async fn send_heartbeat(
     }
     let hb_resp: HeartbeatResponse = serde_json::from_slice(&body_bytes).unwrap_or_default();
 
-    // 7. If cloud VK is configured, verify ML-DSA-65 signature over signed_payload (C1/H6).
+    // 7. Verify the cloud signature over signed_payload (C1/H6). There is no other
+    //    source of commands: every failure below returns no commands.
     //    Wire format: {"signed_payload": "<raw JSON>", "response_signature": "<b64>"}.
     //    signed_payload parses to {"pending_commands": [...], "ts": <unix_seconds>}.
     //    The cloud serializes the inner payload ONCE and signs `signed_payload.as_bytes()`
     //    exactly — bridge verifies over the same bytes (no canonicalization mismatch, C-R1).
     //    Freshness: |now - ts| <= SIGNED_RESPONSE_FRESHNESS_SECS (replay protection, C-R2).
-    if let Some(vk) = cloud_vk {
-        let signed_payload = match &hb_resp.signed_payload {
-            None => {
-                warn!("control plane: cloud_vk_path is set but response has no signed_payload — dropping all pending commands");
-                return Ok(HeartbeatResponse::default());
-            }
-            Some(s) => s,
-        };
-        let sig_b64 = match &hb_resp.response_signature {
-            None => {
-                warn!("control plane: cloud_vk_path is set but response has no response_signature — dropping all pending commands");
-                return Ok(HeartbeatResponse::default());
-            }
-            Some(s) => s,
-        };
-
-        // All malformed-signature failures degrade to "drop commands" instead of propagating an
-        // error. This keeps the operator-visible failure mode coherent: every verification path
-        // returns Ok(default()) with a warn!, so a bad cloud response never crashes the loop.
-        let sig_bytes = match STANDARD.decode(sig_b64) {
-            Ok(b) => b,
-            Err(e) => {
-                warn!("control plane: cloud sig base64 decode failed ({e}) — dropping all pending commands");
-                return Ok(HeartbeatResponse::default());
-            }
-        };
-        let sig = match Signature::from_bytes(vk.algorithm(), &sig_bytes) {
-            Ok(s) => s,
-            Err(e) => {
-                warn!(
-                    "control plane: cloud sig parse failed ({e:?}) — dropping all pending commands"
-                );
-                return Ok(HeartbeatResponse::default());
-            }
-        };
-
-        // Verify over the EXACT bytes of signed_payload — no re-serialization.
-        if let Err(e) = sig::verify(
-            vk,
-            signed_payload.as_bytes(),
-            sig::CLOUD_COMMAND_CONTEXT,
-            &sig,
-        ) {
-            warn!("control plane: cloud response signature verification FAILED ({e:?}) — dropping all pending commands");
-            return Ok(HeartbeatResponse::default());
+    let signed_payload = match &hb_resp.signed_payload {
+        None => {
+            warn!("control plane: response has no signed_payload — dropping all pending commands");
+            return Ok(Vec::new());
         }
-
-        // Parse the (now-verified) inner payload.
-        let inner: SignedResponsePayload = match serde_json::from_str(signed_payload) {
-            Ok(p) => p,
-            Err(e) => {
-                warn!("control plane: signed_payload JSON parse failed ({e}) — dropping all pending commands");
-                return Ok(HeartbeatResponse::default());
-            }
-        };
-
-        // Freshness check — drops captured replays older than the window.
-        // checked_sub guards against `i64::MIN` ts → otherwise (now - i64::MIN) overflows.
-        // In debug builds the overflow panics; in release it wraps to a safe-but-wrong value.
-        // Saturating to i64::MAX makes the drift test reject the response in BOTH profiles.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let drift = now
-            .checked_sub(inner.ts)
-            .map(|d| d.saturating_abs())
-            .unwrap_or(i64::MAX);
-        if drift > SIGNED_RESPONSE_FRESHNESS_SECS {
+        Some(s) => s,
+    };
+    let sig_b64 = match &hb_resp.response_signature {
+        None => {
             warn!(
-                drift_secs = drift,
-                ts = inner.ts,
-                now = now,
-                "control plane: signed response outside freshness window — dropping all pending commands (replay protection)"
+                "control plane: response has no response_signature — dropping all pending commands"
             );
-            return Ok(HeartbeatResponse::default());
+            return Ok(Vec::new());
         }
+        Some(s) => s,
+    };
 
-        return Ok(HeartbeatResponse {
-            pending_commands: inner.pending_commands,
-            signed_payload: None,
-            response_signature: None,
-        });
+    // All malformed-signature failures degrade to "drop commands" instead of propagating an
+    // error. This keeps the operator-visible failure mode coherent: every verification path
+    // returns no commands with a warn!, so a bad cloud response never crashes the loop.
+    let sig_bytes = match STANDARD.decode(sig_b64) {
+        Ok(b) => b,
+        Err(e) => {
+            warn!("control plane: cloud sig base64 decode failed ({e}) — dropping all pending commands");
+            return Ok(Vec::new());
+        }
+    };
+    let sig = match Signature::from_bytes(vk.algorithm(), &sig_bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("control plane: cloud sig parse failed ({e:?}) — dropping all pending commands");
+            return Ok(Vec::new());
+        }
+    };
+
+    // Verify over the EXACT bytes of signed_payload — no re-serialization.
+    if let Err(e) = sig::verify(
+        vk,
+        signed_payload.as_bytes(),
+        sig::CLOUD_COMMAND_CONTEXT,
+        &sig,
+    ) {
+        warn!("control plane: cloud response signature verification FAILED ({e:?}) — dropping all pending commands");
+        return Ok(Vec::new());
     }
 
-    // 8. No cloud VK configured — return response without verification (backward compat).
-    //    Reads `pending_commands` directly from the top-level envelope.
-    Ok(hb_resp)
+    // Parse the (now-verified) inner payload.
+    let inner: SignedResponsePayload = match serde_json::from_str(signed_payload) {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("control plane: signed_payload JSON parse failed ({e}) — dropping all pending commands");
+            return Ok(Vec::new());
+        }
+    };
+
+    // Freshness check — drops captured replays older than the window.
+    // checked_sub guards against `i64::MIN` ts → otherwise (now - i64::MIN) overflows.
+    // In debug builds the overflow panics; in release it wraps to a safe-but-wrong value.
+    // Saturating to i64::MAX makes the drift test reject the response in BOTH profiles.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let drift = now
+        .checked_sub(inner.ts)
+        .map(|d| d.saturating_abs())
+        .unwrap_or(i64::MAX);
+    if drift > SIGNED_RESPONSE_FRESHNESS_SECS {
+        warn!(
+            drift_secs = drift,
+            ts = inner.ts,
+            now = now,
+            "control plane: signed response outside freshness window — dropping all pending commands (replay protection)"
+        );
+        return Ok(Vec::new());
+    }
+
+    Ok(inner.pending_commands.unwrap_or_default())
 }
 
 /// Load the cloud verifying key from a v2 (`LSK2`) verifying-key file.
@@ -467,6 +448,15 @@ mod tests {
         ServerIdentity::generate_and_save(dir.path(), SignatureAlgorithm::MlDsa65).unwrap();
         let identity = ServerIdentity::load(&dir.path().join("server.sk")).unwrap();
         (Arc::new(identity), dir)
+    }
+
+    fn test_cloud_key() -> (sig::SigningKey, VerifyingKey) {
+        sig::generate(SignatureAlgorithm::MlDsa65, &mut rand_core::OsRng)
+    }
+
+    /// A cloud key whose signing half no test holds: nothing verifies under it.
+    fn test_cloud_vk() -> VerifyingKey {
+        test_cloud_key().1
     }
 
     fn make_config(endpoint: String) -> ValidConfig {
@@ -684,7 +674,7 @@ mod tests {
             &signable,
             &identity,
             &mut rng,
-            None,
+            &test_cloud_vk(),
         )
         .await;
         assert!(result.is_ok(), "send_heartbeat failed: {:?}", result.err());
@@ -714,7 +704,7 @@ mod tests {
             &signable,
             &identity,
             &mut rng,
-            None,
+            &test_cloud_vk(),
         )
         .await
         .unwrap();
@@ -761,7 +751,7 @@ mod tests {
             &signable,
             &identity,
             &mut rng,
-            None,
+            &test_cloud_vk(),
         )
         .await
         .unwrap();
@@ -858,11 +848,11 @@ mod tests {
                 &make_signable(),
                 &identity,
                 &mut rng,
-                Some(&cloud_vk),
+                &cloud_vk,
             )
             .await
             .unwrap();
-            assert_eq!(resp.pending_commands.is_some(), accepted);
+            assert_eq!(!resp.is_empty(), accepted);
         }
     }
 
@@ -890,28 +880,32 @@ mod tests {
             &signable,
             &identity,
             &mut rng,
-            None,
+            &test_cloud_vk(),
         )
         .await
         .unwrap();
 
         assert!(
-            resp.pending_commands.is_none(),
-            "empty body should yield pending_commands: None, got: {:?}",
-            resp.pending_commands
+            resp.is_empty(),
+            "empty body should yield no commands, got: {:?}",
+            resp
         );
     }
 
     #[tokio::test]
     async fn heartbeat_response_rotate_command_returned() {
         init_crypto();
+        let (cloud_sk, cloud_vk) = test_cloud_key();
+        let body = make_signed_body(
+            &cloud_sk,
+            &mut rand_core::OsRng,
+            r#"[{"type":"Rotate"}]"#,
+            0,
+        );
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/v1/agents/test-agent-id/heartbeat"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(r#"{"pending_commands":[{"type":"Rotate"}]}"#),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
             .expect(1)
             .mount(&server)
             .await;
@@ -929,12 +923,12 @@ mod tests {
             &signable,
             &identity,
             &mut rng,
-            None,
+            &cloud_vk,
         )
         .await
         .unwrap();
 
-        let cmds = resp.pending_commands.expect("should have pending_commands");
+        let cmds = resp;
         assert_eq!(cmds.len(), 1);
         assert!(matches!(cmds[0], BridgeCommand::Rotate));
     }
@@ -942,13 +936,17 @@ mod tests {
     #[tokio::test]
     async fn heartbeat_response_unknown_command_does_not_error() {
         init_crypto();
+        let (cloud_sk, cloud_vk) = test_cloud_key();
+        let body = make_signed_body(
+            &cloud_sk,
+            &mut rand_core::OsRng,
+            r#"[{"type":"FutureUnknownCommand"}]"#,
+            0,
+        );
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/v1/agents/test-agent-id/heartbeat"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(r#"{"pending_commands":[{"type":"FutureUnknownCommand"}]}"#),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
             .expect(1)
             .mount(&server)
             .await;
@@ -966,7 +964,7 @@ mod tests {
             &signable,
             &identity,
             &mut rng,
-            None,
+            &cloud_vk,
         )
         .await;
 
@@ -976,10 +974,7 @@ mod tests {
             "unknown command type should not cause an error: {:?}",
             resp.err()
         );
-        let cmds = resp
-            .unwrap()
-            .pending_commands
-            .expect("should have pending_commands");
+        let cmds = resp.unwrap();
         assert_eq!(cmds.len(), 1);
         assert!(matches!(cmds[0], BridgeCommand::Unknown));
     }
@@ -1138,14 +1133,12 @@ mod tests {
             &signable,
             &identity,
             &mut rng2,
-            Some(&cloud_vk),
+            &cloud_vk,
         )
         .await
         .unwrap();
 
-        let cmds = resp
-            .pending_commands
-            .expect("should have pending_commands when sig is valid");
+        let cmds = resp;
         assert!(matches!(cmds[0], BridgeCommand::Rotate));
     }
 
@@ -1190,15 +1183,15 @@ mod tests {
             &signable,
             &identity,
             &mut rng2,
-            Some(&cloud_vk),
+            &cloud_vk,
         )
         .await
         .unwrap();
 
         assert!(
-            resp.pending_commands.is_none(),
+            resp.is_empty(),
             "invalid sig must drop all commands, got: {:?}",
-            resp.pending_commands
+            resp
         );
     }
 
@@ -1234,13 +1227,13 @@ mod tests {
             &signable,
             &identity,
             &mut rng2,
-            Some(&cloud_vk),
+            &cloud_vk,
         )
         .await
         .unwrap();
 
         assert!(
-            resp.pending_commands.is_none(),
+            resp.is_empty(),
             "stale ts must drop all commands (replay protection)"
         );
     }
@@ -1275,15 +1268,12 @@ mod tests {
             &signable,
             &identity,
             &mut rng2,
-            Some(&cloud_vk),
+            &cloud_vk,
         )
         .await
         .unwrap();
 
-        assert!(
-            resp.pending_commands.is_none(),
-            "future ts must drop all commands"
-        );
+        assert!(resp.is_empty(), "future ts must drop all commands");
     }
 
     /// Helper: builds a signed body with an arbitrary `ts` value (not a relative offset).
@@ -1342,14 +1332,11 @@ mod tests {
             &signable,
             &identity,
             &mut rng2,
-            Some(&cloud_vk),
+            &cloud_vk,
         )
         .await
         .unwrap();
-        assert!(
-            resp.pending_commands.is_none(),
-            "ts = i64::MIN must drop without panic"
-        );
+        assert!(resp.is_empty(), "ts = i64::MIN must drop without panic");
     }
 
     /// Mirror: `ts = i64::MAX` must also drop cleanly via saturating_abs.
@@ -1386,14 +1373,11 @@ mod tests {
             &signable,
             &identity,
             &mut rng2,
-            Some(&cloud_vk),
+            &cloud_vk,
         )
         .await
         .unwrap();
-        assert!(
-            resp.pending_commands.is_none(),
-            "ts = i64::MAX must drop without panic"
-        );
+        assert!(resp.is_empty(), "ts = i64::MAX must drop without panic");
     }
 
     /// `signed_payload` missing the `ts` field → JSON parse fails → commands dropped.
@@ -1437,12 +1421,12 @@ mod tests {
             &signable,
             &identity,
             &mut rng2,
-            Some(&cloud_vk),
+            &cloud_vk,
         )
         .await
         .unwrap();
         assert!(
-            resp.pending_commands.is_none(),
+            resp.is_empty(),
             "missing ts in signed_payload must drop without error"
         );
     }
@@ -1485,11 +1469,11 @@ mod tests {
             &signable,
             &identity,
             &mut rng2,
-            Some(&cloud_vk),
+            &cloud_vk,
         )
         .await
         .expect("malformed sig must drop commands without propagating Err");
-        assert!(resp.pending_commands.is_none());
+        assert!(resp.is_empty());
     }
 
     /// Wrong-length signature bytes → drop (Ok). Coherent fail-closed.
@@ -1530,11 +1514,11 @@ mod tests {
             &signable,
             &identity,
             &mut rng2,
-            Some(&cloud_vk),
+            &cloud_vk,
         )
         .await
         .expect("wrong-length sig must drop commands without propagating Err");
-        assert!(resp.pending_commands.is_none());
+        assert!(resp.is_empty());
     }
 
     /// M-1: an oversized response body must be rejected before buffering.
@@ -1564,7 +1548,7 @@ mod tests {
             &signable,
             &identity,
             &mut rng,
-            None,
+            &test_cloud_vk(),
         )
         .await;
 
@@ -1577,44 +1561,6 @@ mod tests {
             err.contains("too large"),
             "error message should mention size, got: {err}"
         );
-    }
-
-    /// C1: No cloud VK configured → commands dispatched (backward compat).
-    #[tokio::test]
-    async fn cloud_vk_not_configured_dispatches_command() {
-        init_crypto();
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/api/v1/agents/test-agent-id/heartbeat"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(r#"{"pending_commands":[{"type":"Rotate"}]}"#),
-            )
-            .mount(&server)
-            .await;
-
-        let client = Client::new();
-        let config = make_config(server.uri());
-        let (identity, _dir) = make_test_identity();
-        let signable = make_signable();
-        let mut rng = rand_core::OsRng;
-
-        let resp = send_heartbeat(
-            &client,
-            &config,
-            "test-agent-id",
-            &signable,
-            &identity,
-            &mut rng,
-            None, // no cloud VK → backward compat
-        )
-        .await
-        .unwrap();
-
-        let cmds = resp
-            .pending_commands
-            .expect("commands should be dispatched when no cloud VK");
-        assert!(matches!(cmds[0], BridgeCommand::Rotate));
     }
 
     /// C1: response_signature absent when cloud_vk IS configured → commands rejected.
@@ -1650,13 +1596,13 @@ mod tests {
             &signable,
             &identity,
             &mut rng2,
-            Some(&cloud_vk), // VK set but no sig in response → reject
+            &cloud_vk, // VK set but no sig in response → reject
         )
         .await
         .unwrap();
 
         assert!(
-            resp.pending_commands.is_none(),
+            resp.is_empty(),
             "missing response_signature when cloud_vk is set must drop all commands"
         );
     }
@@ -1664,7 +1610,7 @@ mod tests {
     /// Runs `start` against a mock answering every heartbeat with `body` and
     /// returns the commands handed to the executor channel.
     async fn commands_executed_by_start(
-        cloud_vk: Option<Arc<VerifyingKey>>,
+        cloud_vk: Arc<VerifyingKey>,
         body: String,
     ) -> Vec<BridgeCommand> {
         init_crypto();
@@ -1732,10 +1678,10 @@ mod tests {
             latticeshield_crypto::sig::generate(SignatureAlgorithm::MlDsa65, &mut rng);
         let cloud_vk = Arc::new(cloud_vk);
         let unsigned = r#"{"pending_commands":[{"type":"Rotate"}]}"#.to_string();
-        let cmds = commands_executed_by_start(Some(Arc::clone(&cloud_vk)), unsigned).await;
+        let cmds = commands_executed_by_start(Arc::clone(&cloud_vk), unsigned).await;
         assert!(cmds.is_empty(), "unsigned command executed: {cmds:?}");
         let signed = make_signed_body(&cloud_sk, &mut rng, r#"[{"type":"Rotate"}]"#, 0);
-        let cmds = commands_executed_by_start(Some(cloud_vk), signed).await;
+        let cmds = commands_executed_by_start(cloud_vk, signed).await;
         assert!(!cmds.is_empty());
         assert!(cmds.iter().all(|c| matches!(c, BridgeCommand::Rotate)));
     }
@@ -1758,12 +1704,63 @@ mod tests {
         }
     }
 
-    /// Pins current behaviour (not changed here): without a cloud key the
-    /// bridge executes unsigned commands.
+    /// T4.3f: no unverified command is ever executed by the running task. An
+    /// unsigned command, one signed by another key, under another context or
+    /// with the v1 scheme are all dropped while the heartbeat loop keeps going
+    /// (the helper waits for two heartbeats); a correctly signed one runs.
     #[tokio::test]
-    async fn start_without_cloud_vk_executes_unsigned_commands() {
-        let unsigned = r#"{"pending_commands":[{"type":"Rotate"}]}"#.to_string();
-        let cmds = commands_executed_by_start(None, unsigned).await;
+    async fn start_drops_every_unverified_command() {
+        let mut rng = rand_core::OsRng;
+        let (cloud_sk, cloud_vk) = test_cloud_key();
+        let cloud_vk = Arc::new(cloud_vk);
+        let (other_sk, _) = test_cloud_key();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let payload = format!(r#"{{"pending_commands":[{{"type":"Rotate"}}],"ts":{now}}}"#);
+        let envelope = |sig_bytes: &[u8]| {
+            let escaped = payload.replace('"', r#"\""#);
+            let b64 = STANDARD.encode(sig_bytes);
+            format!(r#"{{"signed_payload":"{escaped}","response_signature":"{b64}"}}"#)
+        };
+        let v1_sk = latticeshield_crypto::v1_signing_key(&cloud_sk).unwrap();
+        let v1 = latticeshield_crypto::signing::sign(&v1_sk, payload.as_bytes(), &mut rng).unwrap();
+        let other_key = sig::sign(
+            &other_sk,
+            payload.as_bytes(),
+            sig::CLOUD_COMMAND_CONTEXT,
+            &mut rng,
+        )
+        .unwrap();
+        let other_ctx = sig::sign(
+            &cloud_sk,
+            payload.as_bytes(),
+            sig::BRIDGE_HEARTBEAT_CONTEXT,
+            &mut rng,
+        )
+        .unwrap();
+        let good = sig::sign(
+            &cloud_sk,
+            payload.as_bytes(),
+            sig::CLOUD_COMMAND_CONTEXT,
+            &mut rng,
+        )
+        .unwrap();
+        for (label, body) in [
+            (
+                "unsigned",
+                r#"{"pending_commands":[{"type":"Rotate"}]}"#.to_string(),
+            ),
+            ("other key", envelope(other_key.as_bytes())),
+            ("other context", envelope(other_ctx.as_bytes())),
+            ("v1 scheme", envelope(v1.to_bytes().as_slice())),
+        ] {
+            let cmds = commands_executed_by_start(Arc::clone(&cloud_vk), body).await;
+            assert!(cmds.is_empty(), "{label}: executed {cmds:?}");
+        }
+        let cmds = commands_executed_by_start(cloud_vk, envelope(good.as_bytes())).await;
         assert!(!cmds.is_empty());
+        assert!(cmds.iter().all(|c| matches!(c, BridgeCommand::Rotate)));
     }
 }
