@@ -104,20 +104,16 @@ fn bridge_with_ml_dsa_87_server_key_fails_and_does_not_listen() {
         ),
     )
     .unwrap();
-    let out = run(&["run", "--config", config.to_str().unwrap()]);
+    let _held = hold(&[listen, metrics]);
+    let out = run_expect_exit(&config, "ML-DSA-87 server key");
     assert_ne!(out.status.code(), Some(0), "{out:?}");
+    assert_nothing_started(&out);
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(
         stderr.contains("this build still speaks protocol v1, which needs an ML-DSA-65 key"),
         "{stderr}"
     );
     assert!(stderr.contains("--algorithm ml-dsa-65"), "{stderr}");
-    for addr in [listen, metrics] {
-        assert!(
-            std::net::TcpStream::connect(addr).is_err(),
-            "{addr} must not listen"
-        );
-    }
 }
 
 // ── T4.3b verification follow-up ─────────────────────────────────────────────
@@ -148,6 +144,36 @@ fn spawn_bridge(config: &Path) -> Killer {
             .spawn()
             .unwrap(),
     ))
+}
+
+/// Binds `addrs` in the test for as long as the guard lives: a bridge that
+/// tried to listen on one of them could not, and would log the bind attempt.
+fn hold(addrs: &[std::net::SocketAddr]) -> Vec<std::net::TcpListener> {
+    addrs
+        .iter()
+        .map(|a| std::net::TcpListener::bind(a).unwrap())
+        .collect()
+}
+
+/// Every listener and the control-plane task log a line when they start or
+/// fail to bind; none may appear for a refused configuration.
+fn assert_nothing_started(out: &Output) {
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for marker in [
+        "metricas",
+        "escuchando",
+        "listener",
+        "bind",
+        "registered",
+        "heartbeat",
+        "in use",
+    ] {
+        assert!(!all.contains(marker), "started {marker:?}: {all}");
+    }
 }
 
 /// Runs `latticeshield-bridge run` and requires it to exit within 15 s.
@@ -212,15 +238,13 @@ fn printed_fingerprint_is_sha384_of_vk_file_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let out = run(&["keygen", dir.path().to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(0));
-    // Independent SHA-384 (the bridge has no direct SHA-2 dependency).
-    let sum = Command::new("shasum")
-        .args(["-a", "384"])
-        .arg(dir.path().join("server.vk"))
-        .output()
-        .unwrap();
-    assert_eq!(sum.status.code(), Some(0), "{sum:?}");
-    let hex = String::from_utf8(sum.stdout).unwrap();
-    let hex = hex.split_whitespace().next().unwrap();
+    // Independent SHA-384 over the file bytes, computed here.
+    use sha2::Digest as _;
+    let bytes = std::fs::read(dir.path().join("server.vk")).unwrap();
+    let hex: String = sha2::Sha384::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     assert_eq!(hex.len(), 96);
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(
@@ -273,17 +297,14 @@ fn run_refuses_bad_verifying_key_files_and_binds_nothing() {
                 ),
             };
             let (config, listen, metrics) = write_config(dir.path(), &extra);
+            let _held = hold(&[listen, metrics, admin]);
             let out = run_expect_exit(&config, &format!("{kind} {p}"));
+            assert_nothing_started(&out);
             let stderr = String::from_utf8(out.stderr).unwrap();
             assert_eq!(out.status.code(), Some(1), "{kind} {p}: {stderr}");
             assert!(stderr.contains(&format!("{intro} {p}")), "{stderr}");
+            assert_eq!(stderr.matches(&p.to_string()).count(), 1, "{stderr}");
             assert!(stderr.contains(reason), "{stderr}");
-            for addr in [listen, metrics, admin] {
-                assert!(
-                    std::net::TcpStream::connect(addr).is_err(),
-                    "{addr} must not listen"
-                );
-            }
         }
     }
 }
@@ -311,10 +332,14 @@ async fn run_with_control_plane_registers_and_sends_signed_heartbeat() {
         .await;
 
     let dir = tempfile::tempdir().unwrap();
+    let cloud_keys = tempfile::tempdir().unwrap();
+    let out = run(&["admin-keygen", cloud_keys.path().to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
     let extra = format!(
         "[auth]\nrequire_client_auth = false\n\n[control_plane]\nenabled = true\n\
-         endpoint = \"{}\"\nheartbeat_interval_secs = 5\n",
-        cloud.uri()
+         endpoint = \"{}\"\nheartbeat_interval_secs = 5\ncloud_vk_path = \"{}\"\n",
+        cloud.uri(),
+        cloud_keys.path().join("admin.vk").display()
     );
     let (config, _, _) = write_config(dir.path(), &extra);
     let mut bridge = spawn_bridge(&config);
@@ -381,4 +406,68 @@ async fn run_with_control_plane_registers_and_sends_signed_heartbeat() {
         &signature,
     )
     .expect("heartbeat signature verifies");
+}
+
+// ── T4.3f: the cloud verifying key is mandatory with the control plane ───────
+
+#[test]
+fn run_with_control_plane_without_cloud_vk_exits_1_and_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cloud = free_addr();
+    let extra = format!(
+        "[auth]\nrequire_client_auth = false\n\n[control_plane]\nenabled = true\n\
+         endpoint = \"http://{cloud}\"\n"
+    );
+    let (config, listen, metrics) = write_config(dir.path(), &extra);
+    let _held = hold(&[listen, metrics, cloud]);
+    let out = run_expect_exit(&config, "control plane without cloud_vk_path");
+    assert_nothing_started(&out);
+    let stderr = String::from_utf8(out.stderr.clone()).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr
+            .contains("control_plane.cloud_vk_path must be set when control_plane.enabled = true"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("Hint: pide la VK v2 del cloud (archivo .vk) a LatticeShield Cloud"),
+        "{stderr}"
+    );
+}
+
+/// Waits until the bridge accepts TCP on `listen`, failing if it exits first.
+fn wait_listening(bridge: &mut Killer, listen: std::net::SocketAddr, label: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while std::net::TcpStream::connect(listen).is_err() {
+        if bridge.0.as_mut().unwrap().try_wait().unwrap().is_some() {
+            let out = bridge.0.take().unwrap().wait_with_output().unwrap();
+            panic!("{label}: bridge exited: {out:?}");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{label}: not listening within 15 s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn run_with_control_plane_disabled_ignores_stale_or_missing_cloud_vk() {
+    for stale in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let cloud_line = if stale {
+            format!(
+                "cloud_vk_path = \"{}\"\n",
+                dir.path().join("gone.vk").display()
+            )
+        } else {
+            String::new()
+        };
+        let extra = format!(
+            "[auth]\nrequire_client_auth = false\n\n[control_plane]\nenabled = false\n{cloud_line}"
+        );
+        let (config, listen, _) = write_config(dir.path(), &extra);
+        let mut bridge = spawn_bridge(&config);
+        wait_listening(&mut bridge, listen, &format!("stale={stale}"));
+    }
 }

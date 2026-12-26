@@ -58,3 +58,4 @@ wiremock   = "0.6"
 rcgen      = "0.13"
 tokio-test = "0.4"
 tower      = "0.5"
+sha2       = { workspace = true }

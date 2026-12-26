@@ -4,6 +4,16 @@ All notable changes to LatticeShield will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- The bridge now refuses to start when the control plane is enabled and no
+  cloud verifying key (`[control_plane].cloud_vk_path`) is configured, and it
+  no longer executes any cloud command without a verified signature.
+  Previously, without `cloud_vk_path`, commands from the control plane were
+  executed unverified. (A configured cloud key that could not be loaded used
+  to only log a warning and disable command verification; since the v2 key
+  file change it stops the bridge before any listener binds.)
+
 ### Added
 
 - `latticeshield-crypto` gained the v2 transport (`transport::client_handshake`,
@@ -57,6 +67,12 @@ All notable changes to LatticeShield will be documented in this file.
   VK-share and control-plane registration JSON carry `algorithm` and
   `fingerprint`. The wire is still protocol v1 in this step, so the bridge and
   client need ML-DSA-65 keys.
+  Upgrading: existing key files are not converted. After upgrading, generate a
+  new bridge key pair and give every client the new `server.vk`; clients that
+  still pin the old key have it refused. When client authentication or the
+  admin channel is used, regenerate those keys too and install the new
+  verifying keys on the bridge. Until the browser SDK moves to protocol v2,
+  its VK download helper does not read the new VK-share response.
 
 ### Fixed
 
