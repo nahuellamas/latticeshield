@@ -949,3 +949,87 @@ async fn garbage_after_handshake_is_a_protocol_error() {
     })
     .await;
 }
+
+/// After the user's EOF the client shut its bridge write half; bridge rotations
+/// that follow are not answered, and the whole response reaches the user.
+#[tokio::test]
+async fn rotations_after_half_close_keep_the_response() {
+    within(async {
+        let (_dir, sk, vk_path) = server_keys(ML87);
+        let server = server_config(&[SuiteId::P384MlKem1024], sk, None);
+        let bridge = mock(move |stream| {
+            let server = server.clone();
+            async move {
+                let Some((mut est, mut stream)) = serve(stream, &server).await else {
+                    return;
+                };
+                // Only after the client's end of stream: send and rotate.
+                while est.channel.read_frame(&mut stream).await.is_ok() {}
+                let mut salt = [0u8; 32];
+                for i in 0..5u8 {
+                    est.channel
+                        .write_frame(&mut stream, &[i; 16 * 1024])
+                        .await
+                        .unwrap();
+                    OsRng.fill_bytes(&mut salt);
+                    est.channel
+                        .send_key_rotate(&mut stream, &salt)
+                        .await
+                        .unwrap();
+                }
+                est.channel.write_frame(&mut stream, b"end").await.unwrap();
+            }
+        })
+        .await;
+
+        let suites = [SuiteId::P384MlKem1024];
+        let hs = identity::load_handshake_config(&suites, &vk_path, None).unwrap();
+        let (mut user, task) = start_client(client_config(bridge.addr, &suites, None), hs).await;
+        user.write_all(b"request").await.unwrap();
+        user.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        user.read_to_end(&mut got).await.unwrap();
+        let mut want: Vec<u8> = (0..5u8).flat_map(|i| [i; 16 * 1024]).collect();
+        want.extend_from_slice(b"end");
+        assert_eq!(got.len(), want.len());
+        assert!(got == want, "response differs");
+        task.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+/// Records decoded before a protocol error still reach the user.
+#[tokio::test]
+async fn decoded_data_is_flushed_before_a_protocol_error() {
+    within(async {
+        let (_dir, sk, vk_path) = server_keys(ML87);
+        let server = server_config(&[SuiteId::P384MlKem1024], sk, None);
+        let bridge = mock(move |stream| {
+            let server = server.clone();
+            async move {
+                let Some((mut est, mut stream)) = serve(stream, &server).await else {
+                    return;
+                };
+                let mut bytes = Vec::new();
+                est.channel
+                    .write_frame(&mut bytes, b"partial")
+                    .await
+                    .unwrap();
+                bytes.extend_from_slice(&[0xAB; 64]);
+                stream.write_all(&bytes).await.unwrap();
+                let mut sink = Vec::new();
+                let _ = stream.read_to_end(&mut sink).await;
+            }
+        })
+        .await;
+
+        let suites = [SuiteId::P384MlKem1024];
+        let hs = identity::load_handshake_config(&suites, &vk_path, None).unwrap();
+        let (mut user, task) = start_client(client_config(bridge.addr, &suites, None), hs).await;
+        let mut got = Vec::new();
+        user.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"partial");
+        task.await.unwrap().unwrap();
+    })
+    .await;
+}

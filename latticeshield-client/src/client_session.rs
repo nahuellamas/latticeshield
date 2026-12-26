@@ -225,6 +225,7 @@ async fn run_relay(
     bridge_r: ReadHalf<TcpStream>,
     bridge_w: WriteHalf<TcpStream>,
     user_eof: &mut bool,
+    to_user: &mut Outbox,
     config: &ValidClientConfig,
     peer: SocketAddr,
 ) -> RelayOutcome {
@@ -235,7 +236,6 @@ async fn run_relay(
     // Bytes read from the bridge that do not form a complete record yet.
     let mut pending: Vec<u8> = Vec::new();
     let mut to_bridge = Outbox::default();
-    let mut to_user = Outbox::default();
     let mut bridge_shut = false;
     let mut got_record = false;
     let user_backlog_limit = config.max_frame_size;
@@ -283,8 +283,9 @@ async fn run_relay(
                 }
                 Ok(FrameResult::KeyRotate(_)) => {
                     got_record = true;
-                    // The receive direction is already re-keyed; answer once.
-                    if channel.send_epoch_behind() {
+                    // The receive direction is already re-keyed; answer once. Not after
+                    // our write half was shut: nothing may be written to the bridge then.
+                    if channel.send_epoch_behind() && !bridge_shut {
                         let mut salt = [0u8; 32];
                         OsRng.fill_bytes(&mut salt);
                         if let Err(e) = channel.send_key_rotate(&mut to_bridge.buf, &salt).await {
@@ -498,18 +499,24 @@ pub async fn handle(
         }
 
         // ── Bidirectional relay ──────────────────────────────────────────────
-        match run_relay(
+        let mut to_user = Outbox::default();
+        let outcome = run_relay(
             &mut channel,
             &mut user_r,
             &mut user_w,
             bridge_r,
             bridge_w,
             &mut user_eof,
+            &mut to_user,
             &config,
             peer,
         )
-        .await
-        {
+        .await;
+        if !matches!(outcome, RelayOutcome::UserEof | RelayOutcome::UserError(_)) {
+            // Records already decoded still reach the user, bounded in time.
+            let _ = tokio::time::timeout(FLUSH_TIMEOUT, user_w.write_all(to_user.pending())).await;
+        }
+        match outcome {
             RelayOutcome::UserEof | RelayOutcome::UserError(_) => {
                 info!(peer = %peer, "session ended for {peer}");
                 return Ok(());
