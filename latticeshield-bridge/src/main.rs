@@ -2,9 +2,9 @@
 //!
 //! Usage:
 //!   latticeshield-bridge run [--config <path>]
-//!   latticeshield-bridge keygen <dir> [--algorithm ml-dsa-65|ml-dsa-87]
+//!   latticeshield-bridge keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65]   (default ml-dsa-87)
 //!   latticeshield-bridge tls-keygen <dir>
-//!   latticeshield-bridge admin-keygen <dir> [--algorithm ml-dsa-65|ml-dsa-87]
+//!   latticeshield-bridge admin-keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65]   (default ml-dsa-87)
 
 use std::path::{Path, PathBuf};
 
@@ -31,7 +31,7 @@ mod tests;
 #[command(
     name = "latticeshield-bridge",
     version,
-    about = "Quantum-safe reverse proxy — X25519 + ML-KEM-768 + ML-DSA-65"
+    about = "Quantum-safe reverse proxy — protocol v2 (default suite P-384 + ML-KEM-1024 + ML-DSA-87)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -50,8 +50,8 @@ enum Commands {
     Keygen {
         /// Directory to write server.sk and server.vk
         dir: PathBuf,
-        /// Signature algorithm
-        #[arg(long, default_value = "ml-dsa-65", value_parser = identity::algorithm_value_parser())]
+        /// Signature algorithm (ML-DSA-87 serves p384-mlkem1024, ML-DSA-65 serves x25519-mlkem768)
+        #[arg(long, default_value = "ml-dsa-87", value_parser = identity::algorithm_value_parser())]
         algorithm: SignatureAlgorithm,
     },
     /// Generate TLS keypair for the TLS listener
@@ -63,8 +63,8 @@ enum Commands {
     AdminKeygen {
         /// Directory to write admin.sk and admin.vk
         dir: PathBuf,
-        /// Signature algorithm
-        #[arg(long, default_value = "ml-dsa-65", value_parser = identity::algorithm_value_parser())]
+        /// Signature algorithm (ML-DSA-87 serves p384-mlkem1024, ML-DSA-65 serves x25519-mlkem768)
+        #[arg(long, default_value = "ml-dsa-87", value_parser = identity::algorithm_value_parser())]
         algorithm: SignatureAlgorithm,
     },
 }
@@ -89,7 +89,7 @@ async fn main() -> anyhow::Result<()> {
 
             tracing::info!(
                 version = env!("CARGO_PKG_VERSION"),
-                ml_dsa_context = "latticeshield-v1",
+                protocol = "v2",
                 listen = %config.listen_addr,
                 backend = %config.backend_addr,
                 metrics = %config.metrics_addr,

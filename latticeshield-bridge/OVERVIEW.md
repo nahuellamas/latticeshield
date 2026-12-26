@@ -27,7 +27,7 @@ latticeshield-bridge is the server half of the system. It depends on latticeshie
 - The list of one-time download tokens for the server identity card is now capped at 1000 active entries. If that limit is ever reached, new requests get a clear "too many requests" response instead of the bridge quietly consuming more and more memory. The cap is adjustable via the `LATTICE_VK_TOKEN_MAX` environment variable.
 - The connection timer that protects against slow clients who never finish the opening handshake now only covers the handshake itself. Before this change the same timer covered the entire session, which meant long-lived transfers could be cut off unexpectedly. Transfers can now run as long as needed.
 - When the bridge starts with client authentication turned off, it now logs a warning that says so clearly. Before this change, running in open-access mode was completely silent.
-- The bridge now logs its signing context (`latticeshield-v1`) at startup alongside the version number, so operators can confirm which cryptographic protocol version is running.
+- The bridge now logs the protocol it speaks (`protocol = "v2"`) at startup alongside the version number, so operators can confirm which cryptographic protocol version is running.
 
 ---
 *Last updated: 2026-05-13 — latticeshield-mes24-security-hardening*

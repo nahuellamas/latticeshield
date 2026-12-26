@@ -6,6 +6,9 @@
 //! 2. Establish 2 full PQC sessions from 127.0.0.1 and keep them alive.
 //! 3. Attempt a 3rd connection from the same IP.
 //! 4. Assert the 3rd connection receives EOF immediately — bridge dropped it.
+//!
+//! Also: traffic flows both ways through the TCP session (protocol v2 test peer:
+//! `transport::client_handshake` plus the v2 channel).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -20,33 +23,30 @@ use latticeshield_bridge::{
     session::{self, SessionContext},
     ws::{IpCountGuard, IpCounterMap},
 };
-use latticeshield_crypto::{
-    client_respond, parse_server_hello_signed, serialize_client_response, CLIENT_RESPONSE_LEN,
-    SERVER_HELLO_SIGNED_LEN,
-};
+use latticeshield_crypto::channel::FrameResult;
+use latticeshield_crypto::handshake_v2::ClientConfig;
+use latticeshield_crypto::sig::VerifyingKey;
+use latticeshield_crypto::suite::DEFAULT_ALLOWED_SUITES;
+use latticeshield_crypto::transport::{self, Established};
 use rand_core::OsRng;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-fn make_server_identity_with_vk_bytes() -> (
-    Arc<ServerIdentity>,
-    [u8; latticeshield_crypto::VERIFYING_KEY_LEN],
-) {
+/// In-memory ML-DSA-87 server identity (the default suite 0x0002) and its VK.
+fn make_server_identity() -> (Arc<ServerIdentity>, VerifyingKey) {
     let (signing_key, verifying_key) = latticeshield_crypto::sig::generate(
-        latticeshield_crypto::suite::SignatureAlgorithm::MlDsa65,
+        latticeshield_crypto::suite::SignatureAlgorithm::MlDsa87,
         &mut OsRng,
     );
-    let vk_bytes = *latticeshield_crypto::v1_verifying_key(&verifying_key)
-        .unwrap()
-        .to_bytes();
+    let vk = verifying_key.clone();
     let identity = Arc::new(ServerIdentity {
         signing_key,
         verifying_key,
     });
-    (identity, vk_bytes)
+    (identity, vk)
 }
 
 fn make_config(backend_port: u16) -> ValidConfig {
@@ -59,6 +59,7 @@ fn make_config(backend_port: u16) -> ValidConfig {
         handshake_timeout_secs: 10,
         max_connections_per_ip: 50,
         signing_key_path: dummy.clone(),
+        allowed_suites: DEFAULT_ALLOWED_SUITES.to_vec(),
         log_level: "error".to_string(),
         control_plane_enabled: false,
         control_plane_endpoint: String::new(),
@@ -123,6 +124,7 @@ async fn spawn_capped_listener(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let ip_counter: IpCounterMap = Arc::new(Mutex::new(HashMap::new()));
+    let handshake = Arc::new(session::server_config(&config, &identity, None).unwrap());
 
     tokio::spawn(async move {
         let (rotate_tx, _rotate_rx) = watch::channel(0u64);
@@ -147,8 +149,7 @@ async fn spawn_capped_listener(
 
             let ip_counter_for_task = Arc::clone(&ip_counter);
             let ctx = SessionContext {
-                identity: Arc::clone(&identity),
-                client_auth: None,
+                handshake: Arc::clone(&handshake),
                 metrics_state: MetricsState::new(),
                 rotate_tx: Arc::clone(&rotate_tx),
             };
@@ -168,41 +169,37 @@ async fn spawn_capped_listener(
     port
 }
 
-/// Connects to the bridge and completes the full PQC handshake.
+/// Connects to the bridge and completes the full v2 handshake (10 s limit).
 /// Returns the TcpStream held open — dropping it ends the session.
-async fn do_pqc_handshake(
-    bridge_port: u16,
-    vk_bytes: &[u8; latticeshield_crypto::VERIFYING_KEY_LEN],
-) -> TcpStream {
-    use latticeshield_crypto::VerifyingKey;
-
+async fn do_pqc_handshake(bridge_port: u16, vk: &VerifyingKey) -> (TcpStream, Established) {
     let mut stream = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], bridge_port)))
         .await
         .expect("TCP connect to bridge should succeed");
-
-    let vk = VerifyingKey::from_bytes(vk_bytes).unwrap();
-
-    let mut hello_buf = [0u8; SERVER_HELLO_SIGNED_LEN];
-    stream
-        .read_exact(&mut hello_buf)
-        .await
-        .expect("should receive SERVER_HELLO_SIGNED");
-
-    let client_hello =
-        parse_server_hello_signed(&hello_buf, &vk).expect("SERVER_HELLO_SIGNED should verify");
-
-    let (response, _key) = client_respond(&client_hello, &mut OsRng).unwrap();
-    let mut buf = [0u8; CLIENT_RESPONSE_LEN];
-    buf.copy_from_slice(&serialize_client_response(&response));
-
-    stream
-        .write_all(&buf)
-        .await
-        .expect("should send CLIENT_RESPONSE");
-    stream.flush().await.expect("flush");
-
+    let cfg = ClientConfig::new(DEFAULT_ALLOWED_SUITES.to_vec(), vk.clone(), None).unwrap();
+    let est = tokio::time::timeout(
+        Duration::from_secs(10),
+        transport::client_handshake(&mut stream, &cfg, &mut OsRng, 65536),
+    )
+    .await
+    .expect("handshake within 10 s")
+    .expect("v2 handshake should succeed");
     // Stream is kept alive — session enters relay phase, IP counter stays non-zero.
-    stream
+    (stream, est)
+}
+
+/// Backend that echoes every byte back until the connection closes.
+async fn spawn_echo_backend() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = stream.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    port
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -218,7 +215,7 @@ async fn tcp_per_ip_cap_rejects_third_connection() {
     const MAX_PER_IP: usize = 2;
 
     let backend_port = spawn_persistent_backend().await;
-    let (identity, vk_bytes) = make_server_identity_with_vk_bytes();
+    let (identity, vk) = make_server_identity();
     let config = make_config(backend_port);
     let (_shutdown_tx, shutdown_rx) = watch::channel(());
 
@@ -228,8 +225,8 @@ async fn tcp_per_ip_cap_rejects_third_connection() {
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     // ── Two sessions, counter at cap ─────────────────────────────────────────
-    let _stream1 = do_pqc_handshake(bridge_port, &vk_bytes).await;
-    let _stream2 = do_pqc_handshake(bridge_port, &vk_bytes).await;
+    let _stream1 = do_pqc_handshake(bridge_port, &vk).await;
+    let _stream2 = do_pqc_handshake(bridge_port, &vk).await;
 
     // Allow both sessions to enter the relay phase before the next connect.
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -239,7 +236,7 @@ async fn tcp_per_ip_cap_rejects_third_connection() {
         .await
         .expect("TCP connect should succeed — bridge drops after accept(), not before");
 
-    let mut buf = [0u8; SERVER_HELLO_SIGNED_LEN];
+    let mut buf = [0u8; 64];
     let result = tokio::time::timeout(Duration::from_secs(2), stream3.read(&mut buf)).await;
 
     match result {
@@ -261,4 +258,36 @@ async fn tcp_per_ip_cap_rejects_third_connection() {
     }
 
     // Dropping _stream1 / _stream2 here decrements the counter via IpCountGuard.
+}
+
+/// Traffic flows both ways through the TCP session: client → bridge → echo
+/// backend → bridge → client, several rounds.
+#[tokio::test]
+async fn tcp_traffic_flows_both_ways() {
+    let backend_port = spawn_echo_backend().await;
+    let (identity, vk) = make_server_identity();
+    let (_shutdown_tx, shutdown_rx) = watch::channel(());
+    let bridge_port =
+        spawn_capped_listener(identity, make_config(backend_port), 10, shutdown_rx).await;
+
+    let (mut stream, mut est) = do_pqc_handshake(bridge_port, &vk).await;
+    for round in 0..5u8 {
+        let payload = vec![round; 1000 + round as usize];
+        est.channel
+            .write_frame(&mut stream, &payload)
+            .await
+            .unwrap();
+        let mut echoed = Vec::new();
+        while echoed.len() < payload.len() {
+            match tokio::time::timeout(Duration::from_secs(10), est.channel.read_frame(&mut stream))
+                .await
+                .expect("echo within 10 s")
+                .unwrap()
+            {
+                FrameResult::Data(d) => echoed.extend_from_slice(&d),
+                FrameResult::KeyRotate(_) => panic!("no rotation configured"),
+            }
+        }
+        assert_eq!(echoed, payload, "round {round}");
+    }
 }

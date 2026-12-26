@@ -1,28 +1,30 @@
-//! Canal admin PQC en :8445 — autenticacion mutua ML-DSA-65 + AES-256-GCM.
+//! Canal admin PQC en :8445 — protocolo v2 con autenticacion mutua + AES-256-GCM.
 //!
-//! Protocolo: una conexion TCP = un handshake PQC = un comando = una respuesta = close.
-//! Autenticacion mutua: el bridge firma ServerHello con su ServerIdentity;
-//! el control plane firma ClientResponse con su clave admin ML-DSA-65.
+//! Protocolo: una conexion TCP = un handshake v2 = un comando = una respuesta = close.
+//! Autenticacion mutua: el bridge firma el ServerHello con su clave de servidor;
+//! el control plane se autentica con su clave admin (`[admin].control_plane_vk_path`),
+//! del mismo algoritmo que la clave del servidor.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use latticeshield_crypto::{
-    channel::{ChannelRole, EncryptedChannel, FrameResult},
-    handshake::{HandshakeError, ServerHandshake, SessionKey, CLIENT_RESPONSE_SIGNED_LEN},
-};
-use rand_core::OsRng;
+use latticeshield_crypto::{channel::FrameResult, handshake_v2::ServerConfig, transport};
+use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
+use crate::config::ValidConfig;
 use crate::identity::{ControlPlaneVerifyingIdentity, ServerIdentity};
 use crate::metrics::MetricsState;
+use crate::session::{build_server_config, AcceptedKey};
 use crate::vk_share::VkShareStore;
+
+/// Largo maximo de un frame del canal admin (comando o respuesta JSON).
+const ADMIN_MAX_FRAME: usize = 64 * 1024;
 
 // ── Protocol Types ─────────────────────────────────────────────────────────────
 
@@ -58,7 +60,8 @@ pub enum AdminResponse {
 #[derive(Clone)]
 pub struct AdminServices {
     pub identity: Arc<ServerIdentity>,
-    pub cp_vk: Arc<ControlPlaneVerifyingIdentity>,
+    /// Configuracion v2 validada al arrancar ([`server_config`]).
+    pub handshake: Arc<ServerConfig>,
     pub vk_store: VkShareStore,
     pub metrics_state: Arc<MetricsState>,
     pub rotate_tx: Arc<watch::Sender<u64>>,
@@ -86,33 +89,23 @@ pub fn is_seq_valid(seq: u64, last_seen: u64) -> bool {
 
 // ── Handshake ─────────────────────────────────────────────────────────────────
 
-async fn do_handshake(
-    stream: &mut TcpStream,
+/// Configuracion v2 del listener admin: clave del servidor, `[crypto].allowed_suites`
+/// y autenticacion del cliente siempre exigida contra la VK del control plane.
+pub fn server_config(
+    config: &ValidConfig,
     identity: &ServerIdentity,
     cp_vk: &ControlPlaneVerifyingIdentity,
-) -> Result<SessionKey, HandshakeError> {
-    let server = ServerHandshake::new(&mut OsRng);
-
-    // Protocol v1 until T4.3c: v1 keys through the temporary adapter (checked at startup).
-    let v1_sk = identity
-        .v1_signing_key()
-        .map_err(|_| HandshakeError::AuthenticationFailed)?;
-    let cp_v1_vk = cp_vk
-        .v1_verifying_key()
-        .map_err(|_| HandshakeError::ClientAuthFailed)?;
-    let hello_bytes = server.server_hello_signed_bytes(&v1_sk, &mut OsRng)?;
-    stream
-        .write_all(&hello_bytes)
-        .await
-        .map_err(|_| HandshakeError::AuthenticationFailed)?;
-
-    let mut buf = [0u8; CLIENT_RESPONSE_SIGNED_LEN];
-    stream
-        .read_exact(&mut buf)
-        .await
-        .map_err(|_| HandshakeError::AuthenticationFailed)?;
-
-    server.complete_from_wire_signed(&buf, &cp_v1_vk)
+) -> anyhow::Result<ServerConfig> {
+    let accepted = AcceptedKey {
+        key: &cp_vk.verifying_key,
+        path: config
+            .admin_control_plane_vk_path
+            .as_deref()
+            .unwrap_or(std::path::Path::new("")),
+        setting: "[admin].control_plane_vk_path",
+        keygen: "latticeshield-bridge admin-keygen <dir>",
+    };
+    build_server_config(config, identity, Some(accepted))
 }
 
 // ── Connection Handler ────────────────────────────────────────────────────────
@@ -123,10 +116,15 @@ async fn handle_admin_connection(
     services: AdminServices,
     handshake_timeout_secs: u64,
 ) -> anyhow::Result<()> {
-    // Handshake con timeout
-    let session_key = match tokio::time::timeout(
+    // Handshake v2 con timeout; el transporte ya le informa el motivo al peer.
+    let established = match tokio::time::timeout(
         Duration::from_secs(handshake_timeout_secs),
-        do_handshake(&mut stream, &services.identity, &services.cp_vk),
+        transport::server_handshake(
+            &mut stream,
+            &services.handshake,
+            &mut OsRng,
+            ADMIN_MAX_FRAME,
+        ),
     )
     .await
     {
@@ -135,24 +133,43 @@ async fn handle_admin_connection(
             return Ok(());
         }
         Ok(Err(e)) => {
-            warn!(%peer, "admin: handshake failed: {e}");
+            match crate::session::sent_reason(&e) {
+                Some(reason) => warn!(%peer, %reason, "admin: handshake failed: {e}"),
+                None => warn!(%peer, "admin: handshake failed: {e}"),
+            }
+            services
+                .metrics_state
+                .channel_errors_total
+                .fetch_add(1, Ordering::Relaxed);
+            metrics::counter!(crate::metrics::CHANNEL_ERRORS).increment(1);
             return Ok(());
         }
-        Ok(Ok(key)) => key,
+        Ok(Ok(est)) => est,
     };
+    info!(
+        %peer,
+        suite = %established.suite,
+        client_key = %format!("SHA-384:{}", established.peer_fingerprint.as_deref().unwrap_or("")),
+        "admin: control plane autenticado"
+    );
+    let mut channel = established.channel;
 
-    let mut channel = EncryptedChannel::new(session_key.as_bytes(), ChannelRole::Server, 64 * 1024);
-
-    // Read one command frame
-    let frame_bytes = match channel.read_frame(&mut stream).await {
-        Ok(FrameResult::Data(b)) => b,
-        Ok(FrameResult::KeyRotate(_)) => {
-            warn!(%peer, "admin: unexpected KEY_ROTATE frame");
-            return Ok(());
-        }
-        Err(e) => {
-            warn!(%peer, "admin: error leyendo frame: {e}");
-            return Ok(());
+    // Read one command frame. A rotation started by the peer is accepted (L68 item 4);
+    // any read or write error closes the connection.
+    let frame_bytes = loop {
+        match channel.read_frame(&mut stream).await {
+            Ok(FrameResult::Data(b)) => break b,
+            Ok(FrameResult::KeyRotate(_)) => {
+                if channel.send_epoch_behind() {
+                    let mut salt = [0u8; 32];
+                    OsRng.fill_bytes(&mut salt);
+                    channel.send_key_rotate(&mut stream, &salt).await?;
+                }
+            }
+            Err(e) => {
+                warn!(%peer, "admin: error leyendo frame: {e}");
+                return Ok(());
+            }
         }
     };
 
@@ -245,7 +262,7 @@ pub fn spawn_admin_listener(
                 return;
             }
         };
-        info!(%listen_addr, "admin PQC listener activo — autenticacion mutua ML-DSA-65");
+        info!(%listen_addr, "admin PQC listener activo — protocolo v2 con autenticacion mutua");
 
         let mut rate_window_start = Instant::now();
         let mut rate_count: u32 = 0;

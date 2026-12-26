@@ -68,12 +68,23 @@ impl Default for ServerConfig {
 pub struct CryptoConfig {
     #[serde(default = "default_signing_key_path")]
     pub signing_key_path: PathBuf,
+    /// Suites v2 aceptadas, por nombre (`latticeshield_crypto::suite`), en orden de preferencia.
+    #[serde(default = "default_allowed_suites")]
+    pub allowed_suites: Vec<String>,
+}
+
+fn default_allowed_suites() -> Vec<String> {
+    latticeshield_crypto::suite::DEFAULT_ALLOWED_SUITES
+        .iter()
+        .map(|s| s.config_name().to_string())
+        .collect()
 }
 
 impl Default for CryptoConfig {
     fn default() -> Self {
         Self {
             signing_key_path: default_signing_key_path(),
+            allowed_suites: default_allowed_suites(),
         }
     }
 }
@@ -408,6 +419,8 @@ pub struct ValidConfig {
     pub handshake_timeout_secs: u64,
     pub max_connections_per_ip: u32,
     pub signing_key_path: PathBuf,
+    /// `[crypto].allowed_suites` validado (sin vacios ni duplicados).
+    pub allowed_suites: Vec<latticeshield_crypto::suite::SuiteId>,
     pub log_level: String,
     pub control_plane_enabled: bool,
     pub control_plane_endpoint: String,
@@ -464,6 +477,7 @@ impl std::fmt::Debug for ValidConfig {
             .field("handshake_timeout_secs", &self.handshake_timeout_secs)
             .field("max_connections_per_ip", &self.max_connections_per_ip)
             .field("signing_key_path", &self.signing_key_path)
+            .field("allowed_suites", &self.allowed_suites)
             .field("log_level", &self.log_level)
             .field("control_plane_enabled", &self.control_plane_enabled)
             .field("control_plane_endpoint", &self.control_plane_endpoint)
@@ -579,6 +593,9 @@ impl Config {
         if self.crypto.signing_key_path.as_os_str().is_empty() {
             anyhow::bail!("crypto.signing_key_path must not be empty");
         }
+        let allowed_suites =
+            latticeshield_crypto::suite::parse_suite_list(&self.crypto.allowed_suites)
+                .map_err(|e| anyhow::anyhow!("crypto.allowed_suites: {e}"))?;
 
         // ── Control plane validation ────────────────────────────────────────
         let control_plane_enabled = self.control_plane.enabled;
@@ -883,6 +900,7 @@ impl Config {
             handshake_timeout_secs: self.server.handshake_timeout_secs,
             max_connections_per_ip: self.server.max_connections_per_ip,
             signing_key_path: self.crypto.signing_key_path,
+            allowed_suites,
             log_level: self.logging.level,
             control_plane_enabled,
             control_plane_endpoint,
@@ -946,6 +964,7 @@ impl ValidConfig {
             handshake_timeout_secs: 10,
             max_connections_per_ip: 1000,
             signing_key_path: dummy.clone(),
+            allowed_suites: latticeshield_crypto::suite::DEFAULT_ALLOWED_SUITES.to_vec(),
             log_level: "error".to_string(),
             control_plane_enabled: false,
             control_plane_endpoint: String::new(),
@@ -1002,6 +1021,37 @@ mod tests {
         }
         f.write_all(content.as_bytes()).unwrap();
         f
+    }
+
+    #[test]
+    fn allowed_suites_default_and_configured_list() {
+        use latticeshield_crypto::suite::SuiteId;
+        let cfg = Config::load(write_toml("").path()).unwrap();
+        assert_eq!(cfg.allowed_suites, vec![SuiteId::P384MlKem1024]);
+        let f =
+            write_toml("[crypto]\nallowed_suites = [\"x25519-mlkem768\", \"p384-mlkem1024\"]\n");
+        let cfg = Config::load(f.path()).unwrap();
+        assert_eq!(
+            cfg.allowed_suites,
+            vec![SuiteId::X25519MlKem768, SuiteId::P384MlKem1024]
+        );
+    }
+
+    #[test]
+    fn allowed_suites_invalid_empty_or_duplicated_is_an_error_naming_the_setting() {
+        for (list, reason) in [
+            ("[\"aes128\"]", "unknown suite 'aes128'"),
+            ("[]", "suite list is empty"),
+            (
+                "[\"p384-mlkem1024\", \"p384-mlkem1024\"]",
+                "suite 'p384-mlkem1024' is listed more than once",
+            ),
+        ] {
+            let f = write_toml(&format!("[crypto]\nallowed_suites = {list}\n"));
+            let err = format!("{:#}", Config::load(f.path()).unwrap_err());
+            assert!(err.contains("crypto.allowed_suites"), "{list}: {err}");
+            assert!(err.contains(reason), "{list}: {err}");
+        }
     }
 
     #[test]
@@ -1652,6 +1702,7 @@ handshake_timeout_secs = 30
             handshake_timeout_secs: 10,
             max_connections_per_ip: 50,
             signing_key_path: PathBuf::from("./keys/server.sk"),
+            allowed_suites: latticeshield_crypto::suite::DEFAULT_ALLOWED_SUITES.to_vec(),
             log_level: "info".to_string(),
             control_plane_enabled: false,
             control_plane_endpoint: String::new(),

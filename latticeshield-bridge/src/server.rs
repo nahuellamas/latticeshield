@@ -52,35 +52,22 @@ pub async fn run(config: ValidConfig) -> anyhow::Result<()> {
                  Hint: ejecuta `latticeshield-bridge keygen ./keys` para generar las claves."
         )
     })?);
-    // Protocolo v1 hasta T4.3c: solo una clave ML-DSA-65 sirve; falla antes de escuchar.
-    identity.v1_signing_key().map_err(|e| {
-        anyhow::anyhow!(
-            "{}: {e}\n\
-             Hint: ejecuta `latticeshield-bridge keygen ./keys --algorithm ml-dsa-65`.",
-            config.signing_key_path.display()
-        )
-    })?;
     info!(path = %config.signing_key_path.display(), "identidad del servidor cargada");
 
     // ── Cargar VK del cliente para autenticacion mutua (opcional) ───────────
-    let client_vk: Option<Arc<ClientVerifyingIdentity>> = if config.client_auth_enabled {
+    let client_vk: Option<ClientVerifyingIdentity> = if config.client_auth_enabled {
         let path = config
             .client_vk_path
             .as_ref()
             .expect("client_auth_enabled => client_vk_path is Some");
+        // El error de keyfile ya empieza con la ruta.
         let vk = ClientVerifyingIdentity::load(path)
-            // El error de keyfile ya empieza con la ruta; el de v1 no.
-            .and_then(|vk| {
-                vk.v1_verifying_key()
-                    .map(|_| vk)
-                    .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
-            })
             .map_err(|e| anyhow::anyhow!(
                 "no se pudo cargar la VK del cliente desde {e:#}\n\
                  Hint: distribuye la VK del cliente en la ruta configurada en [auth].client_vk_path."
             ))?;
         info!(path = %path.display(), "autenticacion mutua habilitada — VK del cliente cargada");
-        Some(Arc::new(vk))
+        Some(vk)
     } else {
         None
     };
@@ -110,23 +97,35 @@ pub async fn run(config: ValidConfig) -> anyhow::Result<()> {
         let path = config.admin_control_plane_vk_path.as_ref().expect(
             "admin_enabled => admin_control_plane_vk_path is Some — validado en Config::validate()",
         );
-        let cp_vk = crate::identity::ControlPlaneVerifyingIdentity::load(path)
-            // El error de keyfile ya empieza con la ruta; el de v1 no.
-            .and_then(|vk| {
-                vk.v1_verifying_key()
-                    .map(|_| vk)
-                    .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
-            })
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "no se pudo cargar la VK del control plane desde {e:#}\n\
+        // El error de keyfile ya empieza con la ruta.
+        let cp_vk = crate::identity::ControlPlaneVerifyingIdentity::load(path).map_err(|e| {
+            anyhow::anyhow!(
+                "no se pudo cargar la VK del control plane desde {e:#}\n\
                  Hint: ejecuta `latticeshield-bridge admin-keygen ./keys` para generar las claves."
-                )
-            })?;
-        Some(Arc::new(cp_vk))
+            )
+        })?;
+        Some(cp_vk)
     } else {
         None
     };
+
+    // ── Configuraciones del handshake v2 (validadas antes de cualquier listener) ──
+    let data_handshake = Arc::new(session::server_config(
+        &config,
+        &identity,
+        client_vk.as_ref(),
+    )?);
+    let admin_handshake = match &admin_cp_vk {
+        Some(cp_vk) => Some(Arc::new(crate::admin::server_config(
+            &config, &identity, cp_vk,
+        )?)),
+        None => None,
+    };
+    info!(
+        allowed_suites = ?config.allowed_suites.iter().map(|s| s.config_name()).collect::<Vec<_>>(),
+        algorithm = %identity.signing_key.algorithm(),
+        "handshake v2 configurado"
+    );
 
     // ── Acceptor TLS (opcional) ─────────────────────────────────────────────
     let tls_acceptor = if config.tls_enabled {
@@ -206,12 +205,12 @@ pub async fn run(config: ValidConfig) -> anyhow::Result<()> {
     });
 
     // ── Admin PQC listener (:8445 — optional) ───────────────────────────────
-    let admin_handle = if let Some(cp_vk) = admin_cp_vk {
+    let admin_handle = if let Some(admin_handshake) = admin_handshake {
         let handle = crate::admin::spawn_admin_listener(
             config.admin_listen_addr,
             crate::admin::AdminServices {
                 identity: Arc::clone(&identity),
-                cp_vk,
+                handshake: admin_handshake,
                 vk_store: Arc::clone(&vk_store),
                 metrics_state: Arc::clone(&metrics_state),
                 rotate_tx: Arc::clone(&rotate_tx),
@@ -236,8 +235,7 @@ pub async fn run(config: ValidConfig) -> anyhow::Result<()> {
     let ws_handle = if config.ws_enabled {
         Some(spawn_ws_listener(
             config.clone(),
-            Arc::clone(&identity),
-            client_vk.clone(),
+            Arc::clone(&data_handshake),
             Arc::clone(&metrics_state),
             Arc::clone(&rotate_tx),
             shutdown_rx.clone(),
@@ -326,8 +324,7 @@ pub async fn run(config: ValidConfig) -> anyhow::Result<()> {
                 let ip_counter_for_task = Arc::clone(&tcp_ip_counter);
 
                 let ctx = session::SessionContext {
-                    identity: Arc::clone(&identity),
-                    client_auth: client_vk.clone(),
+                    handshake: Arc::clone(&data_handshake),
                     metrics_state: Arc::clone(&metrics_state),
                     rotate_tx: Arc::clone(&rotate_tx),
                 };
@@ -340,7 +337,7 @@ pub async fn run(config: ValidConfig) -> anyhow::Result<()> {
                         map: ip_counter_for_task,
                     };
                     if let Err(e) = session::handle(socket, peer, ctx, cfg, session_shutdown_rx).await {
-                        error!(%peer, "sesion error: {e:#}");
+                        session::log_session_error(peer, &e);
                     }
                 });
                 session_handles.push(handle);
@@ -658,8 +655,7 @@ fn spawn_quic_listener(
 
 fn spawn_ws_listener(
     config: ValidConfig,
-    identity: Arc<ServerIdentity>,
-    client_vk: Option<Arc<ClientVerifyingIdentity>>,
+    handshake: Arc<latticeshield_crypto::handshake_v2::ServerConfig>,
     metrics_state: Arc<MetricsState>,
     rotate_tx: Arc<watch::Sender<u64>>,
     mut shutdown_rx: tokio::sync::watch::Receiver<()>,
@@ -732,8 +728,7 @@ fn spawn_ws_listener(
                 std::time::Duration::from_secs(config.ws_handshake_timeout_secs);
             let ip_counter = Arc::clone(&ip_counter);
             let ctx = session::SessionContext {
-                identity: Arc::clone(&identity),
-                client_auth: client_vk.clone(),
+                handshake: Arc::clone(&handshake),
                 metrics_state: Arc::clone(&metrics_state),
                 rotate_tx: Arc::clone(&rotate_tx),
             };
@@ -785,6 +780,7 @@ fn spawn_ws_listener(
                 .await
                 {
                     Ok(()) => tracing::debug!(%peer, "WS session complete"),
+                    Err(e) if e.downcast_ref::<session::HandshakeFailed>().is_some() => {}
                     Err(e) => tracing::warn!(%peer, "WS session error: {e:#}"),
                 }
             });
