@@ -21,12 +21,24 @@ const ALGORITHMS: Record<number, { name: VerifyingKeyInfo['algorithm']; keyLen: 
 
 const FINGERPRINT_PREFIX = 'SHA-384:';
 
+/**
+ * Upper bound for the response body. The largest valid one is 5349 bytes: 5196 hex
+ * digits of an ML-DSA-87 file, 96 of fingerprint, 9 of algorithm name and 48 of JSON
+ * syntax and field names. 16 KiB leaves about three times that for extra fields.
+ */
+const MAX_RESPONSE_BYTES = 16384;
+const MAX_STATUS_TEXT_CHARS = 64;
+
 const toHex = (bytes: Uint8Array): string =>
   Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 
 /** The `SHA-384:` prefix is optional and case is ignored. */
 const normalizeFingerprint = (fingerprint: string): string =>
   FINGERPRINT_PREFIX + fingerprint.toLowerCase().replace(/^sha-384:/, '');
+
+/** `fingerprint` may be anything: untyped callers are not held to the signature. */
+const isFingerprint = (fingerprint: unknown): boolean =>
+  typeof fingerprint === 'string' && /^(?:sha-384:)?[0-9a-f]{96}$/i.test(fingerprint);
 
 /**
  * Checks an `LSK2` verifying-key file and returns its algorithm and fingerprint,
@@ -36,6 +48,9 @@ const normalizeFingerprint = (fingerprint: string): string =>
  * Rejects when the bytes are not a well-formed verifying-key file.
  */
 export async function verifyingKeyInfo(file: Uint8Array): Promise<VerifyingKeyInfo> {
+  if (!(file instanceof Uint8Array)) {
+    throw new Error('verifying key file: must be a Uint8Array');
+  }
   if (file.length < HEADER_LEN) {
     throw new Error('verifying key file: shorter than its 6-byte header');
   }
@@ -83,8 +98,13 @@ export async function verifyingKeyInfo(file: Uint8Array): Promise<VerifyingKeyIn
  * @param baseUrl              HTTPS base URL of the bridge TLS listener
  * @param token                Install/registration token for /vk/:token
  * @param expectedFingerprint  SHA-384 fingerprint of the key file, 96 hex digits;
- *                             the `SHA-384:` prefix is optional, case is ignored
- * @returns                    The `LSK2` verifying-key file (6-byte header + key)
+ *                             the `SHA-384:` prefix is optional, case is ignored.
+ *                             Checked before the request, so a typo does not use up
+ *                             the token. When omitted, any key the server sends is
+ *                             accepted.
+ * @returns                    The `LSK2` verifying-key file (6-byte header + key).
+ *                             Do not pass it as `serverVkBytes` to the current
+ *                             PQCSession, which takes a raw ML-DSA-65 key.
  */
 export async function fetchVK(
   baseUrl: string,
@@ -93,6 +113,11 @@ export async function fetchVK(
 ): Promise<Uint8Array> {
   if (!baseUrl.startsWith('https://')) {
     throw new Error('fetchVK: baseUrl must start with https://');
+  }
+  if (expectedFingerprint !== undefined && !isFingerprint(expectedFingerprint)) {
+    throw new Error(
+      'fetchVK: expectedFingerprint must be 96 hex digits with an optional SHA-384: prefix',
+    );
   }
 
   const url = `${baseUrl.replace(/\/$/, '')}/vk/${encodeURIComponent(token)}`;
@@ -105,10 +130,11 @@ export async function fetchVK(
     throw new Error('fetchVK: server returned 410: token expired or already used');
   }
   if (!response.ok) {
-    throw new Error(`fetchVK: server returned ${response.status} ${response.statusText}`);
+    const statusText = response.statusText.replace(/\p{Cc}/gu, '').slice(0, MAX_STATUS_TEXT_CHARS);
+    throw new Error(`fetchVK: server returned ${response.status} ${statusText}`);
   }
 
-  const text = await response.text();
+  const text = await readBoundedText(response);
 
   // Response is JSON: { "server_vk": "<LSK2 file, hex>", "algorithm": "ML-DSA-87",
   // "fingerprint": "<96 hex chars>" }
@@ -147,6 +173,31 @@ export async function fetchVK(
   }
 
   return file;
+}
+
+/** Reads the body as text; stops as soon as it is over MAX_RESPONSE_BYTES. */
+async function readBoundedText(response: Response): Promise<string> {
+  const tooLarge = `fetchVK: response is larger than ${MAX_RESPONSE_BYTES} bytes`;
+  if (Number(response.headers.get('Content-Length')) > MAX_RESPONSE_BYTES) {
+    throw new Error(tooLarge);
+  }
+  if (response.body === null) return '';
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return text + decoder.decode();
+    size += value.length;
+    if (size > MAX_RESPONSE_BYTES) {
+      // The size error is the one to report, whatever cancelling does.
+      reader.cancel().catch(() => {});
+      throw new Error(tooLarge);
+    }
+    text += decoder.decode(value, { stream: true });
+  }
 }
 
 function stringField(json: unknown, name: string): string {

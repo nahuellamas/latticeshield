@@ -12,6 +12,9 @@ import { fileURLToPath } from 'node:url';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { fetchVK, verifyingKeyInfo } from '../src/vk.js';
 
+// The React hook is part of the entry point, but react is an optional peer dependency.
+vi.mock('../src/hooks/usePQCSession.js', () => ({ usePQCSession: vi.fn() }));
+
 const vectors = JSON.parse(
   readFileSync(
     fileURLToPath(
@@ -37,6 +40,13 @@ const sha384 = (bytes: Uint8Array): string => createHash('sha384').update(bytes)
 const FILE_65 = keyFile('0001', 0x01);
 const FILE_87 = keyFile('0002', 0x02);
 
+const HEX_65 = sha384(FILE_65);
+
+const EXPECTED_MALFORMED =
+  'fetchVK: expectedFingerprint must be 96 hex digits with an optional SHA-384: prefix';
+const EXPECTED_MISMATCH = 'fetchVK: key fingerprint does not match expectedFingerprint';
+const TOO_LARGE = 'fetchVK: response is larger than 16384 bytes';
+
 const KEYS = [
   { algorithm: 'ML-DSA-65', file: FILE_65, size: 1958 },
   { algorithm: 'ML-DSA-87', file: FILE_87, size: 2598 },
@@ -47,15 +57,17 @@ function bridgeBody(file: Uint8Array, algorithm: string): Record<string, unknown
   return { server_vk: toHex(file), algorithm, fingerprint: sha384(file) };
 }
 
-function mockFetch(status: number, body: unknown, statusText = 'OK'): ReturnType<typeof vi.fn> {
-  const mock = vi.fn().mockResolvedValue({
-    ok: status >= 200 && status < 300,
-    status,
-    statusText,
-    text: () => Promise.resolve(typeof body === 'string' ? body : JSON.stringify(body)),
-  });
+type FetchMock = ReturnType<typeof vi.fn>;
+
+function stubResponse(response: Response): FetchMock {
+  const mock = vi.fn().mockResolvedValue(response);
   vi.stubGlobal('fetch', mock);
   return mock;
+}
+
+function mockFetch(status: number, body: unknown, statusText = 'OK'): FetchMock {
+  const text = typeof body === 'string' ? body : JSON.stringify(body);
+  return stubResponse(new Response(text, { status, statusText }));
 }
 
 /** Asserts that `promise` rejects (returns nothing) with exactly `message`. */
@@ -124,6 +136,21 @@ const MALFORMED: { name: string; file: Uint8Array; message: string }[] = [
     file: new Uint8Array([...FILE_87, 0]),
     message: 'verifying key file: ML-DSA-87 key must be 2592 bytes, got 2593',
   },
+  {
+    name: 'an ML-DSA-65 header with an ML-DSA-87 body',
+    file: withByte(FILE_87, 5, 0x01),
+    message: 'verifying key file: ML-DSA-65 key must be 1952 bytes, got 2592',
+  },
+  {
+    name: 'an ML-DSA-87 header with an ML-DSA-65 body',
+    file: withByte(FILE_65, 5, 0x02),
+    message: 'verifying key file: ML-DSA-87 key must be 2592 bytes, got 1952',
+  },
+  {
+    name: 'a signing-key file (32-byte seed)',
+    file: new Uint8Array([...Buffer.from('LSK2', 'ascii'), 0x01, 0x01, ...Buffer.alloc(32, 7)]),
+    message: 'verifying key file: expected kind 0x02 (verifying key), got 0x01',
+  },
 ];
 
 afterEach(() => {
@@ -187,8 +214,10 @@ describe('fetchVK', () => {
       const { [field]: _removed, ...rest } = bridgeBody(FILE_65, 'ML-DSA-65');
       mockFetch(200, rest);
       await expectRejection(fetchIt(), `fetchVK: missing ${field} field`);
-      mockFetch(200, { ...rest, [field]: 7 });
-      await expectRejection(fetchIt(), `fetchVK: missing ${field} field`);
+      for (const value of [7, null, [], {}, true]) {
+        mockFetch(200, { ...rest, [field]: value });
+        await expectRejection(fetchIt(), `fetchVK: missing ${field} field`);
+      }
     },
   );
 
@@ -196,6 +225,9 @@ describe('fetchVK', () => {
     ['non-hex characters', 'zz' + toHex(FILE_65).slice(2)],
     ['an odd number of digits', toHex(FILE_65).slice(1)],
     ['an empty string', ''],
+    ['leading whitespace', ` ${toHex(FILE_65)}`],
+    ['trailing whitespace', `${toHex(FILE_65)}\n`],
+    ['a 0x prefix', `0x${toHex(FILE_65)}`],
   ])('rejects server_vk with %s', async (_name, serverVk) => {
     mockFetch(200, { ...bridgeBody(FILE_65, 'ML-DSA-65'), server_vk: serverVk });
     await expectRejection(fetchIt(), 'fetchVK: server_vk is not valid hex');
@@ -253,16 +285,145 @@ describe('fetchVK', () => {
   });
 
   it.each([
-    ["another key's fingerprint", `SHA-384:${sha384(FILE_87)}`],
-    ['a truncated fingerprint', sha384(FILE_65).slice(0, -2)],
+    { algorithm: 'ML-DSA-65', file: FILE_65, other: FILE_87 },
+    { algorithm: 'ML-DSA-87', file: FILE_87, other: FILE_65 },
+  ])(
+    "rejects a consistent $algorithm response when another key's fingerprint is expected",
+    async ({ algorithm, file, other }) => {
+      mockFetch(200, bridgeBody(file, algorithm));
+      await expectRejection(fetchIt(`SHA-384:${sha384(other)}`), EXPECTED_MISMATCH);
+    },
+  );
+
+  it.each(KEYS)(
+    'rejects every single-digit change of the expected $algorithm fingerprint',
+    async ({ algorithm, file }) => {
+      const hex = sha384(file);
+      for (let i = 0; i < hex.length; i++) {
+        for (const digit of '0123456789abcdef'.replace(hex[i]!, '')) {
+          mockFetch(200, bridgeBody(file, algorithm));
+          await expectRejection(
+            fetchIt(hex.slice(0, i) + digit + hex.slice(i + 1)),
+            EXPECTED_MISMATCH,
+          );
+        }
+      }
+    },
+  );
+
+  it('rejects every proper prefix of the expected fingerprint without a request', async () => {
+    const mock = mockFetch(200, bridgeBody(FILE_65, 'ML-DSA-65'));
+    const hex = sha384(FILE_65);
+    for (const full of [hex, `SHA-384:${hex}`]) {
+      for (let length = 0; length < full.length; length++) {
+        await expectRejection(fetchIt(full.slice(0, length)), EXPECTED_MALFORMED);
+      }
+    }
+    expect(mock).toHaveBeenCalledTimes(0);
+  });
+
+  it.each<[string, unknown]>([
     ['an empty string', ''],
-    ['another hash name', `SHA-256:${sha384(FILE_65)}`],
-  ])('rejects a consistent response when expectedFingerprint is %s', async (_name, expected) => {
-    mockFetch(200, bridgeBody(FILE_65, 'ML-DSA-65'));
+    ['the prefix alone', 'SHA-384:'],
+    ['95 digits', HEX_65.slice(1)],
+    ['97 digits', `${HEX_65}0`],
+    ['leading whitespace', ` ${HEX_65}`],
+    ['trailing whitespace', `${HEX_65}\n`],
+    ['a double prefix', `SHA-384:SHA-384:${HEX_65}`],
+    ['another hash name', `SHA-256:${HEX_65}`],
+    ['non-hex characters', `g${HEX_65.slice(1)}`],
+    ['null', null],
+    ['a number', 384],
+    ['an object', { fingerprint: HEX_65 }],
+  ])('rejects expectedFingerprint given as %s without a request', async (_name, expected) => {
+    const mock = mockFetch(200, bridgeBody(FILE_65, 'ML-DSA-65'));
+    await expectRejection(fetchIt(expected as string), EXPECTED_MALFORMED);
+    expect(mock).toHaveBeenCalledTimes(0);
+  });
+
+  it('does not pin the key when expectedFingerprint is undefined', async () => {
+    mockFetch(200, bridgeBody(FILE_87, 'ML-DSA-87'));
+    expect(toHex(await fetchIt(undefined))).toBe(toHex(FILE_87));
+  });
+
+  it('rejects another key whose fingerprint field repeats expectedFingerprint', async () => {
+    mockFetch(200, { ...bridgeBody(FILE_87, 'ML-DSA-87'), fingerprint: HEX_65 });
     await expectRejection(
-      fetchIt(expected),
-      'fetchVK: key fingerprint does not match expectedFingerprint',
+      fetchIt(HEX_65),
+      'fetchVK: fingerprint field does not match the key file',
     );
+  });
+
+  it.each(KEYS)('accepts upper-case hex in the $algorithm response', async ({ algorithm, file }) => {
+    const body = bridgeBody(file, algorithm);
+    mockFetch(200, {
+      ...body,
+      server_vk: toHex(file).toUpperCase(),
+      fingerprint: sha384(file).toUpperCase(),
+    });
+    expect(toHex(await fetchIt())).toBe(toHex(file));
+  });
+
+  it.each(['', ' ML-DSA-65', 'ML-DSA-65 ', 'ml-dsa-65'])(
+    'rejects algorithm field "%s"',
+    async (algorithm) => {
+      mockFetch(200, bridgeBody(FILE_65, algorithm));
+      await expectRejection(
+        fetchIt(),
+        'fetchVK: algorithm field does not match the key file (ML-DSA-65)',
+      );
+    },
+  );
+
+  it('strips control characters from the status text and truncates it', async () => {
+    const response = new Response('oops', { status: 500 });
+    // The Response constructor refuses CR and LF, so set the property directly.
+    Object.defineProperty(response, 'statusText', {
+      value: `Bad\r\nInjected: 1\u0000\u001b\u007f\u0085${'x'.repeat(1000)}`,
+    });
+    stubResponse(response);
+    await expectRejection(
+      fetchIt(),
+      `fetchVK: server returned 500 BadInjected: 1${'x'.repeat(64 - 14)}`,
+    );
+  });
+
+  it('accepts a body of exactly 16384 bytes and rejects one more before parsing', async () => {
+    const body = JSON.stringify(bridgeBody(FILE_87, 'ML-DSA-87'));
+    mockFetch(200, body.padEnd(16384));
+    expect(toHex(await fetchIt())).toBe(toHex(FILE_87));
+
+    // Not JSON: the size message proves that the size is checked first.
+    mockFetch(200, 'x'.repeat(16385));
+    await expectRejection(fetchIt(), TOO_LARGE);
+  });
+
+  it('stops reading a body without Content-Length once it is over the limit', async () => {
+    let chunks = 0;
+    const cancel = vi.fn();
+    const endless = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          chunks++;
+          if (chunks > 100) controller.close();
+          else controller.enqueue(new Uint8Array(1024));
+        },
+        cancel,
+      },
+      { highWaterMark: 0 },
+    );
+    stubResponse(new Response(endless));
+    await expectRejection(fetchIt(), TOO_LARGE);
+    expect(chunks).toBe(17);
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a Content-Length over the limit without reading the body', async () => {
+    const pull = vi.fn();
+    const body = new ReadableStream<Uint8Array>({ pull }, { highWaterMark: 0 });
+    stubResponse(new Response(body, { headers: { 'Content-Length': '16385' } }));
+    await expectRejection(fetchIt(), TOO_LARGE);
+    expect(pull).not.toHaveBeenCalled();
   });
 });
 
@@ -276,5 +437,44 @@ describe('verifyingKeyInfo', () => {
 
   it.each(MALFORMED)('rejects $name', async ({ file, message }) => {
     await expectRejection(verifyingKeyInfo(file), message);
+  });
+
+  it('accepts a Buffer', async () => {
+    expect((await verifyingKeyInfo(Buffer.from(FILE_65))).algorithm).toBe('ML-DSA-65');
+  });
+
+  it.each<[string, unknown]>([
+    ['a Uint16Array with the same elements', Uint16Array.from(FILE_65)],
+    ['a plain array', Array.from(FILE_65)],
+    ['an ArrayBuffer', FILE_65.slice().buffer],
+    ['a hex string', toHex(FILE_65)],
+    ['null', null],
+    ['undefined', undefined],
+  ])('rejects %s', async (_name, file) => {
+    await expectRejection(
+      verifyingKeyInfo(file as Uint8Array),
+      'verifying key file: must be a Uint8Array',
+    );
+  });
+
+  it.each(KEYS)(
+    'rejects every single-byte change in the $algorithm header and leaves the input untouched',
+    async ({ file }) => {
+      for (let offset = 0; offset < 6; offset++) {
+        for (let value = 0; value < 256; value++) {
+          if (value === file[offset]) continue;
+          const changed = withByte(file, offset, value);
+          const before = Buffer.from(changed);
+          await expect(verifyingKeyInfo(changed)).rejects.toThrow(/^verifying key file: /);
+          expect(before.equals(changed)).toBe(true);
+        }
+      }
+    },
+  );
+
+  it('is exported from the package entry point with fetchVK', async () => {
+    const entry = await import('../src/index.js');
+    expect(entry.verifyingKeyInfo).toBe(verifyingKeyInfo);
+    expect(entry.fetchVK).toBe(fetchVK);
   });
 });

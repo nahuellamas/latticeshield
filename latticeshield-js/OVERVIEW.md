@@ -19,7 +19,8 @@ if the connection drops.
 - Downloads the bridge's verifying-key file (`LSK2` format) with a one-time token when you ask
   for it (`fetchVK`). Pass `expectedFingerprint` to be protected against a wrong or hostile
   server; that fingerprint must come from the operator through another channel, for example the
-  output of `latticeshield vk-info`
+  output of `latticeshield vk-info`. The current session accepts only a raw ML-DSA-65 key, so
+  neither this file nor any ML-DSA-87 key works with it until the session moves to protocol v2
 
 ## How It Fits Together
 
