@@ -44,6 +44,7 @@ Agregá cifrado post-cuántico a cualquier servicio TCP **sin tocar una sola lí
 - [SDK para browsers](#sdk-para-browsers-latticeshieldjs)
 - [VK-share](#vk-share)
 - [Diseño de seguridad](#diseño-de-seguridad)
+- [Estado frente a CNSA 2.0](#estado-frente-a-cnsa-20)
 - [Métricas Prometheus](#métricas-prometheus)
 - [Estructura del workspace](#estructura-del-workspace)
 - [Compilar desde el código fuente](#compilar-desde-el-código-fuente)
@@ -82,7 +83,7 @@ Porque tu tráfico pasa por su infraestructura y sus claves. LatticeShield es se
 
 **¿Está listo para producción?**
 
-Las primitivas criptográficas vienen de crates upstream (`libcrux-ml-dsa`, `ml-kem`, `p384`, `x25519-dalek`). El diseño del protocolo y el código de integración son self-reviewed — el proyecto no tiene ninguna validación ni certificación y no tuvo ninguna auditoría de terceros. Tratalo como production-capable pero deployá con eso en mente: correlo detrás de un firewall, monitoreá `/metrics` y mantené `server.sk` fuera de internet.
+Las primitivas criptográficas vienen de crates upstream (`libcrux-ml-dsa`, `ml-kem`, `p384`, `x25519-dalek`). El diseño del protocolo y el código de integración son self-reviewed — el proyecto no tiene ninguna validación ni certificación y no tuvo ninguna auditoría de terceros. Tratalo como production-capable pero deployá con eso en mente: correlo detrás de un firewall, monitoreá `/metrics` y mantené `server.sk` fuera de internet. Sobre CNSA 2.0 de la NSA, mirá [Estado frente a CNSA 2.0](#estado-frente-a-cnsa-20).
 
 ---
 
@@ -664,6 +665,46 @@ El nonce es `seq` (8 bytes, big-endian) seguido de la época de clave (4 bytes, 
 | Contextos de firma por rol (`"latticeshield-v2-…"`) | Separa dominios entre roles y versiones del protocolo |
 | Límite de conexiones por IP | Limita el costo de CPU de la firma ML-DSA bajo floods de conexiones |
 | Timeout solo en handshake | El relay no tiene timeout — los casos de uso de streaming no son penalizados |
+
+---
+
+## Estado frente a CNSA 2.0
+
+**La suite por defecto implementa los conjuntos de parámetros de CNSA 2.0 para establecimiento de clave, firmas, cifrado simétrico y hashing. LatticeShield no es un producto que cumpla con CNSA 2.0, ni está validado o aprobado.** Esta sección describe `main`. El release v0.4.0 es anterior al protocolo v2 y usa ML-KEM-768, ML-DSA-65 y HKDF-SHA256.
+
+CNSA 2.0 es el conjunto de algoritmos resistentes a la computación cuántica que la NSA aprueba para los sistemas de seguridad nacional de EE. UU. (NSS). La primera columna sale del [FAQ de CNSA 2.0 de la NSA, v2.2](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF).
+
+| CNSA 2.0 pide | Qué hace LatticeShield (suite por defecto, `p384-mlkem1024`) | Dónde |
+|---|---|---|
+| Establecimiento de clave: ML-KEM-1024 | ML-KEM-1024 combinado con ECDH clásico P-384 (híbrido) | [`suite.rs`](latticeshield-crypto/src/suite.rs) |
+| Firmas: ML-DSA-87 | ML-DSA-87 para autenticar al bridge y al cliente | [`sig.rs`](latticeshield-crypto/src/sig.rs) |
+| Cifrado simétrico: AES con claves de 256 bits | AES-256-GCM | [`channel.rs`](latticeshield-crypto/src/channel.rs) |
+| Hashing: SHA-384 o SHA-512 | SHA-384 para el transcript, HKDF y HMAC | [`schedule.rs`](latticeshield-crypto/src/schedule.rs) |
+| Firma de software y firmware: ML-DSA-87, LMS o XMSS | **No implementado.** Los releases llevan checksums SHA-256 y una attestation de GitHub, sin firma ML-DSA, LMS ni XMSS | [`release.yml`](.github/workflows/release.yml) |
+
+El bridge acepta y el cliente ofrece solo esta suite, salvo que cambies `allowed_suites` o `suites`.
+
+### Qué no es
+
+- **No está validado.** El proyecto no tiene ninguna validación CAVP, CMVP ni NIAP y no tuvo ninguna auditoría de terceros. La NSA dice que los algoritmos resistentes a la computación cuántica en sistemas de misión NSS [deberían implementarse como productos validados por NIAP](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF) o según otra guía específica de implementación.
+- **No es un protocolo estándar.** El handshake es un diseño propio de LatticeShield. La NSA dice que [no se usen soluciones resistentes a la computación cuántica no estandarizadas en sistemas de misión NSS](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF), salvo las que recomienda específicamente, y no exige híbridos.
+- **No son todas las suites.** La suite opcional `x25519-mlkem768` (X25519, ML-KEM-768, ML-DSA-65, SHA-256) no usa los conjuntos de parámetros de CNSA 2.0.
+- **No son los listeners TLS y QUIC.** Los dos vienen deshabilitados por defecto. Terminan TLS 1.3 y reenvían al backend sin el handshake de LatticeShield: no hay ML-KEM-1024, y al servidor lo autentica tu certificado TLS, no la clave ML-DSA del bridge. Con la configuración por defecto de `rustls` que usan, el intercambio de clave es X25519 + ML-KEM-768 o puramente clásico, según el cliente.
+- **No es la conexión al backend.** El bridge reenvía TCP plano a tu backend.
+- **No es el SDK para browsers.** `@latticeshield/js` 0.4.0 habla el protocolo anterior (ML-KEM-768, ML-DSA-65), y el paquete npm no incluye el módulo WebAssembly que necesita.
+- **No hay log de auditoría firmado.** Los eventos van solo al log del proceso y a contadores de métricas.
+- **No hay SLH-DSA.** LatticeShield no lo implementa, y [no es parte de CNSA 2.0](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF).
+- **Crates criptográficos anteriores a 1.0.** `ml-kem` 0.3.5, `libcrux-ml-dsa` 0.0.12, `p384` 0.14.0, `aes-gcm` 0.10.3, `hkdf` 0.12.4 y `sha2` 0.10.9. [`deny.toml`](deny.toml) documenta dos excepciones de avisos de seguridad, ambas por crates sin mantenimiento: `rustls-pemfile` (carga los certificados TLS) y `proc-macro-error2` (solo en tiempo de compilación).
+
+### Los resultados sobre retículos de fines de 2026
+
+El 30 de noviembre de 2026, el Cryptography Incident Review Group (CIRG) publicó una [evaluación de resultados nuevos de Anthropic](https://cirg.org/statements/1/): un ataque cuántico a algunos problemas de retículos modulares, la familia en la que se basan ML-KEM y ML-DSA. Según el CIRG, contra esos estándares el ataque necesita muchísimo más cómputo que los mejores ataques anteriores, que ya están muy lejos de ser prácticos. El NIST dijo que [sigue confiando en sus estándares post-cuánticos](https://www.nist.gov/pqc/nist-statement-implications-recent-research-cryptographic-security). El [aviso de la NSA de diciembre de 2026](https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF) sigue listando ML-KEM-1024 y ML-DSA-87 para CNSA 2.0.
+
+| El CIRG recomienda | LatticeShield hoy |
+|---|---|
+| El nivel de seguridad más alto que soporte cada aplicación | ML-KEM-1024 y ML-DSA-87 por defecto |
+| Sistemas ágiles, para poder reemplazar un esquema rápido | Dos suites, negociadas en el handshake; la firma cubre la elección |
+| Híbridos que combinen fundamentos matemáticos distintos | Parcial: el intercambio de clave suma P-384, que [no es resistente a la computación cuántica](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF); las firmas dependen solo de ML-DSA |
 
 ---
 
