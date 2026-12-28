@@ -36,6 +36,10 @@ This creates:
 - `./keys/server.sk` — signing key (keep this private, permissions `0600`)
 - `./keys/server.vk` — verifying key (distribute to clients)
 
+Both are v2 key files with an ML-DSA-87 key, for the default suite `p384-mlkem1024`. Pass `--algorithm ml-dsa-65` for the `x25519-mlkem768` suite.
+
+> **Upgrading from 0.4.0 or earlier**: key files from those versions are refused; generate new ones and copy the new `server.vk` to every client. A new ML-DSA-65 key works only with `allowed_suites = ["x25519-mlkem768"]` on the bridge and `suites = ["x25519-mlkem768"]` on the client.
+
 ---
 
 ## Step 3 — Configure the bridge
@@ -62,10 +66,10 @@ require_client_auth = false  # set to true once you have a client VK
 latticeshield-bridge run --config config.toml
 ```
 
-You should see:
+You should see a log line containing:
 
 ```
-INFO latticeshield_bridge: PQC listener started addr=0.0.0.0:8443
+LatticeShield escuchando addr=0.0.0.0:8443
 ```
 
 ---
@@ -95,6 +99,7 @@ Create `client.toml` on the frontend server:
 listen_addr  = "127.0.0.1:9090"
 bridge_addr  = "<backend-server-ip>:8443"
 server_vk_path = "./keys/server.vk"
+# suites       = ["p384-mlkem1024"]  # default; must share a suite with the bridge's allowed_suites
 ```
 
 ---
@@ -105,10 +110,10 @@ server_vk_path = "./keys/server.vk"
 latticeshield-client --config client.toml
 ```
 
-You should see:
+You should see a log line containing:
 
 ```
-INFO latticeshield_client: PQC client proxy started addr=127.0.0.1:9090
+LatticeShield Client listening addr=127.0.0.1:9090
 ```
 
 ---
@@ -127,7 +132,7 @@ Traffic flows: `curl → latticeshield-client (plain TCP) → PQC tunnel → lat
 
 ## Next steps
 
-- **Enable mutual client auth** — see [README.md](../README.md#security-constraints) for `[auth]` config
+- **Enable mutual client auth** — see [README.md](README.md#auth) for `[auth]` config
 - **Add TLS for HTTPS clients** — add a `[tls]` section to the bridge config
 - **Enable WebSocket support** — add a `[websocket]` section for browser clients
 - **Run as a system service** — see `contrib/systemd/` (Linux) or `contrib/launchd/` (macOS)

@@ -8,13 +8,13 @@
   <img src="https://img.shields.io/badge/rust-1.75%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.75+">
   <img src="https://img.shields.io/badge/tests-631_pasando-brightgreen?style=for-the-badge" alt="631 tests pasando">
   <img src="https://img.shields.io/badge/sin_FFI-Rust_puro-blue?style=for-the-badge" alt="Sin FFI — Rust puro">
-  <img src="https://img.shields.io/badge/PQC-ML--KEM--768_%2B_ML--DSA--65-blueviolet?style=for-the-badge" alt="PQC: ML-KEM-768 + ML-DSA-65">
+  <img src="https://img.shields.io/badge/PQC-ML--KEM--1024_%2B_ML--DSA--87-blueviolet?style=for-the-badge" alt="PQC: ML-KEM-1024 + ML-DSA-87">
   <img src="https://img.shields.io/badge/licencia-Apache--2.0-blue?style=for-the-badge" alt="Apache-2.0">
 </p>
 
 > Un reverse proxy cuántico-resistente escrito en **Rust puro** — sin FFI, sin OpenSSL, sin `oqs-rs`.
 
-Agregá cifrado post-cuántico a cualquier servicio TCP **sin tocar una sola línea de tu aplicación**. LatticeShield funciona como sidecar: tus clientes se conectan al bridge, el tráfico viaja cifrado con un canal híbrido **X25519 + ML-KEM-768 + AES-256-GCM**, se descifra en el bridge y se reenvía a tu backend por localhost. El bridge también se autentica ante los clientes con firmas **ML-DSA-65** para que puedan verificar criptográficamente que están hablando con el servidor real.
+Agregá cifrado post-cuántico a cualquier servicio TCP **sin tocar una sola línea de tu aplicación**. LatticeShield funciona como sidecar: tus clientes se conectan al bridge, el tráfico viaja cifrado con un canal híbrido **P-384 + ML-KEM-1024 + AES-256-GCM** (suite por defecto; **X25519 + ML-KEM-768** está disponible como segunda suite), se descifra en el bridge y se reenvía a tu backend por localhost. El bridge también se autentica ante los clientes con firmas **ML-DSA-87** (ML-DSA-65 en la segunda suite) para que puedan verificar criptográficamente que están hablando con el servidor real. La suite por defecto implementa los conjuntos de parámetros de CNSA 2.0.
 
 **[→ Ponerlo a funcionar en 10 minutos](QUICKSTART.md)**
 
@@ -62,7 +62,7 @@ WireGuard usa Curve25519, que el algoritmo de Shor rompe en una computadora cuá
 
 **¿Por qué no TLS 1.3 con extensiones post-cuánticas?**
 
-Podés — Cloudflare, Chrome y algunos servidores ya negocian X25519Kyber768 en TLS 1.3. Pero eso solo protege el intercambio de clave, no la identidad del servidor (que sigue siendo ECDSA o RSA). LatticeShield reemplaza ambos: intercambio de clave (X25519 + ML-KEM-768) y autenticación del servidor (ML-DSA-65). Además funciona para TCP crudo, no solo HTTPS.
+Podés — Cloudflare, Chrome y algunos servidores ya negocian X25519MLKEM768 en TLS 1.3. Pero eso solo protege el intercambio de clave, no la identidad del servidor (que sigue siendo ECDSA o RSA). LatticeShield reemplaza ambos: intercambio de clave (P-384 + ML-KEM-1024 por defecto, o X25519 + ML-KEM-768) y autenticación del servidor (ML-DSA-87, o ML-DSA-65). Además funciona para TCP crudo, no solo HTTPS.
 
 **¿Por qué no Cloudflare o un CDN que ya hace PQC?**
 
@@ -72,8 +72,8 @@ Porque tu tráfico pasa por su infraestructura y sus claves. LatticeShield es se
 
 | | LatticeShield | WireGuard | Cloudflare WARP | Nginx + BoringSSL PQ TLS | TLS 1.3 estándar |
 |---|---|---|---|---|---|
-| **Intercambio de clave** | X25519 + ML-KEM-768 (híbrido PQC) | Curve25519 | X25519 | X25519 + Kyber (borrador) | X25519 / ECDH |
-| **Autenticación servidor** | ML-DSA-65 (firma PQC) | Claves públicas estáticas | ECDSA | ECDSA / RSA | ECDSA / RSA |
+| **Intercambio de clave** | P-384 + ML-KEM-1024 o X25519 + ML-KEM-768 (híbrido PQC) | Curve25519 | X25519 | X25519MLKEM768 | X25519 / ECDH |
+| **Autenticación servidor** | ML-DSA-87 o ML-DSA-65 (firma PQC) | Claves públicas estáticas | ECDSA | ECDSA / RSA | ECDSA / RSA |
 | **Transporte** | Cualquier servicio TCP | VPN capa IP | Proxy HTTPS | Solo HTTPS | Solo HTTPS |
 | **Requiere root** | No | Sí (kernel / TUN) | No (app cliente) | No | No |
 | **Seguro PQC hoy** | Sí — KEM + firma | No | Parcial — solo KEM | Parcial — solo KEM | No |
@@ -82,7 +82,7 @@ Porque tu tráfico pasa por su infraestructura y sus claves. LatticeShield es se
 
 **¿Está listo para producción?**
 
-Las primitivas criptográficas usan crates auditadas upstream (`libcrux-ml-dsa`, `ml-kem`, `x25519-dalek`). El diseño del protocolo y el código de integración son self-reviewed — no se realizó ninguna auditoría de terceros. Tratalo como production-capable pero deployá con eso en mente: correlo detrás de un firewall, monitoreá `/metrics` y mantené `server.sk` fuera de internet.
+Las primitivas criptográficas vienen de crates upstream (`libcrux-ml-dsa`, `ml-kem`, `p384`, `x25519-dalek`). El diseño del protocolo y el código de integración son self-reviewed — el proyecto no tiene ninguna validación ni certificación y no tuvo ninguna auditoría de terceros. Tratalo como production-capable pero deployá con eso en mente: correlo detrás de un firewall, monitoreá `/metrics` y mantené `server.sk` fuera de internet.
 
 ---
 
@@ -90,7 +90,7 @@ Las primitivas criptográficas usan crates auditadas upstream (`libcrux-ml-dsa`,
 
 En 2024 el NIST finalizó tres estándares de criptografía post-cuántica (FIPS 203 ML-KEM, FIPS 204 ML-DSA, FIPS 205 SLH-DSA). El algoritmo de Shor rompe ECDH y RSA en una computadora cuántica suficientemente grande. Los ataques de "cosecha ahora, descifrado después" ya están ocurriendo: adversarios recopilan tráfico cifrado hoy para descifrarlo cuando llegue el hardware cuántico.
 
-LatticeShield usa un **modelo híbrido** (X25519 + ML-KEM-768): cada sesión está protegida por algoritmos clásicos y post-cuánticos al mismo tiempo. Para romper la sesión hay que romper ambos. La criptografía clásica te protege hoy; la post-cuántica protege tu tráfico histórico cuando llegue el hardware cuántico.
+LatticeShield usa un **modelo híbrido** (P-384 + ML-KEM-1024 por defecto, o X25519 + ML-KEM-768): cada sesión está protegida por algoritmos clásicos y post-cuánticos al mismo tiempo. Para romper la sesión hay que romper ambos. La criptografía clásica te protege hoy; la post-cuántica protege tu tráfico histórico cuando llegue el hardware cuántico.
 
 ---
 
@@ -107,7 +107,7 @@ LatticeShield usa un **modelo híbrido** (X25519 + ML-KEM-768): cada sesión est
 | Qué garantiza el bridge | Qué NO cambia |
 |---|---|
 | El tráfico entre cliente y bridge está cifrado con criptografía cuántico-resistente | Tu **backend** recibe TCP plano — sin cambios en el código |
-| El servidor se autentica criptográficamente ante el cliente (ML-DSA-65) | Tu protocolo HTTP, gRPC o custom pasa sin modificaciones |
+| El servidor se autentica criptográficamente ante el cliente (ML-DSA-87 o ML-DSA-65) | Tu protocolo HTTP, gRPC o custom pasa sin modificaciones |
 | Los clientes también pueden probar su identidad (autenticación mutua) | El bridge es transparente — reenvía bytes, no parsea HTTP |
 | Cada sesión usa claves efímeras frescas (forward secrecy perfecta) | Sin módulos de kernel, sin eBPF, sin sidecars que necesiten root |
 
@@ -153,7 +153,9 @@ Una attestation prueba dónde se compiló un binario, no que el código sea conf
 latticeshield-bridge keygen ./keys
 ```
 
-Esto crea dos archivos: `server.sk` (clave privada, permisos 0600) y `server.vk` (clave pública, 1952 bytes). El bridge usa `server.sk` para firmar un mensaje de bienvenida al inicio de cada sesión. Los clientes usan `server.vk` para verificar esa firma — es lo único que impide que un impostor se haga pasar por tu bridge. Tratá `server.sk` como una contraseña: nunca lo comitees, nunca lo copies por HTTP.
+Esto crea dos archivos: `server.sk` (clave privada, permisos 0600) y `server.vk` (clave pública). Los dos son archivos de clave v2 (cabecera `LSK2`) con una clave ML-DSA-87; pasá `--algorithm ml-dsa-65` para la suite `x25519-mlkem768`. El bridge usa `server.sk` para firmar su mensaje de bienvenida en cada sesión. Los clientes usan `server.vk` para verificar esa firma — es lo único que impide que un impostor se haga pasar por tu bridge. Tratá `server.sk` como una contraseña: nunca lo comitees, nunca lo copies por HTTP.
+
+> **Si actualizás desde 0.4.0 o anterior**: los archivos de clave de esas versiones se rechazan. Generá pares de claves nuevos (servidor, cliente y admin) y dale a cada cliente el `server.vk` nuevo. Una clave ML-DSA-65 nueva funciona solo con `allowed_suites = ["x25519-mlkem768"]` en el bridge y `suites = ["x25519-mlkem768"]` en el cliente.
 
 ### 3. Escribir la configuración
 
@@ -165,6 +167,9 @@ backend_addr     = "127.0.0.1:8080"  # tu app ya está escuchando acá
 
 [crypto]
 signing_key_path = "./keys/server.sk"
+
+[auth]
+require_client_auth = false          # por ahora acepta cualquier cliente
 EOF
 ```
 
@@ -192,7 +197,7 @@ COPY keys/server.vk /etc/latticeshield/server.vk
 
 Cada cliente necesita `server.vk` antes de conectarse. Distribuila fuera de banda — SSH, gestión de configuración, imagen Docker, lo que encaje con tu deployment. Nunca la descargues en tiempo de conexión por el mismo canal que protege; eso anularía la autenticación. Un cliente con la VK incorrecta (o sin VK) rechazará el handshake.
 
-> **La autenticación mutua de clientes** está desactivada por defecto — la configuración de arriba no incluye sección `[auth]` así que el bridge acepta cualquier cliente. Se registra un `WARN` al arrancar para recordártelo. Para deployments en producción con autenticación mutua habilitada consultá **[QUICKSTART.md](QUICKSTART.md)**.
+> **La autenticación mutua de clientes** es obligatoria por defecto: sin `[auth].client_vk_path` el bridge no arranca salvo que pongas `require_client_auth = false`, como en la configuración de arriba. Así acepta cualquier cliente y registra un `WARN` al arrancar. Para deployments en producción con autenticación mutua habilitada consultá **[QUICKSTART.md](QUICKSTART.md)**.
 
 ---
 
@@ -225,9 +230,10 @@ max_connections_per_ip  = 50
 
 [crypto]
 signing_key_path        = "./keys/server.sk"
+allowed_suites          = ["p384-mlkem1024"]   # y/o "x25519-mlkem768"
 
 [auth]
-client_vk_path          = "./keys/client.vk"   # omitir para deshabilitar autenticación mutua
+client_vk_path          = "./keys/client.vk"   # obligatorio mientras require_client_auth = true
 # require_client_auth   = false                 # por defecto: true
 
 [tls]
@@ -264,6 +270,7 @@ endpoint                 = "https://cp.example.com"
 agent_name               = ""           # por defecto usa $HOSTNAME
 heartbeat_interval_secs  = 30
 install_token            = ""           # o usá la variable $INSTALL_TOKEN
+cloud_vk_path            = "./keys/cloud.vk"   # obligatorio cuando enabled = true
 
 [key_rotation]
 enabled              = false
@@ -291,18 +298,19 @@ listen_addr             = "0.0.0.0:8444"
 
 | Campo | Por defecto | Requerido | Descripción |
 |---|---|---|---|
-| `signing_key_path` | `"./keys/server.sk"` | sí | Ruta a la clave de firma ML-DSA-65 (binario, 4032 bytes). Generada por `keygen`. El archivo debe tener permisos `0600` — el bridge rechaza cargar una clave con permisos más abiertos |
+| `signing_key_path` | `"./keys/server.sk"` | sí | Ruta a la clave de firma (archivo de clave v2, ML-DSA-87 o ML-DSA-65). Generada por `keygen`. El bridge rechaza cargar una clave a la que puedan acceder el grupo u otros (usá permisos `0600`) |
+| `allowed_suites` | `["p384-mlkem1024"]` | — | Suites que acepta el bridge: `p384-mlkem1024` (necesita una clave ML-DSA-87) y `x25519-mlkem768` (necesita una clave ML-DSA-65). El bridge no arranca si su clave no puede servir ninguna suite de la lista |
 
-La clave pública (`server.vk`) se carga automáticamente desde el mismo directorio que `signing_key_path`. Se distribuye a los clientes fuera de banda — nunca viaja por el wire. Ver [VK-share](#vk-share) para cómo distribuir la clave pública a clientes de browser automáticamente.
+La clave pública (`server.vk`) se carga automáticamente desde al lado de `signing_key_path` (mismo nombre, extensión `.vk`). Se distribuye a los clientes fuera de banda — nunca viaja por el wire. Ver [VK-share](#vk-share) para cómo distribuir la clave pública a clientes de browser automáticamente.
 
 ### [auth]
 
 | Campo | Por defecto | Requerido | Descripción |
 |---|---|---|---|
-| `client_vk_path` | — | no | Ruta a la clave pública ML-DSA-65 del cliente (1952 bytes). Si está presente, el bridge exige que cada cliente pruebe su identidad durante el handshake PQC |
-| `require_client_auth` | `true` | — | Si se omite `client_vk_path`, poner esto en `false` explícitamente para suprimir la advertencia de inicio. Omitir este campo y `client_vk_path` al mismo tiempo genera un `WARN` al arrancar |
+| `client_vk_path` | — | cuando `require_client_auth = true` | Ruta a la clave pública del cliente (`client.vk`, archivo de clave v2). El bridge exige que cada cliente pruebe su identidad durante el handshake PQC |
+| `require_client_auth` | `true` | — | Si es `true` y falta `client_vk_path`, el bridge no arranca. Ponelo en `false` para aceptar clientes sin autenticación (en ese caso `client_vk_path` se ignora) |
 
-Omitir la sección `[auth]` completamente deshabilita la autenticación mutua. El bridge emite un `WARN` al arrancar para recordar a los operadores que la identidad del cliente no está siendo verificada.
+Omitir la sección `[auth]` deja `require_client_auth = true`, así que el bridge no arranca hasta que configures `client_vk_path` o desactives la autenticación. Con la autenticación desactivada, el bridge emite un `WARN` al arrancar para recordar a los operadores que la identidad del cliente no está siendo verificada.
 
 ### [tls]
 
@@ -342,17 +350,17 @@ Los orígenes se normalizan según RFC 6454 (`scheme://host:port`). La comparaci
 
 ### [admin]
 
-El canal admin acepta una conexión TCP PQC-autenticada, lee un comando JSON, responde y cierra. La autenticación mutua ML-DSA-65 es obligatoria.
+El canal admin acepta una conexión TCP PQC-autenticada, lee un comando JSON, responde y cierra. El peer que se conecta tiene que autenticarse con la clave de `control_plane_vk_path`; el bridge se autentica con su clave de servidor.
 
 | Campo | Por defecto | Requerido | Descripción |
 |---|---|---|---|
 | `enabled` | `false` | — | Activar el listener admin |
 | `listen_addr` | `"127.0.0.1:8445"` | — | Dirección TCP. Por defecto es loopback — cambialo solo si el control plane corre en un host separado, y configurá el firewall en consecuencia |
-| `control_plane_vk_path` | — | cuando enabled | Clave pública ML-DSA-65 del control plane |
+| `control_plane_vk_path` | — | cuando enabled | Clave pública del control plane (`admin.vk`); sin ella el bridge no arranca con el listener admin activado |
 | `rate_limit_per_second` | `5` | — | Máximo comandos admin por segundo |
 | `handshake_timeout_secs` | `10` | — | Timeout del handshake PQC |
 
-Generá un par de claves admin: `latticeshield-bridge admin-keygen ./keys`  
+Generá un par de claves admin: `latticeshield-bridge admin-keygen ./keys` (ML-DSA-87 por defecto, `--algorithm ml-dsa-65` para `x25519-mlkem768`)  
 Colocá `admin.vk` en `control_plane_vk_path` en el bridge; guardá `admin.sk` en el control plane.
 
 ### [control_plane]
@@ -364,6 +372,7 @@ Colocá `admin.vk` en `control_plane_vk_path` en el bridge; guardá `admin.sk` e
 | `agent_name` | `""` | Identificador del bridge. Por defecto usa `$HOSTNAME` si está vacío |
 | `heartbeat_interval_secs` | `30` | Segundos entre heartbeats (mínimo: 5) |
 | `install_token` | `""` | Token de registro. También se puede leer de `$INSTALL_TOKEN` |
+| `cloud_vk_path` | — | Clave pública del cloud (archivo de clave v2). Obligatoria cuando `enabled = true`: sin ella el bridge no arranca, y solo ejecuta comandos del cloud cuya firma verifica con esta clave |
 
 Los fallos de heartbeat no son fatales — el bridge sigue sirviendo tráfico si el control plane no está disponible.
 
@@ -375,7 +384,7 @@ Los fallos de heartbeat no son fatales — el bridge sigue sirviendo tráfico si
 | `max_bytes_per_key` | `10737418240` | ≥ 1 MiB | Bytes cifrados antes de rotar (10 GiB por defecto) |
 | `max_seconds_per_key` | `86400` | ≥ 60 | Segundos antes de forzar rotación (24 h por defecto) |
 
-Cada sentido (cliente → bridge, bridge → cliente) tiene su propia clave AES-256-GCM, derivada de la clave de sesión con HKDF-SHA256 (`latticeshield-v1-traffic-c2s` / `latticeshield-v1-traffic-s2c`). La rotación de clave usa ratcheting HKDF-SHA256, por separado en cada sentido: cada clave nueva se deriva de la clave actual de ese sentido más un nonce aleatorio de 32 bytes. Las claves anteriores se zeroizan de inmediato. La rotación también puede dispararse manualmente via el canal admin (comando `Rotate`).
+Cada sentido (cliente → bridge, bridge → cliente) tiene su propia clave AES-256-GCM, que sale del key schedule del handshake (HKDF-SHA384 para `p384-mlkem1024`, HKDF-SHA256 para `x25519-mlkem768`). La rotación es por sentido: cada lado rota su propia clave de envío mandando un frame KEY_ROTATE con un salt aleatorio de 32 bytes, y los dos lados hacen ratcheting de la clave de ese sentido con el HKDF de la suite (`latticeshield-v2 key rotation c2s` / `s2c`). Las claves anteriores se zeroizan. La rotación también puede dispararse manualmente via el canal admin (comando `Rotate`).
 
 ### [logging]
 
@@ -411,8 +420,8 @@ El endpoint responde en `GET /metrics` con formato de texto Prometheus. Retorna 
 # Iniciar el bridge
 latticeshield-bridge run [--config <ruta>]          # por defecto: ./config.toml
 
-# Generar par de claves ML-DSA-65 del servidor
-latticeshield-bridge keygen <dir>
+# Generar par de claves del servidor (ML-DSA-87 por defecto)
+latticeshield-bridge keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65]
 # → <dir>/server.sk  (permisos 0600)
 # → <dir>/server.vk  (permisos 0644)
 
@@ -421,8 +430,8 @@ latticeshield-bridge tls-keygen <dir>
 # → <dir>/tls.crt
 # → <dir>/tls.key
 
-# Generar par de claves ML-DSA-65 para el canal admin
-latticeshield-bridge admin-keygen <dir>
+# Generar par de claves para el canal admin (ML-DSA-87 por defecto)
+latticeshield-bridge admin-keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65]
 # → <dir>/admin.sk  (permisos 0600)
 # → <dir>/admin.vk  (permisos 0644)
 ```
@@ -430,14 +439,14 @@ latticeshield-bridge admin-keygen <dir>
 ### `latticeshield` — CLI unificado de gestión de claves
 
 ```sh
-# Generar pares de claves
+# Generar pares de claves (<dir> por defecto ./keys; --algorithm ml-dsa-87|ml-dsa-65, por defecto ml-dsa-87)
 latticeshield keygen server <dir>   # server.sk (0600) + server.vk (0644)
 latticeshield keygen client <dir>   # client.sk (0600) + client.vk (0644)
 latticeshield keygen tls <dir>      # tls.crt + tls.key (autofirmado, solo dev)
 
 # Inspeccionar una clave pública
 latticeshield vk-info ./keys/server.vk
-# → Archivo, Tamaño (1952 bytes), fingerprint SHA-256
+# → Archivo, Algoritmo, Tamaño (clave pública cruda), fingerprint SHA-384
 
 # Solicitar una URL de descarga de VK de un solo uso via el canal admin PQC
 latticeshield vk-share \
@@ -454,6 +463,8 @@ latticeshield-client --config ./latticeshield-client.toml
 ```
 
 Acepta conexiones TCP locales y las reenvía al bridge usando el handshake PQC completo — para escenarios server-to-server donde no podés modificar el servicio originador.
+
+`[client].suites` lista las suites que se ofrecen al bridge (por defecto `["p384-mlkem1024"]`; tiene que compartir una suite con `[crypto].allowed_suites` del bridge), y `[client].client_sk_path` apunta a `client.sk` (con `client.vk` al lado) cuando el bridge exige autenticación del cliente. Si el `server.vk` fijado no corresponde a ninguna suite de la lista, el cliente no arranca.
 
 **Reconexión automática** (opt-in): cuando el bridge cierra una sesión, el cliente reconecta silenciosamente con backoff exponencial. Cada reconexión realiza un handshake PQC completo y fresco — sin reutilización de sesión ni de claves.
 
@@ -484,6 +495,8 @@ while let Some(event) = rx.recv().await {
 ---
 
 ## SDK para browsers (`@latticeshield/js`)
+
+> **Nota de protocolo**: `@latticeshield/js` 0.4.0 habla el protocolo anterior y no puede conectarse a un bridge compilado desde `main`, que solo habla el protocolo v2.
 
 Los browsers pueden conectarse a LatticeShield directamente — sin plugin, sin agente nativo. El listener WebSocket del bridge (`:8446`) habla el mismo handshake PQC híbrido que el cliente Rust. Toda la criptografía corre dentro de un Web Worker respaldado por un módulo WASM para que las claves de sesión nunca toquen el hilo principal.
 
@@ -529,13 +542,13 @@ Content-Security-Policy:
 
 ## VK-share
 
-Los clientes de browser necesitan la clave pública del servidor (`server.vk`) antes de poder abrir una sesión. Lo más seguro es embeber los 1952 bytes en el build, pero LatticeShield también ofrece el mecanismo **VK-share** para distribución dinámica: el bridge genera una URL de un solo uso de corta duración que el cliente puede usar para recuperar la clave via HTTPS.
+Los clientes de browser necesitan la clave pública del servidor (`server.vk`) antes de poder abrir una sesión. Lo más seguro es embeber la clave en el build, pero LatticeShield también ofrece el mecanismo **VK-share** para distribución dinámica: el bridge genera una URL de un solo uso de corta duración que el cliente puede usar para recuperar la clave via HTTPS.
 
 ### Cómo funciona
 
 1. Un operador del control plane envía el comando `GetVkToken` al canal admin (`:8445`). El bridge devuelve un token aleatorio.
-2. El cliente descarga `GET https://bridge.ejemplo.com:8440/vk/<token>` — el listener TLS sirve los bytes crudos de la clave pública.
-3. El token es de un solo uso y expira a los 10 minutos. Si el token es desconocido o expiró el bridge devuelve `404`. El store de tokens está limitado a 1000 entradas; las nuevas solicitudes reciben `429` cuando se alcanza el límite.
+2. El cliente descarga `GET https://bridge.ejemplo.com:8440/vk/<token>` — el listener TLS responde con JSON: `server_vk` (el archivo `server.vk` en hexadecimal), `algorithm` y `fingerprint` (SHA-384).
+3. El token es de un solo uso y expira a los 10 minutos. Un token desconocido devuelve `404`; uno expirado o ya usado devuelve `410`. El store de tokens está limitado a 1000 entradas; al llegar al límite el canal admin responde las nuevas solicitudes con un error.
 
 ### Cuándo usar VK-share
 
@@ -559,7 +572,7 @@ latticeshield vk-share \
 
 # El cliente descarga la clave pública
 curl https://bridge.ejemplo.com:8440/vk/a3f8...
-# → 1952 bytes crudos (application/octet-stream)
+# → {"server_vk":"<hex>","algorithm":"ML-DSA-87","fingerprint":"<hex sha-384>"} (application/json)
 ```
 
 ---
@@ -570,51 +583,60 @@ curl https://bridge.ejemplo.com:8440/vk/a3f8...
 
 | Rol | Algoritmo | Estándar |
 |---|---|---|
-| Encapsulación de clave | ML-KEM-768 | NIST FIPS 203 |
-| Intercambio de clave clásico | X25519 | RFC 7748 |
-| Derivación de clave | HKDF-SHA256 | RFC 5869 |
+| Encapsulación de clave | ML-KEM-1024 (suite por defecto) / ML-KEM-768 | NIST FIPS 203 |
+| Intercambio de clave clásico | P-384 (suite por defecto) / X25519 | NIST SP 800-56A / RFC 7748 |
+| Derivación de clave | HKDF-SHA384 (suite por defecto) / HKDF-SHA256 | RFC 5869 |
 | Cifrado simétrico | AES-256-GCM | NIST SP 800-38D |
-| Firmas servidor/cliente | ML-DSA-65 | NIST FIPS 204 |
-| Separador de dominio de firma | `"latticeshield-v1"` | FIPS 204 §5.2 |
+| Firmas servidor/cliente | ML-DSA-87 (suite por defecto) / ML-DSA-65 | NIST FIPS 204 |
+| Contextos de firma | `"latticeshield-v2-server-hello"`, `"latticeshield-v2-client-auth"`, … | FIPS 204 §5.2 |
 
-Todas las primitivas son Rust puro — sin FFI en C, sin OpenSSL, sin `oqs-rs`. Crates crypto: [`libcrux-ml-dsa`](https://crates.io/crates/libcrux-ml-dsa) (=0.0.12, ML-DSA-65), [`ml-kem`](https://crates.io/crates/ml-kem) (ML-KEM-768), [`x25519-dalek`](https://crates.io/crates/x25519-dalek), [`aes-gcm`](https://crates.io/crates/aes-gcm), [`hkdf`](https://crates.io/crates/hkdf).
+Suites: `p384-mlkem1024` (0x0002, por defecto; implementa los conjuntos de parámetros de CNSA 2.0) y `x25519-mlkem768` (0x0001). Todas las primitivas son Rust puro — sin FFI en C, sin OpenSSL, sin `oqs-rs`. Crates crypto: [`libcrux-ml-dsa`](https://crates.io/crates/libcrux-ml-dsa) (=0.0.12, ML-DSA-65 y ML-DSA-87), [`ml-kem`](https://crates.io/crates/ml-kem) (ML-KEM-768 y ML-KEM-1024), [`p384`](https://crates.io/crates/p384), [`x25519-dalek`](https://crates.io/crates/x25519-dalek), [`aes-gcm`](https://crates.io/crates/aes-gcm), [`hkdf`](https://crates.io/crates/hkdf).
 
-> ⚠️ **No se realizó ninguna auditoría de seguridad de terceros.** Las primitivas criptográficas usan crates auditadas upstream; el diseño del protocolo y el código de integración son self-reviewed únicamente.
+> ⚠️ **No se realizó ninguna auditoría de seguridad de terceros.** El proyecto no tiene ninguna validación ni certificación; el diseño del protocolo y el código de integración son self-reviewed únicamente.
 
-### Flujo del handshake (autenticación del servidor, sin autenticación mutua)
+### Flujo del handshake (protocolo v2, suite por defecto)
 
 ```
-Servidor                                   Cliente
-  │                                           │
-  │  server_hello_signed (4557 B)             │
-  │  = X25519_pub(32) + ML-KEM_EK(1184)       │
-  │    + nonce(32) + firma_ML-DSA-65(3309)    │
+Cliente                                    Bridge
+  │  M1 ClientHello (1708 B, una suite)       │
+  │  = versión + suites ofrecidas + nonce(32) │
+  │    + por suite: ECDH pub + ML-KEM EK      │
   │ ─────────────────────────────────────────▶│
-  │                                           │  verifica firma ML-DSA-65
-  │                                           │  encapsula ML-KEM-768
-  │                                           │  X25519 DH
-  │                                           │  HKDF(x25519_secret || kem_secret, nonce)
-  │  client_response (1120 B)                 │
-  │  = X25519_pub(32) + ML-KEM_CT(1088)       │
-  │◀─────────────────────────────────────────│
-  │  desencapsula ML-KEM                      │
-  │  X25519 DH                                │
-  │  HKDF → misma SessionKey ─────────────────┤
-  │                                           │
-  │◀════ relay cifrado con AES-256-GCM ══════▶│
-  │      (una clave HKDF-SHA256 por sentido)  │
+  │                                           │  elige una suite de allowed_suites
+  │                                           │  ECDH + encapsulación ML-KEM
+  │                                           │  key schedule HKDF sobre ambos secretos
+  │  M2 ServerHello (6381 B)                  │
+  │  = versión + suite + nonce(32) + ECDH pub │
+  │    + ML-KEM CT + flag de auth de cliente  │
+  │    + firma ML-DSA-87 + MAC                │
+  │◀───────────────────────────────────────── │
+  │  verifica la firma con server.vk fijada   │
+  │  M3 ClientAuth (4696 B, cifrado; solo     │
+  │  si el bridge exige auth de cliente)      │
+  │ ─────────────────────────────────────────▶│
+  │  registro cifrado vacío (confirma claves) │
+  │ ─────────────────────────────────────────▶│
+  │◀═══ relay cifrado con AES-256-GCM ═══════▶│
+  │      (una clave por sentido)              │
 ```
+
+El cliente habla primero. La firma cubre el transcript, incluidas la versión del protocolo y la suite elegida, así que un downgrade se detecta. Un fallo de handshake se le informa al peer con un motivo. El bridge no reenvía nada hasta que se autentica el registro vacío del cliente.
 
 ### Constantes del protocolo de wire
 
-| Constante | Bytes | Descripción |
+Cada mensaje del handshake es un frame `type u8 | length u32 BE | body` (cabecera de 5 bytes). Tamaños del body en bytes:
+
+| | `x25519-mlkem768` (0x0001) | `p384-mlkem1024` (0x0002, por defecto) |
 |---|---|---|
-| `SERVER_HELLO_SIGNED_LEN` | 4557 | Server hello firmado (la VK **no** viaja en el wire — pre-compartida) |
-| `CLIENT_RESPONSE_LEN` | 1120 | Respuesta de intercambio de clave del cliente |
-| `VERIFYING_KEY_LEN` | 1952 | Clave pública ML-DSA-65 |
-| `SIGNING_KEY_LEN` | 4032 | Clave privada ML-DSA-65 |
-| `SIGNATURE_LEN` | 3309 | Firma ML-DSA-65 |
-| `KEY_ROTATE_FRAME_LEN` | 61 | Frame de rotación de clave: tag(1)+nonce(12)+nonce_enc(32)+tag(16) |
+| Clave pública ECDH | 32 | 97 |
+| Clave de encapsulación / ciphertext ML-KEM | 1184 / 1088 | 1568 / 1568 |
+| Firma | 3309 (ML-DSA-65) | 4627 (ML-DSA-87) |
+| Clave pública (cruda; **no** viaja en el wire — pre-compartida) | 1952 | 2592 |
+| M1 ClientHello body (una suite ofrecida) | 1254 | 1703 |
+| M2 ServerHello body | 4497 | 6376 |
+| M3 ClientAuth body | 3373 | 4691 |
+
+Un cliente ofrece como máximo 8 suites. Los archivos de clave tienen una cabecera de 6 bytes (`LSK2`, tipo, algoritmo); un archivo de clave de firma guarda la semilla ML-DSA de 32 bytes. `KEY_ROTATE_FRAME_LEN` mide 61 bytes: tipo(1)+nonce(12)+salt_sellado(32)+tag(16).
 
 ### Frame DATA (v3)
 
@@ -622,7 +644,7 @@ Servidor                                   Cliente
 [0x01][4B len][8B seq u64-BE][12B nonce AES-GCM][ciphertext][16B GCM tag]
 ```
 
-El nonce es `seq` (8 bytes, big-endian) seguido de la época de clave (4 bytes, big-endian); el receptor lo recalcula y rechaza un frame cuyo nonce no coincide. Cada sentido cifra con su propia clave. El AAD de AES-GCM es el byte de tipo de frame seguido de `seq`, así que el tipo de frame queda autenticado y manipular el número de secuencia se detecta como fallo de autenticación. Los frames fuera de orden o repetidos se rechazan inmediatamente (`FrameError::Replay`).
+El nonce es `seq` (8 bytes, big-endian) seguido de la época de clave (4 bytes, big-endian); el receptor lo recalcula y rechaza un frame cuyo nonce no coincide. Cada sentido cifra con su propia clave. El AAD de AES-GCM es el byte de tipo de frame seguido de `seq`, así que el tipo de frame queda autenticado y manipular el número de secuencia se detecta como fallo de autenticación. Los frames repetidos se rechazan inmediatamente (`FrameError::Replay`), y un frame que saltea un número de secuencia falla con `FrameError::SequenceGap`.
 
 ### Restricciones de seguridad
 
@@ -631,9 +653,9 @@ El nonce es `seq` (8 bytes, big-endian) seguido de la época de clave (4 bytes, 
 | Rust puro, sin FFI | Elimina clases enteras de unsafety de memoria en el camino criptográfico |
 | VK pre-compartida, no en wire | Previene MITM que sustituya la clave pública en el primer connect |
 | `wss://` obligatorio en browsers | `ws://` plano expondría el handshake PQC a un atacante de red |
-| `SigningKey` bloqueada en memoria | `mlock(2)` previene que la clave privada sea swapeada a disco |
-| Contexto de firma `"latticeshield-v1"` | Separa dominios entre versiones e implementaciones |
-| Límite de conexiones por IP | Limita el costo de CPU de la verificación ML-DSA-65 bajo floods de conexiones |
+| Semilla de la clave de firma en el heap y zeroizada | Moverla no deja copias de la semilla; se borra al liberarse |
+| Contextos de firma por rol (`"latticeshield-v2-…"`) | Separa dominios entre roles y versiones del protocolo |
+| Límite de conexiones por IP | Limita el costo de CPU de la firma ML-DSA bajo floods de conexiones |
 | Timeout solo en handshake | El relay no tiene timeout — los casos de uso de streaming no son penalizados |
 
 ---
@@ -648,7 +670,7 @@ Expuestas en `http://<metrics_addr>/metrics` (HTTP plano, sin autenticación).
 | `latticeshield_connections_active` | Gauge | Sesiones actualmente abiertas |
 | `latticeshield_handshake_duration_seconds` | Histogram | Latencia del handshake PQC |
 | `latticeshield_bytes_transmitted_total` | Counter | Total de bytes cifrados transmitidos |
-| `latticeshield_channel_errors_total` | Counter | Errores AES-GCM / framing |
+| `latticeshield_channel_errors_total` | Counter | Errores AES-GCM / framing, incluidos los fallos de handshake |
 | `latticeshield_key_rotations_total` | Counter | Eventos de rotación de clave de sesión |
 
 El endpoint `/metrics` retorna `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Cache-Control: no-store` y una `Content-Security-Policy` estricta.
@@ -659,7 +681,7 @@ El endpoint `/metrics` retorna `X-Content-Type-Options: nosniff`, `X-Frame-Optio
 
 ```
 latticeshield/
-├── latticeshield-crypto/             # ML-KEM-768, X25519, ML-DSA-65, AES-256-GCM, HKDF
+├── latticeshield-crypto/             # Protocolo v2: ML-KEM, P-384/X25519, ML-DSA, AES-256-GCM, HKDF
 ├── latticeshield-bridge/             # Binario del proxy inverso + todos los listeners + config
 ├── latticeshield-client/             # Proxy cliente PQC server-side (server-to-server)
 ├── latticeshield-cli/                # CLI unificado de gestión de claves (binario `latticeshield`)

@@ -1,6 +1,6 @@
 # LatticeShield Bridge — configuration reference
 # Copy to config.toml and adjust to your environment.
-# Run: latticeshield-bridge --config /etc/latticeshield/config.toml
+# Run: latticeshield-bridge run --config /etc/latticeshield/config.toml
 
 [server]
 # TCP address where the Bridge listens for client connections
@@ -13,11 +13,18 @@ backend_addr = "127.0.0.1:8080"
 max_frame_size = 65536
 
 [crypto]
-# Path to the server signing key (must have permissions 0600)
-# Generate with: latticeshield-bridge keygen ./keys
+# Path to the server signing key (v2 key file; refused if group or others can access it: use 0600)
+# Generate with: latticeshield-bridge keygen ./keys [--algorithm ml-dsa-87|ml-dsa-65] (default ml-dsa-87)
+# Keys from 0.4.0 or earlier are refused: regenerate them.
 signing_key_path = "./keys/server.sk"
 # Accepted protocol v2 suites, in preference order: p384-mlkem1024 (ML-DSA-87 key) and/or x25519-mlkem768 (ML-DSA-65 key)
 allowed_suites = ["p384-mlkem1024"]
+
+[auth]
+# Client authentication is required by default (require_client_auth = true):
+# without client_vk_path the bridge refuses to start.
+client_vk_path = "./keys/client.vk"
+# require_client_auth = false   # accept any client instead (client_vk_path is then ignored)
 
 [metrics]
 # HTTP address for the Prometheus /metrics endpoint

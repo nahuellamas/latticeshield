@@ -51,7 +51,7 @@ Out of scope:
 
 ## Cryptographic Scope
 
-LatticeShield uses post-quantum algorithms standardized by NIST (ML-KEM-768, ML-DSA-65) combined with classical X25519. If you find a weakness in the hybrid construction, key derivation (HKDF-SHA256), or authenticated encryption (AES-256-GCM) as implemented here, that is especially important — please report it.
+LatticeShield uses post-quantum algorithms standardized by NIST (ML-KEM-1024 and ML-DSA-87 in the default suite `p384-mlkem1024`, ML-KEM-768 and ML-DSA-65 in `x25519-mlkem768`) combined with classical P-384 or X25519. The project holds no validation or certification and has had no third-party audit. If you find a weakness in the hybrid construction, the protocol v2 handshake (suite negotiation, transcript signature, client authentication), key derivation (HKDF-SHA384 / HKDF-SHA256), or authenticated encryption (AES-256-GCM) as implemented here, that is especially important — please report it.
 
 ## Hall of Fame
 

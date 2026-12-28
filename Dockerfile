@@ -17,7 +17,6 @@
 #   docker run --rm \
 #     -v /path/to/config.toml:/etc/latticeshield/config.toml:ro \
 #     -v /path/to/keys:/keys:ro \
-#     -e SIGNING_KEY_PATH=/keys/server.sk \
 #     -p 8443:8443 \
 #     latticeshield-bridge run --config /etc/latticeshield/config.toml
 
