@@ -7,12 +7,12 @@
 <p align="center">
   <img src="https://img.shields.io/badge/rust-1.75%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.75+">
   <img src="https://img.shields.io/badge/tests-935_passing-brightgreen?style=for-the-badge" alt="935 tests passing">
-  <img src="https://img.shields.io/badge/no_FFI-pure_Rust-blue?style=for-the-badge" alt="No FFI — pure Rust">
+  <img src="https://img.shields.io/badge/PQC_handshake-pure_Rust-blue?style=for-the-badge" alt="PQC handshake in pure Rust">
   <img src="https://img.shields.io/badge/PQC-ML--KEM--1024_%2B_ML--DSA--87-blueviolet?style=for-the-badge" alt="PQC: ML-KEM-1024 + ML-DSA-87">
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=for-the-badge" alt="Apache-2.0">
 </p>
 
-> A quantum-safe reverse proxy written in **pure Rust** — no FFI, no OpenSSL, no `oqs-rs`.
+> A quantum-safe reverse proxy with its post-quantum handshake in **pure Rust** — no C FFI, no OpenSSL, no `oqs-rs` in that path.
 
 Add post-quantum encryption to any TCP service **without changing your application code**. LatticeShield runs as a sidecar: your clients connect to the bridge, traffic is encrypted in transit with a hybrid **P-384 + ML-KEM-1024 + AES-256-GCM** channel (default suite; **X25519 + ML-KEM-768** is available as a second suite), decrypted at the bridge, and forwarded to your backend over localhost. The bridge also authenticates itself to clients with **ML-DSA-87** signatures (ML-DSA-65 for the second suite) so clients can cryptographically verify they are talking to the real server. The default suite implements the CNSA 2.0 parameter sets.
 
@@ -598,7 +598,7 @@ curl https://bridge.example.com:8440/vk/a3f8...
 | Server/client signatures | ML-DSA-87 (default suite) / ML-DSA-65 | NIST FIPS 204 |
 | Signing context strings | `"latticeshield-v2-server-hello"`, `"latticeshield-v2-client-auth"`, … | FIPS 204 §5.2 |
 
-Suites: `p384-mlkem1024` (0x0002, default; implements the CNSA 2.0 parameter sets) and `x25519-mlkem768` (0x0001). All primitives are pure Rust — no C FFI, no OpenSSL, no `oqs-rs`. Crypto crates: [`libcrux-ml-dsa`](https://crates.io/crates/libcrux-ml-dsa) (=0.0.12, ML-DSA-65 and ML-DSA-87), [`ml-kem`](https://crates.io/crates/ml-kem) (ML-KEM-768 and ML-KEM-1024), [`p384`](https://crates.io/crates/p384), [`x25519-dalek`](https://crates.io/crates/x25519-dalek), [`aes-gcm`](https://crates.io/crates/aes-gcm), [`hkdf`](https://crates.io/crates/hkdf).
+Suites: `p384-mlkem1024` (0x0002, default; implements the CNSA 2.0 parameter sets) and `x25519-mlkem768` (0x0001). The primitives of the LatticeShield handshake and record layer are pure Rust — no C FFI, no OpenSSL, no `oqs-rs`. The TLS, QUIC and WebSocket listeners and the control-plane HTTPS client use `rustls` with `aws-lc-rs`, which is C and assembly. Crypto crates: [`libcrux-ml-dsa`](https://crates.io/crates/libcrux-ml-dsa) (=0.0.12, ML-DSA-65 and ML-DSA-87), [`ml-kem`](https://crates.io/crates/ml-kem) (ML-KEM-768 and ML-KEM-1024), [`p384`](https://crates.io/crates/p384), [`x25519-dalek`](https://crates.io/crates/x25519-dalek), [`aes-gcm`](https://crates.io/crates/aes-gcm), [`hkdf`](https://crates.io/crates/hkdf).
 
 > ⚠️ **No third-party security audit has been performed.** The project holds no validation or certification; the protocol design and integration code are self-reviewed only.
 
@@ -658,7 +658,7 @@ The nonce is `seq` (8 bytes, big-endian) followed by the key epoch (4 bytes, big
 
 | Constraint | Reason |
 |---|---|
-| Pure Rust, no FFI | Eliminates entire classes of memory unsafety in the crypto path |
+| LatticeShield handshake and record layer in pure Rust, no C FFI | Eliminates entire classes of memory unsafety in that path |
 | VK pre-shared, not on wire | Prevents MITM substituting the verifying key on first connect |
 | `wss://` required for browser | Plain `ws://` would expose the PQC handshake to a network attacker |
 | Signing-key seed boxed and zeroized | Moves leave no copies of the seed; it is wiped on drop |
@@ -670,41 +670,46 @@ The nonce is `seq` (8 bytes, big-endian) followed by the key epoch (4 bytes, big
 
 ## CNSA 2.0 status
 
-**The default suite implements the CNSA 2.0 parameter sets for key establishment, signatures, symmetric encryption and hashing. LatticeShield is not a CNSA 2.0 compliant, validated or approved product.** This section describes `main`. Release v0.4.0 predates protocol v2 and uses ML-KEM-768, ML-DSA-65 and HKDF-SHA256.
+**The default suite implements the CNSA 2.0 parameter sets for key establishment, signatures, symmetric encryption and hashing. LatticeShield is not a CNSA 2.0 compliant, validated or approved product, and its key establishment is a hybrid of its own design.** This section describes `main`. Release v0.4.0 predates protocol v2 and uses ML-KEM-768, ML-DSA-65 and HKDF-SHA256.
 
 CNSA 2.0 is the set of quantum-resistant algorithms that the NSA approves for US National Security Systems (NSS). The first column comes from the [NSA CNSA 2.0 FAQ, v2.2](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF).
 
 | CNSA 2.0 asks for | What LatticeShield does (default suite, `p384-mlkem1024`) | Where |
 |---|---|---|
-| Key establishment: ML-KEM-1024 | ML-KEM-1024 combined with classical P-384 ECDH (hybrid) | [`suite.rs`](latticeshield-crypto/src/suite.rs) |
+| Key establishment: ML-KEM-1024 | ML-KEM-1024 combined with classical P-384 ECDH. The hybrid is LatticeShield's own construction, not one identified by the NSA: see "Not a standard protocol" [below](#what-this-is-not) | [`suite.rs`](latticeshield-crypto/src/suite.rs) |
 | Signatures: ML-DSA-87 | ML-DSA-87 for bridge and client authentication | [`sig.rs`](latticeshield-crypto/src/sig.rs) |
 | Symmetric encryption: AES with 256-bit keys | AES-256-GCM | [`channel.rs`](latticeshield-crypto/src/channel.rs) |
-| Hashing: SHA-384 or SHA-512 | SHA-384 for the transcript, HKDF and HMAC | [`schedule.rs`](latticeshield-crypto/src/schedule.rs) |
+| Hashing: SHA-384 or SHA-512 | SHA-384 for the transcript, HKDF and HMAC | [`wire.rs`](latticeshield-crypto/src/wire.rs), [`schedule.rs`](latticeshield-crypto/src/schedule.rs) |
 | Software and firmware signing: ML-DSA-87, LMS or XMSS | **Not implemented.** Releases carry SHA-256 checksums and a GitHub attestation, with no ML-DSA, LMS or XMSS signature | [`release.yml`](.github/workflows/release.yml) |
 
 The bridge accepts and the client offers only this suite unless you change `allowed_suites` or `suites`.
 
+The [FAQ](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF) gives the NSS dates: CNSA 2.0 required in new acquisitions from January 1, 2027, unsupported equipment phased out by December 31, 2030, and CNSA 2.0 mandated by December 31, 2031, with exceptions.
+
 ### What this is not
 
 - **Not validated.** The project holds no CAVP, CMVP or NIAP validation and has had no third-party audit. The NSA says quantum-resistant algorithms in NSS mission systems [should be implemented as NIAP-validated products](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF) or under other implementation-specific guidance.
-- **Not a standard protocol.** The handshake is LatticeShield's own design. The NSA says [not to use non-standardized quantum-resistant solutions on NSS mission systems](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF), except those it specifically recommends, and it does not require hybrids.
+- **Not a standard protocol.** The handshake is LatticeShield's own design. The NSA says [not to use non-standardized quantum-resistant solutions on NSS mission systems](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF), except those it specifically recommends. It does not require hybrids, and where a hybrid is used it treats only the hybrid construction it has identified as CNSA 2.0 compliant. LatticeShield's P-384 + ML-KEM-1024 combination is its own construction, not one of those, and P-384 on its own is not quantum-resistant.
 - **Not every suite.** The optional `x25519-mlkem768` suite (X25519, ML-KEM-768, ML-DSA-65, SHA-256) does not use the CNSA 2.0 parameter sets.
-- **Not the TLS and QUIC listeners.** Both are off by default. They terminate TLS 1.3 and relay to the backend without the LatticeShield handshake: no ML-KEM-1024, and the server is authenticated by your TLS certificate, not by the bridge's ML-DSA key. With the default `rustls` settings they use, the key exchange is X25519 + ML-KEM-768 or purely classical, depending on the client.
+- **Not the TLS and QUIC listeners.** Both are off by default. They terminate TLS 1.3 and relay to the backend without the LatticeShield handshake: no ML-KEM-1024, and the server is authenticated by your TLS certificate, not by the bridge's ML-DSA key. With the default `rustls` settings they use, the key exchange is X25519 + ML-KEM-768 or purely classical, and the cipher may be AES-128-GCM or ChaCha20-Poly1305, depending on the client.
+- **Not VK-share.** It is served on the TLS listener. A verifying key fetched through VK-share is only as authentic as that TLS connection. The independent check is the fingerprint printed by `latticeshield vk-info`, received over another channel (`expectedFingerprint` in the SDK's [`fetchVK`](latticeshield-js/README.md)).
 - **Not the backend connection.** The bridge forwards plain TCP to your backend.
+- **Not the control-plane connection.** It is off by default; commands and heartbeats are ML-DSA-signed (the initial registration is not), but the HTTP(S) transport is not the LatticeShield handshake.
+- **No hardware key protection or validated RNG.** The signing key is a 32-byte seed in an unencrypted file (mode 0600), and randomness comes from the operating system.
 - **Not the browser SDK.** `@latticeshield/js` 0.4.0 speaks the previous protocol (ML-KEM-768, ML-DSA-65), and the npm package does not include the WebAssembly module it needs.
 - **No signed audit log.** Events go to the process log and to metrics counters only.
 - **No SLH-DSA.** LatticeShield does not implement it, and it is [not part of CNSA 2.0](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF).
-- **Pre-1.0 cryptographic crates.** `ml-kem` 0.3.5, `libcrux-ml-dsa` 0.0.12, `p384` 0.14.0, `aes-gcm` 0.10.3, `hkdf` 0.12.4 and `sha2` 0.10.9. [`deny.toml`](deny.toml) documents two advisory exceptions, both for unmaintained crates: `rustls-pemfile` (loads TLS certificates) and `proc-macro-error2` (build time only).
+- **Pre-1.0 cryptographic crates.** `ml-kem` 0.3.5, `libcrux-ml-dsa` 0.0.12, `p384` 0.14.0, `aes-gcm` 0.10.3, `hkdf` 0.12.4, `hmac` 0.12.1 and `sha2` 0.10.9. [`deny.toml`](deny.toml) documents two advisory exceptions, both for unmaintained crates: `rustls-pemfile` (loads TLS certificates) and `proc-macro-error2` (build time only).
 
 ### The late-2026 lattice results
 
-On November 30, 2026, the Cryptography Incident Review Group (CIRG) published an [assessment of new results by Anthropic](https://cirg.org/statements/1/): a quantum attack on some module-lattice problems, the family behind ML-KEM and ML-DSA. According to CIRG, against those standards the attack needs vastly more computation than the best earlier attacks, which are already far beyond practical reach. NIST said it [remains confident in its post-quantum standards](https://www.nist.gov/pqc/nist-statement-implications-recent-research-cryptographic-security). The NSA's [December 2026 advisory](https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF) still lists ML-KEM-1024 and ML-DSA-87 for CNSA 2.0.
+On November 30, 2026, the Cryptography Incident Review Group (CIRG) published an [assessment of new results by Anthropic](https://cirg.org/statements/1/): a quantum attack on some module-lattice problems, the family behind ML-KEM and ML-DSA. According to CIRG, at present the attack, applied to those standards, needs vastly more computation than the best earlier attacks, which are already far beyond practical reach; CIRG also expects the attack to be improved. NIST said it [remains confident in its post-quantum standards](https://www.nist.gov/pqc/nist-statement-implications-recent-research-cryptographic-security). The NSA's [December 2026 advisory](https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF) lists ML-KEM-1024 and ML-DSA-87 for CNSA 2.0.
 
-| CIRG recommends | LatticeShield today |
+| CIRG's advice | LatticeShield today |
 |---|---|
-| The highest security level each application can support | ML-KEM-1024 and ML-DSA-87 by default |
-| Agile systems, so a scheme can be replaced quickly | Two suites, negotiated in the handshake; the choice is covered by the signature |
-| Hybrids that combine different mathematical foundations | Partial: key exchange adds P-384, which [is not quantum-resistant](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF); signatures rely on ML-DSA alone |
+| Recommends the highest security level each application can support | ML-KEM-1024 and ML-DSA-87 by default |
+| Recommends agile systems, so a scheme can be replaced quickly | Two suites, negotiated in the handshake; the choice is covered by the signature |
+| Encourages hybrids that combine different mathematical foundations | Partial: key exchange adds P-384, which [is not quantum-resistant](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF); signatures rely on ML-DSA alone |
 
 ---
 
