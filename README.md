@@ -6,7 +6,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/rust-1.75%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.75+">
-  <img src="https://img.shields.io/badge/tests-631_passing-brightgreen?style=for-the-badge" alt="631 tests passing">
+  <img src="https://img.shields.io/badge/tests-935_passing-brightgreen?style=for-the-badge" alt="935 tests passing">
   <img src="https://img.shields.io/badge/no_FFI-pure_Rust-blue?style=for-the-badge" alt="No FFI — pure Rust">
   <img src="https://img.shields.io/badge/PQC-ML--KEM--1024_%2B_ML--DSA--87-blueviolet?style=for-the-badge" alt="PQC: ML-KEM-1024 + ML-DSA-87">
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=for-the-badge" alt="Apache-2.0">
@@ -155,7 +155,7 @@ latticeshield-bridge keygen ./keys
 
 This creates two files: `server.sk` (private, mode 0600) and `server.vk` (public). Both are v2 key files (`LSK2` header) holding an ML-DSA-87 key; pass `--algorithm ml-dsa-65` for the `x25519-mlkem768` suite. The bridge uses `server.sk` to sign its hello message in every session. Clients use `server.vk` to verify that signature — this is the only thing that stops an impostor from pretending to be your bridge. Treat `server.sk` like a password: never commit it, never copy it over HTTP.
 
-> **Upgrading from 0.4.0 or earlier**: key files from those versions are refused. Generate new key pairs (server, client and admin) and give every client the new `server.vk`. A new ML-DSA-65 key works only with `allowed_suites = ["x25519-mlkem768"]` on the bridge and `suites = ["x25519-mlkem768"]` on the client.
+> **Upgrading from 0.4.0 or earlier**: key files from those versions are refused. Generate new key pairs (server, client and admin) and give every client the new `server.vk`. Regenerating keys in a directory that already has them needs `--force`. A new ML-DSA-65 key works only with `allowed_suites = ["x25519-mlkem768"]` on the bridge and `suites = ["x25519-mlkem768"]` on the client.
 
 The server, client and admin keys must all use the same algorithm: generate them with the same `--algorithm` value.
 
@@ -201,7 +201,7 @@ COPY keys/server.vk /etc/latticeshield/server.vk
 
 Every client needs `server.vk` before it can connect. Ship it out-of-band — SSH, config management, Docker image, whatever fits your deployment. Never fetch it over the same connection it protects; that would defeat the authentication entirely. A client that has the wrong VK (or no VK) will reject the handshake.
 
-> **Mutual client authentication** is required by default: without `[auth].client_vk_path` the bridge refuses to start unless `require_client_auth = false` is set (local testing only), as in the config above. Then it accepts any client. For real use, follow the note in [step 3](#3-write-a-config); the settings are described in [`[auth]`](#auth).
+> **Mutual client authentication** is required by default: without `[auth].client_vk_path` the bridge refuses to start unless `require_client_auth = false` is set (local testing only), as in the config above. Then it accepts any client and logs a `WARN` at startup: `client_auth_enabled=false: mutual authentication is disabled; any client can connect without a verifying key`. For real use, follow the note in [step 3](#3-write-a-config); the settings are described in [`[auth]`](#auth).
 
 ---
 
@@ -314,7 +314,7 @@ The verifying key (`server.vk`) is loaded automatically from next to `signing_ke
 | `client_vk_path` | — | when `require_client_auth = true` | Path to the client's verifying key (`client.vk`, v2 key file). The bridge requires every client to prove its identity during the PQC handshake |
 | `require_client_auth` | `true` | — | When `true` and `client_vk_path` is missing, the bridge refuses to start. Set it to `false` to accept clients without authentication (`client_vk_path` is then ignored) |
 
-Omitting the `[auth]` section keeps `require_client_auth = true`, so the bridge refuses to start until `client_vk_path` is set or authentication is turned off. With authentication off, the bridge accepts any client and does not verify its identity.
+Omitting the `[auth]` section keeps `require_client_auth = true`, so the bridge refuses to start until `client_vk_path` is set or authentication is turned off. With authentication off, the bridge accepts any client and does not verify its identity. It logs a `WARN` at startup: `client_auth_enabled=false: mutual authentication is disabled; any client can connect without a verifying key`.
 
 ### [tls]
 
@@ -418,6 +418,8 @@ The endpoint responds on `GET /metrics` with Prometheus text format. It returns 
 
 ## CLI reference
 
+Key generation refuses to overwrite: if any file it would write already exists, it exits with code 1 and changes nothing. `--force` replaces the files; the previous key is lost.
+
 ### `latticeshield-bridge` — the proxy daemon
 
 ```sh
@@ -425,18 +427,18 @@ The endpoint responds on `GET /metrics` with Prometheus text format. It returns 
 latticeshield-bridge run [--config <path>]          # default: ./config.toml
 
 # Generate server keypair (ML-DSA-87 by default)
-latticeshield-bridge keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65]
+latticeshield-bridge keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65] [--force]
 # → <dir>/server.sk  (permissions 0600)
 # → <dir>/server.vk  (permissions 0644)
 
 # Generate self-signed TLS certificate (development)
 # Needs a bridge built with `--features tls-keygen`; `latticeshield keygen tls <dir>` always works
-latticeshield-bridge tls-keygen <dir>
+latticeshield-bridge tls-keygen <dir> [--force]
 # → <dir>/tls.crt
 # → <dir>/tls.key
 
 # Generate admin channel keypair (ML-DSA-87 by default)
-latticeshield-bridge admin-keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65]
+latticeshield-bridge admin-keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65] [--force]
 # → <dir>/admin.sk  (permissions 0600)
 # → <dir>/admin.vk  (permissions 0644)
 ```
@@ -445,9 +447,9 @@ latticeshield-bridge admin-keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65]
 
 ```sh
 # Generate keypairs (<dir> defaults to ./keys; --algorithm ml-dsa-87|ml-dsa-65, default ml-dsa-87)
-latticeshield keygen server <dir>   # server.sk (0600) + server.vk (0644)
-latticeshield keygen client <dir>   # client.sk (0600) + client.vk (0644)
-latticeshield keygen tls <dir>      # tls.crt + tls.key (self-signed, dev only)
+latticeshield keygen server <dir> [--force]   # server.sk (0600) + server.vk (0644)
+latticeshield keygen client <dir> [--force]   # client.sk (0600) + client.vk (0644)
+latticeshield keygen tls <dir> [--force]      # tls.crt + tls.key (self-signed, dev only)
 
 # Inspect a verifying key
 latticeshield vk-info ./keys/server.vk
@@ -717,19 +719,19 @@ cd latticeshield-js && npm install && npm run build
 ## Tests
 
 ```sh
-cargo test --workspace                    # 519 Rust tests (plus 4 Docker-only, ignored)
-cd latticeshield-js && npm test           # 112 TypeScript tests
+cargo test --workspace                    # 743 Rust tests (plus 5 ignored: 4 Docker-only and 1 extended sweep)
+cd latticeshield-js && npm test           # 192 TypeScript tests
 ```
 
 | Crate / Package | Tests | Coverage highlights |
 |---|---|---|
-| `latticeshield-bridge` | 374 (137 unit lib + 226 unit main + 11 integration) | Config validation, TCP/WebSocket/TLS/healthz integration, per-IP cap, admin channel |
-| `latticeshield-client` | 49 (47 unit + 2 integration) | Client proxy lifecycle, PQC handshake, config, auto-reconnect |
-| `latticeshield-crypto` | 74 (54 unit + 20 integration) | Handshake vectors, anti-replay, key rotation, signing domain separation |
-| `latticeshield-cli` | 7 | Key management CLI integration |
+| `latticeshield-bridge` | 414 (137 unit lib + 246 unit main + 31 integration) | Config validation, TCP/WebSocket/TLS/healthz integration, per-IP cap, admin channel |
+| `latticeshield-client` | 80 (53 unit + 27 integration) | Client proxy lifecycle, PQC handshake, config, auto-reconnect |
+| `latticeshield-crypto` | 192 (32 unit + 160 integration) | Handshake vectors, anti-replay, key rotation, signing domain separation |
+| `latticeshield-cli` | 30 | Key management CLI integration |
 | `latticeshield-wasm` | 5 (1 unit + 4 integration) | WASM↔Rust wire format parity |
-| `latticeshield-integration-tests` | 10 (2 gRPC + 2 HTTP + 1 matrix + 5 TCP raw) | Protocol reconnect classification, PQC ephemeral freshness invariant |
-| `latticeshield-js` | 112 | PQCSession lifecycle, VK copy, unexpected close, framing, nonce layout |
+| `latticeshield-integration-tests` | 22 (2 gRPC + 2 HTTP + 1 matrix + 6 TCP raw + 11 v2 stack) | Protocol reconnect classification, PQC ephemeral freshness invariant |
+| `latticeshield-js` | 192 | PQCSession lifecycle, VK copy, unexpected close, framing, nonce layout |
 
 ---
 

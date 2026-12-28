@@ -80,8 +80,25 @@ All notable changes to LatticeShield will be documented in this file.
   new bridge key pair and give every client the new `server.vk`; clients that
   still pin the old key have it refused. When client authentication or the
   admin channel is used, regenerate those keys too and install the new
-  verifying keys on the bridge. Until the browser SDK moves to protocol v2,
-  its VK download helper does not read the new VK-share response.
+  verifying keys on the bridge. Regenerating keys in the same directory needs
+  `--force` (next entry). The VK download helper of `@latticeshield/js` 0.4.0
+  does not read the new VK-share response; the `fetchVK` described below does.
+- Key generation refuses to overwrite: `latticeshield-bridge keygen`,
+  `admin-keygen` and `tls-keygen`, and `latticeshield keygen
+  server|client|tls`, exit with code 1 and write nothing when any file they
+  would write already exists, even if only one of the two does. Scripts that
+  regenerate keys in place must add `--force`, which replaces the files (the
+  previous key is lost).
+- When the bridge accepts none of the offered suites, the client and
+  `latticeshield vk-share` name the settings to compare (`[client].suites` or
+  the algorithm of `--bridge-vk`, with `[crypto].allowed_suites` on the
+  bridge). `vk-share` reports the reason the bridge sent, and states that the
+  admin key was rejected only when that reason is an authentication failure.
+- Breaking for `@latticeshield/js`: `fetchVK` returns the checked `LSK2`
+  verifying-key file (6-byte header and key) instead of the raw key. It takes
+  an optional `expectedFingerprint`, validated before the request, and rejects
+  a response larger than 16384 bytes. New export `verifyingKeyInfo`, which
+  checks a key file and returns its algorithm and SHA-384 fingerprint.
 
 ### Removed
 
@@ -91,6 +108,11 @@ All notable changes to LatticeShield will be documented in this file.
 
 ### Fixed
 
+- The bridge now logs its configuration warnings at startup: client
+  authentication disabled, install token in the config file or missing (control
+  plane enabled), empty WebSocket origin list (WebSocket enabled) and invalid
+  `LATTICE_VK_TOKEN_MAX`. They were emitted before logging started and never
+  appeared.
 - `install.sh` checks authentication only for the host verification uses
   (`gh auth status --hostname github.com`); a stale login on another host
   (for example GitHub Enterprise) no longer skips a verification that works.

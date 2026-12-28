@@ -6,7 +6,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/rust-1.75%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.75+">
-  <img src="https://img.shields.io/badge/tests-631_pasando-brightgreen?style=for-the-badge" alt="631 tests pasando">
+  <img src="https://img.shields.io/badge/tests-935_pasando-brightgreen?style=for-the-badge" alt="935 tests pasando">
   <img src="https://img.shields.io/badge/sin_FFI-Rust_puro-blue?style=for-the-badge" alt="Sin FFI — Rust puro">
   <img src="https://img.shields.io/badge/PQC-ML--KEM--1024_%2B_ML--DSA--87-blueviolet?style=for-the-badge" alt="PQC: ML-KEM-1024 + ML-DSA-87">
   <img src="https://img.shields.io/badge/licencia-Apache--2.0-blue?style=for-the-badge" alt="Apache-2.0">
@@ -155,7 +155,7 @@ latticeshield-bridge keygen ./keys
 
 Esto crea dos archivos: `server.sk` (clave privada, permisos 0600) y `server.vk` (clave pública). Los dos son archivos de clave v2 (cabecera `LSK2`) con una clave ML-DSA-87; pasá `--algorithm ml-dsa-65` para la suite `x25519-mlkem768`. El bridge usa `server.sk` para firmar su mensaje de bienvenida en cada sesión. Los clientes usan `server.vk` para verificar esa firma — es lo único que impide que un impostor se haga pasar por tu bridge. Tratá `server.sk` como una contraseña: nunca lo comitees, nunca lo copies por HTTP.
 
-> **Si actualizás desde 0.4.0 o anterior**: los archivos de clave de esas versiones se rechazan. Generá pares de claves nuevos (servidor, cliente y admin) y dale a cada cliente el `server.vk` nuevo. Una clave ML-DSA-65 nueva funciona solo con `allowed_suites = ["x25519-mlkem768"]` en el bridge y `suites = ["x25519-mlkem768"]` en el cliente.
+> **Si actualizás desde 0.4.0 o anterior**: los archivos de clave de esas versiones se rechazan. Generá pares de claves nuevos (servidor, cliente y admin) y dale a cada cliente el `server.vk` nuevo. Para regenerar claves en un directorio que ya las tiene hace falta `--force`. Una clave ML-DSA-65 nueva funciona solo con `allowed_suites = ["x25519-mlkem768"]` en el bridge y `suites = ["x25519-mlkem768"]` en el cliente.
 
 Las claves de servidor, cliente y admin tienen que usar todas el mismo algoritmo: generalas con el mismo valor de `--algorithm`.
 
@@ -201,7 +201,7 @@ COPY keys/server.vk /etc/latticeshield/server.vk
 
 Cada cliente necesita `server.vk` antes de conectarse. Distribuila fuera de banda — SSH, gestión de configuración, imagen Docker, lo que encaje con tu deployment. Nunca la descargues en tiempo de conexión por el mismo canal que protege; eso anularía la autenticación. Un cliente con la VK incorrecta (o sin VK) rechazará el handshake.
 
-> **La autenticación mutua de clientes** es obligatoria por defecto: sin `[auth].client_vk_path` el bridge no arranca salvo que pongas `require_client_auth = false` (solo para pruebas locales), como en la configuración de arriba. Así acepta cualquier cliente. Para uso real, seguí la nota del [paso 3](#3-escribir-la-configuración); las opciones están descriptas en [`[auth]`](#auth).
+> **La autenticación mutua de clientes** es obligatoria por defecto: sin `[auth].client_vk_path` el bridge no arranca salvo que pongas `require_client_auth = false` (solo para pruebas locales), como en la configuración de arriba. Así acepta cualquier cliente y registra un `WARN` al arrancar: `client_auth_enabled=false: mutual authentication is disabled; any client can connect without a verifying key`. Para uso real, seguí la nota del [paso 3](#3-escribir-la-configuración); las opciones están descriptas en [`[auth]`](#auth).
 
 ---
 
@@ -314,7 +314,7 @@ La clave pública (`server.vk`) se carga automáticamente desde al lado de `sign
 | `client_vk_path` | — | cuando `require_client_auth = true` | Ruta a la clave pública del cliente (`client.vk`, archivo de clave v2). El bridge exige que cada cliente pruebe su identidad durante el handshake PQC |
 | `require_client_auth` | `true` | — | Si es `true` y falta `client_vk_path`, el bridge no arranca. Ponelo en `false` para aceptar clientes sin autenticación (en ese caso `client_vk_path` se ignora) |
 
-Omitir la sección `[auth]` deja `require_client_auth = true`, así que el bridge no arranca hasta que configures `client_vk_path` o desactives la autenticación. Con la autenticación desactivada, el bridge acepta cualquier cliente y no verifica su identidad.
+Omitir la sección `[auth]` deja `require_client_auth = true`, así que el bridge no arranca hasta que configures `client_vk_path` o desactives la autenticación. Con la autenticación desactivada, el bridge acepta cualquier cliente y no verifica su identidad. Registra un `WARN` al arrancar: `client_auth_enabled=false: mutual authentication is disabled; any client can connect without a verifying key`.
 
 ### [tls]
 
@@ -418,6 +418,8 @@ El endpoint responde en `GET /metrics` con formato de texto Prometheus. Retorna 
 
 ## Referencia de CLI
 
+La generación de claves no sobrescribe: si ya existe alguno de los archivos que escribiría, termina con código 1 y no cambia nada. `--force` reemplaza los archivos; la clave anterior se pierde.
+
 ### `latticeshield-bridge` — el daemon proxy
 
 ```sh
@@ -425,18 +427,18 @@ El endpoint responde en `GET /metrics` con formato de texto Prometheus. Retorna 
 latticeshield-bridge run [--config <ruta>]          # por defecto: ./config.toml
 
 # Generar par de claves del servidor (ML-DSA-87 por defecto)
-latticeshield-bridge keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65]
+latticeshield-bridge keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65] [--force]
 # → <dir>/server.sk  (permisos 0600)
 # → <dir>/server.vk  (permisos 0644)
 
 # Generar certificado TLS autofirmado (para desarrollo)
 # Necesita un bridge compilado con `--features tls-keygen`; `latticeshield keygen tls <dir>` funciona siempre
-latticeshield-bridge tls-keygen <dir>
+latticeshield-bridge tls-keygen <dir> [--force]
 # → <dir>/tls.crt
 # → <dir>/tls.key
 
 # Generar par de claves para el canal admin (ML-DSA-87 por defecto)
-latticeshield-bridge admin-keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65]
+latticeshield-bridge admin-keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65] [--force]
 # → <dir>/admin.sk  (permisos 0600)
 # → <dir>/admin.vk  (permisos 0644)
 ```
@@ -445,9 +447,9 @@ latticeshield-bridge admin-keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65]
 
 ```sh
 # Generar pares de claves (<dir> por defecto ./keys; --algorithm ml-dsa-87|ml-dsa-65, por defecto ml-dsa-87)
-latticeshield keygen server <dir>   # server.sk (0600) + server.vk (0644)
-latticeshield keygen client <dir>   # client.sk (0600) + client.vk (0644)
-latticeshield keygen tls <dir>      # tls.crt + tls.key (autofirmado, solo dev)
+latticeshield keygen server <dir> [--force]   # server.sk (0600) + server.vk (0644)
+latticeshield keygen client <dir> [--force]   # client.sk (0600) + client.vk (0644)
+latticeshield keygen tls <dir> [--force]      # tls.crt + tls.key (autofirmado, solo dev)
 
 # Inspeccionar una clave pública
 latticeshield vk-info ./keys/server.vk
@@ -717,19 +719,19 @@ cd latticeshield-js && npm install && npm run build
 ## Tests
 
 ```sh
-cargo test --workspace                    # 519 tests en Rust (más 4 solo con Docker, ignorados)
-cd latticeshield-js && npm test           # 112 tests en TypeScript
+cargo test --workspace                    # 743 tests en Rust (más 5 ignorados: 4 solo con Docker y 1 barrido extendido)
+cd latticeshield-js && npm test           # 192 tests en TypeScript
 ```
 
 | Crate / Paquete | Tests | Cobertura destacada |
 |---|---|---|
-| `latticeshield-bridge` | 374 (137 unit lib + 226 unit main + 11 integración) | Validación de config, integración TCP/WebSocket/TLS/healthz, límite por IP, canal admin |
-| `latticeshield-client` | 49 (47 unit + 2 integración) | Ciclo de vida del proxy cliente, handshake PQC, config, reconexión automática |
-| `latticeshield-crypto` | 74 (54 unit + 20 integración) | Vectores de handshake, anti-replay, rotación de clave, separación de dominio de firma |
-| `latticeshield-cli` | 7 | Integración CLI de gestión de claves |
+| `latticeshield-bridge` | 414 (137 unit lib + 246 unit main + 31 integración) | Validación de config, integración TCP/WebSocket/TLS/healthz, límite por IP, canal admin |
+| `latticeshield-client` | 80 (53 unit + 27 integración) | Ciclo de vida del proxy cliente, handshake PQC, config, reconexión automática |
+| `latticeshield-crypto` | 192 (32 unit + 160 integración) | Vectores de handshake, anti-replay, rotación de clave, separación de dominio de firma |
+| `latticeshield-cli` | 30 | Integración CLI de gestión de claves |
 | `latticeshield-wasm` | 5 (1 unit + 4 integración) | Paridad de wire format WASM↔Rust |
-| `latticeshield-integration-tests` | 10 (2 gRPC + 2 HTTP + 1 matrix + 5 TCP raw) | Clasificación de reconexión por protocolo, invariante de claves efímeras PQC |
-| `latticeshield-js` | 112 | Ciclo de vida de PQCSession, copia de VK, cierre inesperado, framing, layout de nonce |
+| `latticeshield-integration-tests` | 22 (2 gRPC + 2 HTTP + 1 matrix + 6 TCP raw + 11 stack v2) | Clasificación de reconexión por protocolo, invariante de claves efímeras PQC |
+| `latticeshield-js` | 192 | Ciclo de vida de PQCSession, copia de VK, cierre inesperado, framing, layout de nonce |
 
 ---
 
