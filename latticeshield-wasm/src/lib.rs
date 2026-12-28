@@ -122,13 +122,15 @@ pub struct WasmClientSession(ClientSession);
 #[wasm_bindgen]
 impl WasmClientSession {
     /// Starts a session. `pinned_key` is the bridge's `LSK2` verifying-key file and
-    /// `max_frame_size` the bridge's setting of that name. Send `client_hello` first.
+    /// `max_frame_size` the bridge's setting of that name, an integer from 1024 to
+    /// 16777216. Send `client_hello` first.
     #[wasm_bindgen(
         unchecked_return_type = "{ session: WasmClientSession; client_hello: Uint8Array }"
     )]
-    pub fn start(pinned_key: &[u8], max_frame_size: u32) -> Result<JsValue, JsValue> {
+    pub fn start(pinned_key: &[u8], max_frame_size: f64) -> Result<JsValue, JsValue> {
+        let max_frame_size = session::frame_size_from_js(max_frame_size)?;
         let (session, client_hello) =
-            ClientSession::start(pinned_key, max_frame_size as usize, &mut rand_core::OsRng)?;
+            ClientSession::start(pinned_key, max_frame_size, &mut rand_core::OsRng)?;
         js_object(&[
             ("session", Self(session).into()),
             ("client_hello", js_bytes(&client_hello)),
