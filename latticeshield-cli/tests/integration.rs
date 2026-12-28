@@ -455,6 +455,12 @@ enum Mock {
     },
     /// Reads the client hello and closes.
     CloseDuringHandshake,
+    /// Completes the handshake, reads the command, sends `answer` and closes.
+    RawAnswer {
+        server_sk: SigningKey,
+        accepted: VerifyingKey,
+        answer: Vec<u8>,
+    },
 }
 
 /// Mock admin listener on 127.0.0.1 (ephemeral port): one connection, every
@@ -484,6 +490,30 @@ fn spawn_mock(
                             .await
                             .map_err(|e| e.to_string())?;
                         Ok("closed".to_string())
+                    }
+                    Mock::RawAnswer {
+                        server_sk,
+                        accepted,
+                        answer,
+                    } => {
+                        use tokio::io::AsyncWriteExt;
+                        let suites = suites_for_algorithm(server_sk.algorithm());
+                        let cfg = ServerConfig::new(suites, server_sk, Some(vec![accepted]))
+                            .map_err(|e| e.to_string())?;
+                        let mut est = transport::server_handshake(
+                            &mut s,
+                            &cfg,
+                            &mut rand_core::OsRng,
+                            64 * 1024,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                        est.channel
+                            .read_frame(&mut s)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        s.write_all(&answer).await.map_err(|e| e.to_string())?;
+                        Ok("answered".to_string())
                     }
                     Mock::Serve {
                         server_sk,
@@ -688,6 +718,220 @@ fn keygen_defaults_are_ml_dsa_87_in_vk_info() {
         assert!(
             info.contains("Size:        2592 bytes (raw verifying key)\n"),
             "{info}"
+        );
+    }
+}
+
+// ── T4.3h: vk-share failures say what to check ──────────────────────────────
+
+/// Runs `vk-share` against a bridge that completes the handshake, reads the
+/// command, sends `answer` and closes; returns the CLI's stderr.
+fn stderr_after_handshake(answer: &[u8]) -> String {
+    let d = tempdir().unwrap();
+    let (server_sk, accepted) = keys(d.path(), SignatureAlgorithm::MlDsa87);
+    let (addr, mock) = spawn_mock(Mock::RawAnswer {
+        server_sk,
+        accepted,
+        answer: answer.to_vec(),
+    });
+    let (code, stdout, stderr) = vk_share(
+        &addr.to_string(),
+        &d.path().join("server.vk"),
+        &d.path().join("admin.sk"),
+    );
+    assert_eq!(mock.join().unwrap(), Ok("answered".to_string()));
+    assert_eq!(code, 1, "{stderr}");
+    assert_eq!(stdout, "");
+    stderr
+}
+
+/// An error frame after the handshake is reported by its reason; only an
+/// authentication reason blames the admin key.
+#[test]
+fn vk_share_error_frame_after_handshake_is_reported_by_reason() {
+    let rejected = "Error: admin handshake failed: the bridge rejected the admin key (--admin-sk)\n\
+         hint: the bridge accepts only the admin key whose .vk is configured as [admin].control_plane_vk_path\n";
+    for (code, expected) in [
+        (0x04, rejected),
+        (0x05, rejected),
+        (
+            0x03,
+            "Error: admin handshake failed: the bridge reported MalformedMessage: malformed message: a handshake message could not be parsed\n",
+        ),
+        (
+            0x7f,
+            "Error: admin handshake failed: the bridge reported Unknown(127): reason code unknown to this build\n",
+        ),
+    ] {
+        assert_eq!(
+            stderr_after_handshake(&[0x04, 0, 0, 0, 1, code]),
+            expected,
+            "reason {code:#04x}"
+        );
+    }
+}
+
+/// A close, a cut or invalid error frame and garbage say nothing certain about
+/// the admin key: reported as a connection or protocol failure.
+#[test]
+fn vk_share_other_failures_after_handshake_are_hedged() {
+    const HINT: &str = "\nhint: this is a connection or protocol failure; it may also mean a rejected admin key (--admin-sk), see the bridge log\n";
+    for (answer, cause) in [
+        (&[][..], "I/O error: early eof"),
+        (
+            &[0x04, 0, 0, 0, 1],
+            "I/O error during the handshake: early eof",
+        ),
+        (&[0xAB; 64], "invalid frame: unknown frame type: 0xab"),
+    ] {
+        assert_eq!(
+            stderr_after_handshake(answer),
+            format!("Error: reading response frame: {cause}{HINT}"),
+            "{answer:?}"
+        );
+    }
+    let invalid = stderr_after_handshake(&[0x04, 0, 0, 0, 2, 0x04, 0x04]);
+    assert!(
+        invalid.starts_with("Error: reading response frame: "),
+        "{invalid}"
+    );
+    assert!(invalid.ends_with(HINT), "{invalid}");
+}
+
+#[test]
+fn vk_share_no_acceptable_suite_names_the_settings_to_compare() {
+    let d = tempdir().unwrap();
+    keys(d.path(), SignatureAlgorithm::MlDsa87);
+    let (server_sk, accepted) =
+        latticeshield_crypto::sig::generate(SignatureAlgorithm::MlDsa65, &mut rand_core::OsRng);
+    let (addr, mock) = spawn_mock(Mock::Serve {
+        server_sk,
+        accepted,
+    });
+    let (code, stdout, stderr) = vk_share(
+        &addr.to_string(),
+        &d.path().join("server.vk"),
+        &d.path().join("admin.sk"),
+    );
+    assert_eq!(
+        mock.join().unwrap(),
+        Ok("handshake failed: handshake failed: no acceptable suite".to_string())
+    );
+    assert_eq!(code, 1, "{stderr}");
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "Error: admin handshake failed: the bridge reported NoAcceptableSuite: no acceptable suite: none of the offered suites is accepted\n\
+         hint: compare the algorithm of --bridge-vk (ML-DSA-87, suite p384-mlkem1024) with [crypto].allowed_suites on the bridge\n"
+    );
+}
+
+// ── T4.3h: key generation never destroys an existing key ────────────────────
+
+/// Every `keygen` target, with the two files it writes.
+const KEYGEN_TARGETS: [(&str, [&str; 2]); 3] = [
+    ("server", ["server.sk", "server.vk"]),
+    ("client", ["client.sk", "client.vk"]),
+    ("tls", ["tls.crt", "tls.key"]),
+];
+
+/// Name and content of every file in `dir`, sorted by name.
+fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            let name = e.file_name().into_string().unwrap();
+            (name, std::fs::read(e.path()).unwrap())
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Runs `keygen target dir` and requires the refusal naming `existing`, with
+/// `dir` unchanged.
+fn assert_keygen_refused(target: &str, dir: &Path, existing: &[&str]) {
+    let before = snapshot(dir);
+    let (code, stdout, stderr) = run(&["keygen", target, dir.to_str().unwrap()]);
+    let names: Vec<_> = existing
+        .iter()
+        .map(|n| dir.join(n).display().to_string())
+        .collect();
+    assert_eq!(
+        stderr,
+        format!(
+            "Error: refusing to overwrite {}; nothing was written (use --force to overwrite)\n",
+            names.join(", ")
+        ),
+        "{target}"
+    );
+    assert_eq!(code, 1, "{target}");
+    assert_eq!(stdout, "", "{target}");
+    assert!(snapshot(dir) == before, "{target}: files changed");
+}
+
+#[test]
+fn keygen_refuses_to_overwrite_an_existing_pair() {
+    for (target, files) in KEYGEN_TARGETS {
+        let dir = tempdir().unwrap();
+        let (code, _, stderr) = run(&["keygen", target, dir.path().to_str().unwrap()]);
+        assert_eq!(code, 0, "{target}: {stderr}");
+        assert_eq!(snapshot(dir.path()).len(), 2, "{target}");
+        assert_keygen_refused(target, dir.path(), &files);
+    }
+}
+
+#[test]
+fn keygen_refuses_when_only_one_file_of_the_pair_exists() {
+    for (target, files) in KEYGEN_TARGETS {
+        for lone in files {
+            let dir = tempdir().unwrap();
+            std::fs::write(dir.path().join(lone), b"lone file").unwrap();
+            assert_keygen_refused(target, dir.path(), &[lone]);
+        }
+    }
+}
+
+#[test]
+fn keygen_with_force_replaces_the_pair() {
+    for (target, files) in KEYGEN_TARGETS {
+        let dir = tempdir().unwrap();
+        let d = dir.path().to_str().unwrap();
+        assert_eq!(run(&["keygen", target, d]).0, 0, "{target}");
+        let before = snapshot(dir.path());
+        let (code, _, stderr) = run(&["keygen", target, d, "--force"]);
+        assert_eq!(code, 0, "{target}: {stderr}");
+        let after = snapshot(dir.path());
+        assert_eq!(after.len(), 2, "{target}");
+        for (old, new) in before.iter().zip(&after) {
+            assert_eq!(old.0, new.0, "{target}");
+            assert!(old.1 != new.1, "{target}: {} was not replaced", old.0);
+        }
+        let [a, b] = files.map(|f| dir.path().join(f));
+        if target == "tls" {
+            let crt = std::fs::read_to_string(&a).unwrap();
+            assert!(crt.starts_with("-----BEGIN CERTIFICATE-----"), "{crt}");
+        } else {
+            let sk = keyfile::load_signing_key(&a).unwrap();
+            assert_eq!(
+                sk.verifying_key(),
+                keyfile::load_verifying_key(&b).unwrap(),
+                "{target}"
+            );
+        }
+    }
+}
+
+#[test]
+fn keygen_help_documents_force() {
+    for (target, _) in KEYGEN_TARGETS {
+        let (code, stdout, _) = run(&["keygen", target, "--help"]);
+        assert_eq!(code, 0, "{target}");
+        assert!(stdout.contains("--force"), "{target}: {stdout}");
+        assert!(
+            stdout.contains("Overwrite existing files (the previous key is lost)"),
+            "{target}: {stdout}"
         );
     }
 }

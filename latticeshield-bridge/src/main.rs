@@ -2,9 +2,11 @@
 //!
 //! Usage:
 //!   latticeshield-bridge run [--config <path>]
-//!   latticeshield-bridge keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65]   (default ml-dsa-87)
-//!   latticeshield-bridge tls-keygen <dir>
-//!   latticeshield-bridge admin-keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65]   (default ml-dsa-87)
+//!   latticeshield-bridge keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65] [--force]   (default ml-dsa-87)
+//!   latticeshield-bridge tls-keygen <dir> [--force]
+//!   latticeshield-bridge admin-keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65] [--force]   (default ml-dsa-87)
+//!
+//! The key generation commands refuse to overwrite existing files unless `--force`.
 
 use std::path::{Path, PathBuf};
 
@@ -53,11 +55,17 @@ enum Commands {
         /// Signature algorithm (ML-DSA-87 serves p384-mlkem1024, ML-DSA-65 serves x25519-mlkem768)
         #[arg(long, default_value = "ml-dsa-87", value_parser = identity::algorithm_value_parser())]
         algorithm: SignatureAlgorithm,
+        /// Overwrite existing files (the previous key is lost)
+        #[arg(long)]
+        force: bool,
     },
     /// Generate TLS keypair for the TLS listener
     TlsKeygen {
         /// Directory to write tls.crt and tls.key
         dir: PathBuf,
+        /// Overwrite existing files (the previous key is lost)
+        #[arg(long)]
+        force: bool,
     },
     /// Generate the admin control plane key pair (v2 key files)
     AdminKeygen {
@@ -66,6 +74,9 @@ enum Commands {
         /// Signature algorithm (ML-DSA-87 serves p384-mlkem1024, ML-DSA-65 serves x25519-mlkem768)
         #[arg(long, default_value = "ml-dsa-87", value_parser = identity::algorithm_value_parser())]
         algorithm: SignatureAlgorithm,
+        /// Overwrite existing files (the previous key is lost)
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -98,23 +109,34 @@ async fn main() -> anyhow::Result<()> {
 
             server::run(config).await
         }
-        Commands::Keygen { dir, algorithm } => {
+        Commands::Keygen {
+            dir,
+            algorithm,
+            force,
+        } => {
+            identity::refuse_overwrite(&dir, ["server.sk", "server.vk"], force)?;
             identity::ServerIdentity::generate_and_save(&dir, algorithm)?;
             Ok(())
         }
-        Commands::TlsKeygen { dir } => {
+        Commands::TlsKeygen { dir, force } => {
             #[cfg(feature = "tls-keygen")]
             {
+                identity::refuse_overwrite(&dir, ["tls.crt", "tls.key"], force)?;
                 tls::generate_self_signed(&dir)?;
             }
             #[cfg(not(feature = "tls-keygen"))]
             {
-                let _ = dir;
+                let _ = (dir, force);
                 eprintln!("tls-keygen feature not enabled — rebuild with --features tls-keygen");
             }
             Ok(())
         }
-        Commands::AdminKeygen { dir, algorithm } => {
+        Commands::AdminKeygen {
+            dir,
+            algorithm,
+            force,
+        } => {
+            identity::refuse_overwrite(&dir, ["admin.sk", "admin.vk"], force)?;
             admin_keygen(&dir, algorithm)?;
             Ok(())
         }

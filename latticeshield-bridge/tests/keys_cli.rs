@@ -535,3 +535,115 @@ async fn default_bridge_serves_suite_0x0002_with_ml_dsa_87_key() {
         "bridge must still run"
     );
 }
+
+// ── T4.3h: key generation never destroys an existing key ─────────────────────
+
+/// Every command that writes key files, with the two files it writes.
+const KEYGEN_COMMANDS: &[(&str, [&str; 2])] = &[
+    ("keygen", ["server.sk", "server.vk"]),
+    ("admin-keygen", ["admin.sk", "admin.vk"]),
+    #[cfg(feature = "tls-keygen")]
+    ("tls-keygen", ["tls.crt", "tls.key"]),
+];
+
+/// Name and content of every file in `dir`, sorted by name.
+fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            let name = e.file_name().into_string().unwrap();
+            (name, std::fs::read(e.path()).unwrap())
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Runs `cmd dir` and requires the refusal naming `existing`, with `dir` unchanged.
+fn assert_refused(cmd: &str, dir: &Path, existing: &[&str]) {
+    let before = snapshot(dir);
+    let out = run(&[cmd, dir.to_str().unwrap()]);
+    let names: Vec<_> = existing
+        .iter()
+        .map(|n| dir.join(n).display().to_string())
+        .collect();
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!(
+            "Error: no se sobrescribe {}; no se escribio nada (usa --force para sobrescribir)\n",
+            names.join(", ")
+        ),
+        "{cmd}"
+    );
+    assert_eq!(out.status.code(), Some(1), "{cmd}");
+    assert!(out.stdout.is_empty(), "{cmd}");
+    assert!(snapshot(dir) == before, "{cmd}: files changed");
+}
+
+#[test]
+fn keygen_commands_refuse_to_overwrite_an_existing_pair() {
+    for (cmd, files) in KEYGEN_COMMANDS {
+        let dir = tempfile::tempdir().unwrap();
+        let out = run(&[cmd, dir.path().to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(0), "{cmd}: {out:?}");
+        assert_eq!(snapshot(dir.path()).len(), 2, "{cmd}");
+        assert_refused(cmd, dir.path(), files);
+    }
+}
+
+#[test]
+fn keygen_commands_refuse_when_only_one_file_of_the_pair_exists() {
+    for (cmd, files) in KEYGEN_COMMANDS {
+        for lone in files {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(lone), b"lone file").unwrap();
+            assert_refused(cmd, dir.path(), &[lone]);
+        }
+    }
+}
+
+#[test]
+fn keygen_commands_with_force_replace_the_pair() {
+    for (cmd, files) in KEYGEN_COMMANDS {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_str().unwrap();
+        assert_eq!(run(&[cmd, d]).status.code(), Some(0), "{cmd}");
+        let before = snapshot(dir.path());
+        let out = run(&[cmd, d, "--force"]);
+        assert_eq!(out.status.code(), Some(0), "{cmd}: {out:?}");
+        let after = snapshot(dir.path());
+        assert_eq!(after.len(), 2, "{cmd}");
+        for (old, new) in before.iter().zip(&after) {
+            assert_eq!(old.0, new.0, "{cmd}");
+            assert!(old.1 != new.1, "{cmd}: {} was not replaced", old.0);
+        }
+        let [a, b] = files.map(|f| dir.path().join(f));
+        if *cmd == "tls-keygen" {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            latticeshield_bridge::tls::build_acceptor(&a, &b).unwrap();
+        } else {
+            assert_pair(
+                dir.path(),
+                files[0].strip_suffix(".sk").unwrap(),
+                &out,
+                "ML-DSA-87",
+                2592,
+            );
+        }
+    }
+}
+
+#[test]
+fn keygen_commands_help_documents_force() {
+    for cmd in ["keygen", "admin-keygen", "tls-keygen"] {
+        let out = run(&[cmd, "--help"]);
+        assert_eq!(out.status.code(), Some(0), "{cmd}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.contains("--force"), "{cmd}: {stdout}");
+        assert!(
+            stdout.contains("Overwrite existing files (the previous key is lost)"),
+            "{cmd}: {stdout}"
+        );
+    }
+}

@@ -292,6 +292,15 @@ async fn v2_stack_suite_mismatch() {
             "client must report the negotiation error: {:?}",
             logs.events()
         );
+        assert_eq!(
+            logs.matching(&[
+                "bridge reported NoAcceptableSuite: no acceptable suite: none of the offered suites is accepted; compare [client].suites on the client with [crypto].allowed_suites on the bridge"
+            ])
+            .len(),
+            1,
+            "the error must name both settings: {:?}",
+            logs.events()
+        );
         assert!(logs.matching(&["timed out"]).is_empty());
 
         stack.shutdown();
