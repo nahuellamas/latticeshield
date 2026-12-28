@@ -21,10 +21,10 @@
 
 ## Cryptographic changes
 
-<!-- Fill in if this touches handshake.rs, channel.rs, signing.rs, or wire format constants. Leave blank otherwise. -->
+<!-- Fill in if this touches a protocol module of latticeshield-crypto (wire.rs, suite.rs, kex.rs, sig.rs, schedule.rs, handshake_v2.rs, transport.rs, channel.rs, keyfile.rs), latticeshield-wasm/src/session.rs, or wire format constants. Leave blank otherwise. -->
 
 - [ ] Wire format unchanged (or version bump planned)
-- [ ] Domain separation strings unchanged (`b"latticeshield-v1"`)
+- [ ] Domain separation strings unchanged (`latticeshield-v2…` contexts and labels)
 - [ ] Cryptographic rationale explained in the description below
 
 ## Description

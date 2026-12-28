@@ -6,7 +6,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/rust-1.75%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.75+">
-  <img src="https://img.shields.io/badge/tests-1113_passing-brightgreen?style=for-the-badge" alt="1113 tests passing">
+  <img src="https://img.shields.io/badge/tests-1070_passing-brightgreen?style=for-the-badge" alt="1070 tests passing">
   <img src="https://img.shields.io/badge/PQC_handshake-pure_Rust-blue?style=for-the-badge" alt="PQC handshake in pure Rust">
   <img src="https://img.shields.io/badge/PQC-ML--KEM--1024_%2B_ML--DSA--87-blueviolet?style=for-the-badge" alt="PQC: ML-KEM-1024 + ML-DSA-87">
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=for-the-badge" alt="Apache-2.0">
@@ -734,7 +734,7 @@ latticeshield/
 ```sh
 # Requires Rust 1.75+
 cargo build --release -p latticeshield-bridge   # reverse proxy daemon
-cargo build --release -p latticeshield          # key management CLI
+cargo build --release -p latticeshield-cli      # key management CLI
 cargo build --release -p latticeshield-client   # server-side PQC client proxy
 
 # Build the browser WASM module (requires wasm-pack)
@@ -750,8 +750,8 @@ cd latticeshield-js && npm install && npm run build
 ## Tests
 
 ```sh
-cargo test --workspace                    # 792 Rust tests (plus 7 ignored: 4 Docker-only and 3 extended sweeps)
-cd latticeshield-js && npm test           # 321 TypeScript unit tests
+cargo test --workspace                    # 806 Rust tests (plus 7 ignored: 4 Docker-only and 3 extended sweeps)
+cd latticeshield-js && npm test           # 264 TypeScript unit tests
 npm run test:interop                      # 23 interop cases, also from latticeshield-js/
 ```
 
@@ -759,13 +759,13 @@ The badge counts the Rust tests and the TypeScript unit tests, not the interop c
 
 | Crate / Package | Tests | Coverage highlights |
 |---|---|---|
-| `latticeshield-bridge` | 426 (139 unit lib + 248 unit main + 39 integration) | Config validation, TCP/WebSocket/TLS/healthz integration, per-IP cap, admin channel |
-| `latticeshield-client` | 80 (53 unit + 27 integration) | Client proxy lifecycle, PQC handshake, config, auto-reconnect |
-| `latticeshield-crypto` | 206 (32 unit + 174 integration) | Handshake vectors, anti-replay, key rotation, signing domain separation |
-| `latticeshield-cli` | 30 | Key management CLI integration |
-| `latticeshield-wasm` | 28 (2 unit + 26 integration) | Protocol v2 client session, WASM↔Rust wire format parity |
+| `latticeshield-bridge` | 428 (139 unit lib + 250 unit main + 39 integration) | Config validation, TCP/WebSocket/TLS/healthz integration, per-IP cap, admin channel |
+| `latticeshield-client` | 81 (54 unit + 27 integration) | Client proxy lifecycle, PQC handshake, config, auto-reconnect |
+| `latticeshield-crypto` | 220 (33 unit + 187 integration) | Handshake vectors, anti-replay, key rotation, signing domain separation |
+| `latticeshield-cli` | 31 (1 unit + 30 integration) | Key management CLI integration |
+| `latticeshield-wasm` | 24 (1 unit + 23 integration) | Protocol v2 client session |
 | `latticeshield-integration-tests` | 22 (2 gRPC + 2 HTTP + 1 matrix + 6 TCP raw + 11 v2 stack) | Protocol reconnect classification, PQC ephemeral freshness invariant |
-| `latticeshield-js` | 321 unit | PQCSession lifecycle and options, send order, unexpected close, React hook, `fetchVK`, framing |
+| `latticeshield-js` | 264 unit | PQCSession lifecycle and options, send order, unexpected close, React hook, `fetchVK` |
 | `latticeshield-js` (interop) | 23 | Real bridge, both suites: echo, key rotation, refusals, killed bridge, `fetchVK` |
 
 ---

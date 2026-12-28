@@ -53,8 +53,8 @@ Changes to `latticeshield-crypto` or any handshake/channel code require extra ca
 
 - Explain the cryptographic rationale in the PR description, not just the code change.
 - Reference the relevant NIST standard or academic paper if applicable.
-- Do not change wire format constants (`SERVER_HELLO_LEN`, `CLIENT_RESPONSE_LEN`, etc.) without a versioning plan.
-- Domain separation strings (e.g. `b"latticeshield-v1"`) are part of the security contract — changes are breaking.
+- Do not change the wire format without a versioning plan. In `latticeshield-crypto/src` it is defined by `wire.rs` (`PROTOCOL_VERSION`, handshake messages), `suite.rs` (suite ids and sizes) and `channel.rs` (record types and layout, e.g. `KEY_ROTATE_FRAME_LEN`). The same applies to the `LSK2` key file format in `keyfile.rs`.
+- Domain separation strings (e.g. `b"latticeshield-v2-server-hello"` in `sig.rs`, and the labels in `schedule.rs` and `channel.rs`) are part of the security contract — changes are breaking.
 
 ## What We Won't Merge
 
