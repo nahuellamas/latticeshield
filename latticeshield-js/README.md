@@ -257,10 +257,14 @@ or the file is malformed.
 The module is not distributed with `@latticeshield/js`. These steps build it from the
 `latticeshield-wasm` crate of the LatticeShield repository.
 
+`--no-opt` skips the size optimization of the module with `wasm-opt`. Without it the build
+fails with wasm-pack 0.14.0 and rustc 1.94.0: the `wasm-opt` that wasm-pack downloads
+(version 117) rejects the bulk memory operations the compiler produces.
+
 ### Target: `web` (standalone, no bundler required)
 
 ```sh
-wasm-pack build --target web latticeshield-wasm
+wasm-pack build --target web --no-opt latticeshield-wasm
 ```
 
 Outputs to `latticeshield-wasm/pkg/`. Use this target when loading the WASM
@@ -270,7 +274,7 @@ does not go through a bundler.
 ### Target: `bundler` (Vite / webpack)
 
 ```sh
-wasm-pack build --target bundler latticeshield-wasm
+wasm-pack build --target bundler --no-opt latticeshield-wasm
 ```
 
 Also outputs to `latticeshield-wasm/pkg/`. Use this target when importing from
@@ -283,6 +287,36 @@ for anything that loads modules directly in the browser.**
 The worker imports the bare name `latticeshield-wasm`: make your bundler resolve it to
 `latticeshield-wasm/pkg/`, for example with an alias. `npm run build` compiles only
 the TypeScript and does not need the module.
+
+---
+
+## Interop tests
+
+`npm test` runs the unit tests, with a fake socket and a fake module. `npm run
+test:interop` runs this package's session and worker with the built WASM module and
+Node's own WebSocket against a real `latticeshield-bridge` process, with keys and
+certificate from the real `keygen` commands and a local echo server as the backend. It
+covers, for both suites: connection, echo, key rotation during a transfer, overlapping
+sends, every refusal (wrong key, wrong fingerprint, client key required, suite not
+allowed), a bridge killed during a transfer, and `fetchVK` with a one-time token. It also
+covers the refusal of a page whose `Origin` the bridge does not allow.
+
+It needs Node 22.19 or later and builds nothing itself. From the root of the repository:
+
+```sh
+cargo build --locked -p latticeshield-bridge -p latticeshield-cli
+wasm-pack build latticeshield-wasm --target web --no-opt --out-dir ../target/interop/latticeshield-wasm
+cd latticeshield-js && npm run test:interop
+```
+
+The run stops and names these commands when a binary or the package is missing or older
+than its sources; a change to only a `Cargo.toml` or `Cargo.lock` is not noticed.
+`--no-opt` is explained in [Building the WASM module](#building-the-wasm-module).
+
+It does not cover a real browser: how a page or a bundler loads the worker and the module
+(in the tests the worker runs in a Node thread and the module is read from disk), the
+`Origin` a browser sends (the tests set it), Content Security Policy, the differences
+between Chrome, Firefox and Safari, or the React hook.
 
 ---
 

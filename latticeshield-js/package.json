@@ -45,7 +45,8 @@
     "postbuild": "node scripts/sri.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "test:interop": "vitest run --config vitest.interop.config.ts"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
