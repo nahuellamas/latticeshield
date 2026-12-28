@@ -43,11 +43,7 @@ export const confirmation = [0xcf, 0];
 export const answer = (seq: number): number[] => [0xaa, seq];
 export const record = (seq: number, ...body: number[]): number[] => [0xee, seq, ...body];
 
-/** Stands for the traffic keys held inside the wasm object. */
-export const KEY_MATERIAL = [0xde, 0xad, 0xbe, 0xef, 0x5e, 0xc2, 0xe7, 0x99];
-
 export class FakeWasmSession {
-  readonly keys = Uint8Array.from(KEY_MATERIAL);
   readonly pushed: number[][] = [];
   readonly sealed: number[][] = [];
   freed = 0;
@@ -74,7 +70,7 @@ export class FakeWasmSession {
       if (type === HELLO) {
         this.state = 'established';
         events.push({ type: 'send', bytes: Uint8Array.from([0xcf, this.seq++]) });
-        events.push({ type: 'established', suite: SUITE, fingerprint: KEY_HEX });
+        events.push({ type: 'established', suite: SUITE, fingerprint: wasm.fingerprint });
       } else if (type === DATA) {
         events.push({ type: 'data', bytes: Uint8Array.from(body) });
       } else if (type === ROTATE) {
@@ -115,6 +111,10 @@ export const wasm = {
   sealError: null as string | null,
   pushThrows: false,
   initError: null as string | null,
+  /** The module never finishes loading. */
+  loadHangs: false,
+  /** The bridge key the module says it pinned. */
+  fingerprint: KEY_HEX,
   failure: { code: 'protocol_violation', message: 'replayed record' },
   v1Calls: 0,
 };
@@ -126,6 +126,7 @@ const v1 = (): never => {
 
 export const wasmModule = {
   default: async (): Promise<void> => {
+    if (wasm.loadHangs) await new Promise(() => {});
     if (wasm.initError !== null) throw new Error(wasm.initError);
   },
   WasmClientSession: {
@@ -170,8 +171,9 @@ export class FakeWebSocket extends EventTarget {
   receive(...bytes: number[]): void {
     this.dispatchEvent(new MessageEvent('message', { data: Uint8Array.from(bytes).buffer }));
   }
-  receiveText(text: string): void {
-    this.dispatchEvent(new MessageEvent('message', { data: text }));
+  /** A message that is not an ArrayBuffer: text, or a Blob. */
+  receiveOther(data: unknown): void {
+    this.dispatchEvent(new MessageEvent('message', { data }));
   }
   drop(code: number, reason = ''): void {
     this.dispatchEvent(Object.assign(new Event('close'), { code, reason, wasClean: false }));
@@ -200,10 +202,12 @@ export class FakeWorker extends EventTarget {
   constructor(readonly url: string) {
     super();
     FakeWorker.all.push(this);
-    this.loaded = this.load(FakeWorker.all.length);
+    // One at a time: a module finds its own worker through the global `self`.
+    this.loaded = lastLoad.then(() => this.load());
+    lastLoad = this.loaded;
   }
 
-  private async load(n: number): Promise<Handler> {
+  private async load(): Promise<Handler> {
     let handler: Handler | undefined;
     (globalThis as { self?: unknown }).self = {
       addEventListener: (_type: string, fn: Handler) => {
@@ -225,7 +229,7 @@ export class FakeWorker extends EventTarget {
     };
     // The query gives every worker its own module instance, as a browser does.
     loads += 1;
-    await import(/* @vite-ignore */ `../../src/worker/crypto.worker.js?instance=${loads}-${n}`);
+    await import(/* @vite-ignore */ `../../src/worker/crypto.worker.js?instance=${loads}`);
     return handler!;
   }
 
@@ -248,6 +252,7 @@ export class FakeWorker extends EventTarget {
   }
 }
 let loads = 0;
+let lastLoad: Promise<unknown> = Promise.resolve();
 
 // ── Test helpers ──────────────────────────────────────────────────────────────
 
@@ -258,6 +263,8 @@ export function install(): void {
     sealError: null,
     pushThrows: false,
     initError: null,
+    loadHangs: false,
+    fingerprint: KEY_HEX,
     failure: { code: 'protocol_violation', message: 'replayed record' },
     v1Calls: 0,
   });

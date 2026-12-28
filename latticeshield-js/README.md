@@ -30,6 +30,8 @@ crypto code.
   Any browser that reaches that listener can then connect, so authenticate your
   users in the application behind the bridge. With the setting on, `connect()` fails
   with `client_key_required`.
+- **The page must be a secure context** (HTTPS, or `localhost`): the SDK checks the
+  pinned key file with Web Crypto, which browsers offer only there.
 
 ---
 
@@ -70,14 +72,14 @@ function App() {
     bridgeUrl: 'wss://bridge.example.com:8446',
     serverVkFile: MY_PINNED_VK_FILE,
     autoConnect: true,           // connect on mount (default)
-    maxReconnectAttempts: 3,     // exponential backoff (default)
+    maxReconnectAttempts: 3,     // default; 0 turns automatic reconnection off
   });
 
   return (
     <div>
       <p>Status: {status}</p>
       {lastMessage && <p>Last: {new TextDecoder().decode(lastMessage)}</p>}
-      {error && <p>Error: {error.message}</p>}
+      {error && <p>Error: {error.code}: {error.message}</p>}
       <button onClick={() => send(new TextEncoder().encode('ping'))}>
         Send
       </button>
@@ -119,7 +121,8 @@ no meaning.
 | `serverVkFile` | `Uint8Array` | yes | — | The bridge's verifying-key file (`LSK2` format, ML-DSA-65 or ML-DSA-87), as `fetchVK` returns it |
 | `expectedFingerprint` | `string` | no | not checked | SHA-384 fingerprint the key file must have: 96 hex digits, optional `SHA-384:` prefix. Checked before any connection is opened |
 | `maxFrameSize` | `number` | no | `65536` | Largest record payload in bytes, 1024 to 16777216. Set it to the bridge's `[server].max_frame_size`. It must not exceed it, or the bridge refuses large sends; if it is smaller, the session fails when the bridge sends a larger record |
-| `handshakeTimeoutMs` | `number` | no | `10000` | Milliseconds allowed for the handshake, counted from the moment the socket opens |
+| `connectTimeoutMs` | `number` | no | `30000` | Milliseconds allowed from the call to `connect()` until the socket is open, the loading of the WebAssembly module included. 1 to 2147483647 |
+| `handshakeTimeoutMs` | `number` | no | `10000` | Milliseconds allowed for the handshake, counted from the moment the socket opens. 1 to 2147483647 |
 | `workerUrl` | `string` | no | auto-resolved | Custom URL to the Worker bundle (advanced) |
 
 #### Events
@@ -131,24 +134,39 @@ no meaning.
 | `'close'` | — | The session ended without a failure: `close()` was called, or the socket closed after the session was established |
 
 Each connection ends with exactly one `'error'` or one `'close'`. After it nothing
-more is sent or delivered, `send()` and `recv()` reject, and data received before the
-end has already been delivered. To connect again, call `close()` first if the session
-failed, then `connect()`. Key rotation is answered inside the worker and has no event.
+more is sent or delivered, and `send()` and `recv()` reject. To connect again, call
+`close()` first if the session failed, then `connect()`. Key rotation is answered
+inside the worker and has no event.
+
+What happens to data that arrived before the end depends on how the session ended:
+
+- **The socket closed, or the module reported a failure** (a damaged record, for
+  example): the data the module verified before that point is delivered first.
+- **The application called `close()`, or the SDK itself failed the session** (a
+  timeout, a message that is not binary, a crashed worker): data still being
+  processed is discarded.
+
+If the worker crashes, it is terminated at once, which discards the session's memory
+with the keys in it; the keys are not wiped first, as they are in every other case
+once the session has started.
 
 #### Error codes
 
 Failures are `PQCSessionError` objects with a stable `code` and a `message` for
 people. Operations cut short by a close reject with `SessionClosedError` (code
-`SESSION_CLOSED`). The constructor throws a plain `Error` for an unusable `bridgeUrl`,
-`serverVkFile` or `expectedFingerprint`.
+`SESSION_CLOSED`). The constructor throws a `PQCSessionError` with code
+`invalid_option` for a value it cannot use.
 
 | Code | What to do |
 |---|---|
+| `invalid_option` | Correct the option the message names |
 | `fingerprint_mismatch` | Do not connect. The pinned key file is not the one you expected: get the right file or fingerprint from the operator |
-| `invalid_pinned_key` | Pass the whole `LSK2` verifying-key file (`server.vk`), not a raw key or a signing key |
-| `invalid_max_frame_size` | Set `maxFrameSize` between 1024 and 16777216 |
+| `pinned_key_mismatch` | Do not connect. The WebAssembly module checked the bridge against another key than the one you supplied: check where the module and the worker come from |
+| `invalid_pinned_key` | Pass the whole `LSK2` verifying-key file (`server.vk`), not a raw key or a signing key, and serve the page from a secure context |
+| `invalid_max_frame_size` | The WebAssembly module refused `maxFrameSize`: check that the module and this package are compatible versions |
 | `wasm_unavailable` | Provide the `latticeshield-wasm` module and check that your bundler and CSP allow it |
 | `worker_error` | Check `workerUrl`, the `worker-src` directive and the browser console |
+| `connect_timeout` | The module did not load or the socket did not open in time: check the network, that the module can be fetched, and the bridge address, then retry or raise `connectTimeoutMs` |
 | `handshake_timeout` | Check that the URL is a LatticeShield bridge, then retry or raise `handshakeTimeoutMs` |
 | `socket_closed` | The socket closed before the session was established. Check the address, the TLS certificate and the bridge log, then retry |
 | `server_auth_failed` | Do not retry blindly. The bridge does not hold the pinned key, or the handshake was changed on the way: verify the key with the operator |
@@ -157,7 +175,7 @@ people. Operations cut short by a close reject with `SessionClosedError` (code
 | `bridge_unsupported_version` | Use an SDK and a bridge that speak the same protocol version |
 | `bridge_authentication_failed` | The bridge rejected the client's authentication: check its client authentication settings and its log |
 | `bridge_malformed_message`, `bridge_unknown_error` | Check the bridge log and that both sides are compatible versions |
-| `protocol_violation` | A damaged, replayed, missing or oversized record, or a text message arrived. Check that `maxFrameSize` matches the bridge, then connect again |
+| `protocol_violation` | A damaged, replayed, missing or oversized record, or a message that is not binary, arrived. Check that `maxFrameSize` matches the bridge, then connect again |
 | `not_established` | Wait for `connect()` to resolve before `send()`. The session goes on |
 | `session_dead` | The session had already failed: connect again |
 | `internal_error` | Not expected: connect again, and report it |
@@ -174,9 +192,18 @@ Takes every `PQCSessionOptions` field plus `autoConnect` and `maxReconnectAttemp
 | `status` | `PQCSessionStatus` | `'idle'` \| `'connecting'` \| `'ready'` \| `'error'` \| `'closed'` |
 | `send` | `(data: Uint8Array) => Promise<void>` | Send encrypted data |
 | `lastMessage` | `Uint8Array \| null` | Most recent decrypted message |
-| `error` | `Error \| null` | Last error, if any |
+| `error` | `PQCSessionError \| null` | Last error, if any |
 | `connect` | `() => void` | Manually trigger connect |
-| `disconnect` | `() => void` | Close and disable auto-reconnect |
+| `disconnect` | `() => void` | Close, and cancel a pending automatic reconnect |
+
+**When the hook reconnects.** It opens a new session by itself in one case only: the
+socket of an established session closed. It does so one second later, unless
+`maxReconnectAttempts` is 0. It never reconnects after a failure, whatever its code,
+and that includes a failure of the reconnection itself: `status` is then `'error'` and
+your application decides whether to call `connect()`. An authentication or pinning
+failure must not be retried blindly. Your own `connect()` (which replaces an open
+session), `disconnect()` and unmounting never trigger a reconnect, and they cancel a
+pending one.
 
 ### `fetchVK(baseUrl, token, expectedFingerprint?)`
 
@@ -291,7 +318,9 @@ Content-Security-Policy:
   worker-src  'self' blob:;
 ```
 
-Add `worker-src 'self' blob:` because `PQCSession` spawns an inline Web Worker.
+Add `worker-src 'self' blob:` because `PQCSession` loads its Web Worker from a URL:
+`'self'` covers the built-in worker served by your own origin, and `blob:` is needed only
+if your bundler turns it into a blob or `workerUrl` is one.
 Adjust `connect-src` to match your bridge host and port.
 
 ---

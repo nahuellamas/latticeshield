@@ -4,19 +4,21 @@
 
 This is the browser half of LatticeShield. It lets any web page or web application connect
 to a LatticeShield bridge server with the same quantum-safe encryption that native desktop
-apps use — no browser plugin, no native agent, nothing to install. The page connects
-automatically, sends and receives data through the encrypted tunnel, and reconnects by itself
-if the connection drops.
+apps use — no browser plugin, no native agent, nothing to install. The page opens a
+session, and sends and receives data through the encrypted tunnel. With the React hook it also
+connects when the component mounts and reconnects when an established connection drops.
 
 ## What It Does For You
 
 - Connects your browser page to a LatticeShield bridge with post-quantum encryption
 - Keeps all encryption keys isolated in a background worker, away from your page's code
 - Sends and receives binary or text data through the secure tunnel with a simple API
-- Lets the React hook reconnect by itself when an established connection drops
+- Lets the React hook reconnect by itself when an established connection drops, and only then:
+  never after a failure
 - Tells you which suite was negotiated and the fingerprint of the bridge key when it connects
-- Fails with a stable error code when something is wrong, and gives up on a bridge that does not
-  finish the handshake in time (10 seconds by default)
+- Fails with a stable error code when something is wrong, and gives up when the connection does
+  not open in time (30 seconds by default) or the handshake does not finish (10 seconds)
+- Checks that the key the bridge was verified against is the one your application supplied
 - Provides a React hook (`usePQCSession`) for state-driven UI integration
 - Rejects any connection that tries to use plain WebSocket (no `wss://`, no tunnel)
 - Downloads the bridge's verifying-key file (`LSK2` format) with a one-time token when you ask
@@ -48,9 +50,11 @@ and the React integration layer.
 
 - The session speaks protocol v2 with both suites; the pinned key decides which one is offered
 - `serverVkFile` (the `LSK2` verifying-key file) replaces the raw-key option `serverVkBytes`
-- New options `expectedFingerprint`, `maxFrameSize` and `handshakeTimeoutMs`
+- New options `expectedFingerprint`, `maxFrameSize`, `connectTimeoutMs` and `handshakeTimeoutMs`
 - `connect()` resolves to the suite and the bridge key fingerprint, and always rejects when the
   connection fails; the `strict` option is gone
 - Failures are `PQCSessionError` objects with a stable `code`, and end the session
 - The `keyrotate` event is gone: rotation is handled inside the worker
 - Data that arrived just before the bridge closed the connection is delivered before `close`
+- The React hook reports `ready` and `closed`, as documented, and no longer reconnects because of
+  the application's own `connect` or `disconnect`

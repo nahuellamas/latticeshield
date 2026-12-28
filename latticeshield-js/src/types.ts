@@ -22,7 +22,12 @@ export interface PQCSessionOptions {
    * default). Set it to the bridge's `[server].max_frame_size`; it must not exceed it.
    */
   maxFrameSize?: number;
-  /** Time allowed for the handshake once the socket is open (default: 10000) */
+  /**
+   * Milliseconds allowed from the call to `connect()` until the socket is open, the
+   * loading of the WebAssembly module included (default: 30000)
+   */
+  connectTimeoutMs?: number;
+  /** Milliseconds allowed for the handshake once the socket is open (default: 10000) */
   handshakeTimeoutMs?: number;
   /**
    * URL to the Web Worker bundle.
@@ -94,7 +99,10 @@ export const VERIFYING_KEY_LEN = 1952 as const;
 /** Why a session failed. The README says what to do about each one. */
 export type PQCSessionErrorCode =
   // Raised by this package
+  | 'invalid_option'
   | 'fingerprint_mismatch'
+  | 'pinned_key_mismatch'
+  | 'connect_timeout'
   | 'handshake_timeout'
   | 'socket_closed'
   | 'wasm_unavailable'

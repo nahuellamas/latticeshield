@@ -15,6 +15,7 @@
 
 import type {
   PQCConnectionInfo,
+  PQCSessionErrorCode,
   PQCSessionOptions,
   SessionState,
   WorkerInMessage,
@@ -25,11 +26,18 @@ import { isFingerprint, normalizeFingerprint, verifyingKeyInfo } from './vk.js';
 
 /** The default of the bridge's `[server].max_frame_size`. */
 const DEFAULT_MAX_FRAME_SIZE = 65536;
-const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
+/** The limits the wasm module enforces. */
+const MIN_FRAME_SIZE = 1024;
+const MAX_FRAME_SIZE = 16 * 1024 * 1024;
 
-type EventMap = {
+const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
+/** A longer delay does not fit the browser's timer, which then fires at once. */
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+
+export type EventMap = {
   message: (data: Uint8Array) => void;
-  error: (err: Error) => void;
+  error: (err: PQCSessionError) => void;
   close: () => void;
 };
 
@@ -46,8 +54,12 @@ type PendingSend = {
 interface Connection {
   worker: Worker | null;
   ws: WebSocket | null;
-  /** Handshake timer, armed when the socket opens. */
+  /** Connect timer until the socket opens, then handshake timer until established. */
   timer: ReturnType<typeof setTimeout> | undefined;
+  /** Fingerprint of the pinned key file, computed here. */
+  fingerprint: string;
+  /** The Worker answered START: it is not loading the module any more. */
+  started: boolean;
   /** How the socket ended, once it did. */
   socketEnd: string | null;
   /** The Worker was told to release the session. */
@@ -61,41 +73,65 @@ interface Connection {
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
+/** `value` may be anything: untyped callers are not held to the signature. */
+function checkInteger(name: string, value: unknown, min: number, max: number): number {
+  if (!Number.isInteger(value) || (value as number) < min || (value as number) > max) {
+    throw new PQCSessionError(
+      'invalid_option',
+      `${name} must be an integer from ${min} to ${max}, got ${String(value)}`,
+    );
+  }
+  return value as number;
+}
+
 export class PQCSession {
   private readonly bridgeUrl: string;
   private readonly serverVkFile: Uint8Array;
   private readonly expectedFingerprint: string | undefined;
   private readonly maxFrameSize: number;
+  private readonly connectTimeoutMs: number;
   private readonly handshakeTimeoutMs: number;
   private readonly workerUrl: string | undefined;
 
   private state: SessionState = 'idle';
   private conn: Connection | null = null;
   /** Why the session failed; meaningful in state 'error'. */
-  private failure: Error | null = null;
+  private failure: PQCSessionError | null = null;
   private opIdCounter = 0;
 
   private listeners: { [K in keyof EventMap]?: Array<EventMap[K]> } = {};
 
   constructor(options: PQCSessionOptions) {
     // EC-14: enforce wss:// at construction time
-    if (!options.bridgeUrl.startsWith('wss://')) {
-      throw new Error(
+    if (typeof options.bridgeUrl !== 'string' || !options.bridgeUrl.startsWith('wss://')) {
+      throw new PQCSessionError(
+        'invalid_option',
         `latticeshield-js requires wss:// — got: ${options.bridgeUrl}`,
       );
     }
     if (!(options.serverVkFile instanceof Uint8Array)) {
-      throw new Error('serverVkFile must be a Uint8Array');
+      throw new PQCSessionError('invalid_option', 'serverVkFile must be a Uint8Array');
     }
     if (options.expectedFingerprint !== undefined && !isFingerprint(options.expectedFingerprint)) {
-      throw new Error('expectedFingerprint must be 96 hex digits with an optional SHA-384: prefix');
+      throw new PQCSessionError(
+        'invalid_option',
+        'expectedFingerprint must be 96 hex digits with an optional SHA-384: prefix',
+      );
     }
+    const {
+      maxFrameSize = DEFAULT_MAX_FRAME_SIZE,
+      connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
+      handshakeTimeoutMs = DEFAULT_HANDSHAKE_TIMEOUT_MS,
+    } = options;
 
     this.bridgeUrl = options.bridgeUrl;
     this.serverVkFile = options.serverVkFile.slice(); // the caller may change or detach its own
     this.expectedFingerprint = options.expectedFingerprint;
-    this.maxFrameSize = options.maxFrameSize ?? DEFAULT_MAX_FRAME_SIZE;
-    this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+    this.maxFrameSize = checkInteger('maxFrameSize', maxFrameSize, MIN_FRAME_SIZE, MAX_FRAME_SIZE);
+    this.connectTimeoutMs = checkInteger('connectTimeoutMs', connectTimeoutMs, 1, MAX_TIMEOUT_MS);
+    this.handshakeTimeoutMs = checkInteger(
+      'handshakeTimeoutMs', handshakeTimeoutMs, 1, MAX_TIMEOUT_MS,
+    );
     this.workerUrl = options.workerUrl;
   }
 
@@ -120,6 +156,8 @@ export class PQCSession {
         worker: null,
         ws: null,
         timer: undefined,
+        fingerprint: '',
+        started: false,
         socketEnd: null,
         released: false,
         sends: new Map(),
@@ -127,6 +165,10 @@ export class PQCSession {
         reject,
       };
       this.conn = conn;
+      this.arm(
+        conn, 'connect_timeout', this.connectTimeoutMs,
+        `the connection was not open within ${this.connectTimeoutMs} ms`,
+      );
       void this.start(conn);
     });
   }
@@ -238,26 +280,35 @@ export class PQCSession {
 
   // ── Internal: connection start ─────────────────────────────────────────────
 
+  /** Starts the timer of the next phase in place of the current one. */
+  private arm(conn: Connection, code: PQCSessionErrorCode, ms: number, message: string): void {
+    clearTimeout(conn.timer);
+    conn.timer = setTimeout(() => this.fail(conn, new PQCSessionError(code, message)), ms);
+  }
+
   /**
    * Checks the pinned key and starts the wasm session. The socket is opened only when
-   * the ClientHello is ready (`STARTED`), so a bad option opens no connection and the
+   * the ClientHello is ready (`STARTED`), so a bad key opens no connection and the
    * module's loading time does not count against the bridge's handshake limit.
    */
   private async start(conn: Connection): Promise<void> {
-    if (this.expectedFingerprint !== undefined) {
-      try {
-        const { fingerprint } = await verifyingKeyInfo(this.serverVkFile);
-        if (fingerprint !== normalizeFingerprint(this.expectedFingerprint)) {
-          this.fail(conn, new PQCSessionError(
-            'fingerprint_mismatch',
-            `the pinned bridge key has fingerprint ${fingerprint}, not the expected one`,
-          ));
-        }
-      } catch (e) {
-        this.fail(conn, new PQCSessionError('invalid_pinned_key', messageOf(e)));
-      }
-      if (conn !== this.conn) return; // failed above, or closed meanwhile
+    try {
+      conn.fingerprint = (await verifyingKeyInfo(this.serverVkFile)).fingerprint;
+    } catch (e) {
+      this.fail(conn, new PQCSessionError('invalid_pinned_key', messageOf(e)));
+      return;
     }
+    if (
+      this.expectedFingerprint !== undefined &&
+      conn.fingerprint !== normalizeFingerprint(this.expectedFingerprint)
+    ) {
+      this.fail(conn, new PQCSessionError(
+        'fingerprint_mismatch',
+        `the pinned bridge key has fingerprint ${conn.fingerprint}, not the expected one`,
+      ));
+      return;
+    }
+    if (conn !== this.conn) return; // closed or timed out meanwhile
 
     try {
       conn.worker = this.spawnWorker(conn);
@@ -284,8 +335,9 @@ export class PQCSession {
     });
 
     worker.addEventListener('error', (e: ErrorEvent) => {
-      // It may never answer CLOSE, so do not wait for it.
+      // It may never answer CLOSE, so do not ask: terminating discards its memory.
       worker.terminate();
+      conn.released = true;
       this.fail(conn, new PQCSessionError('worker_error', `crypto worker: ${e.message}`));
     });
 
@@ -299,22 +351,22 @@ export class PQCSession {
 
     ws.addEventListener('open', () => {
       if (conn !== this.conn) return;
-      conn.timer = setTimeout(() => {
-        this.fail(conn, new PQCSessionError(
-          'handshake_timeout',
-          `the handshake did not finish within ${this.handshakeTimeoutMs} ms`,
-        ));
-      }, this.handshakeTimeoutMs);
+      this.arm(
+        conn, 'handshake_timeout', this.handshakeTimeoutMs,
+        `the handshake did not finish within ${this.handshakeTimeoutMs} ms`,
+      );
       ws.send(clientHello);
     });
 
     // A message is a chunk of one byte stream, not a frame: the wasm session reassembles.
-    ws.addEventListener('message', (e: MessageEvent<ArrayBuffer | string>) => {
+    ws.addEventListener('message', (e: MessageEvent<unknown>) => {
       if (conn !== this.conn) return;
-      if (typeof e.data === 'string') {
+      if (!(e.data instanceof ArrayBuffer)) {
         this.fail(conn, new PQCSessionError(
           'protocol_violation',
-          'the bridge sent a text WebSocket message',
+          typeof e.data === 'string'
+            ? 'the bridge sent a text WebSocket message'
+            : 'a WebSocket message did not arrive as an ArrayBuffer',
         ));
         return;
       }
@@ -348,6 +400,7 @@ export class PQCSession {
 
     switch (msg.type) {
       case 'STARTED':
+        conn.started = true;
         try {
           this.openSocket(conn, msg.clientHello);
         } catch (e) {
@@ -359,14 +412,21 @@ export class PQCSession {
         if (conn.socketEnd === null) conn.ws?.send(msg.bytes);
         break;
 
-      case 'ESTABLISHED':
+      case 'ESTABLISHED': {
+        const fingerprint = normalizeFingerprint(msg.fingerprint);
+        if (fingerprint !== conn.fingerprint) {
+          this.fail(conn, new PQCSessionError(
+            'pinned_key_mismatch',
+            `the wasm module verified the bridge against key ${fingerprint}, ` +
+              `not the pinned ${conn.fingerprint}`,
+          ));
+          break;
+        }
         clearTimeout(conn.timer);
         this.state = 'ready';
-        conn.resolve({
-          suite: msg.suite,
-          fingerprint: normalizeFingerprint(msg.fingerprint),
-        });
+        conn.resolve({ suite: msg.suite, fingerprint });
         break;
+      }
 
       case 'DATA':
         this.emit('message', msg.bytes);
@@ -439,10 +499,18 @@ export class PQCSession {
     this.release(conn);
   }
 
-  /** Has the Worker free the wasm session; the Worker is terminated when it confirms. */
+  /**
+   * Has the Worker free the wasm session; the Worker is terminated when it confirms.
+   * While it still loads the module there is no session to free, and the load may never
+   * end, so it is terminated at once.
+   */
   private release(conn: Connection): void {
     if (conn.released) return;
     conn.released = true;
+    if (!conn.started) {
+      conn.worker?.terminate();
+      return;
+    }
     this.postToWorker(conn, { type: 'CLOSE' });
   }
 }

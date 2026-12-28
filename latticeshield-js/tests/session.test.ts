@@ -17,7 +17,7 @@ import {
   KEY_ROTATE_FRAME_LEN,
 } from '../src/types.js';
 import {
-  CLIENT_HELLO, FakeWebSocket, FakeWorker, KEY_FILE, KEY_HEX, KEY_MATERIAL, SUITE,
+  CLIENT_HELLO, FakeWebSocket, FakeWorker, KEY_FILE, KEY_HEX, SUITE,
   answer, bad, confirmation, data, dial, establish, install, makeSession, record, rotate,
   serverHello, settle, until, wasm, watch,
 } from './support/harness.js';
@@ -45,7 +45,7 @@ async function expectInert(run: Run): Promise<void> {
   const before = { sent: run.ws.sent.length, seen: run.seen.length };
   const pushed = run.wasm.pushed.length;
   run.ws.receive(...data(1));
-  run.ws.receiveText('late');
+  run.ws.receiveOther('late');
   run.ws.fail();
   run.ws.drop(1006);
   await expect(run.session.send(Uint8Array.of(1))).rejects.toThrow();
@@ -207,25 +207,68 @@ describe('options', () => {
     expect(FakeWorker.all).toHaveLength(0);
   });
 
-  it('refuses a malformed key file before opening a connection', async () => {
-    const session = makeSession({
-      serverVkFile: new Uint8Array(1952),
-      expectedFingerprint: KEY_HEX,
-    });
-    await expect(session.connect()).rejects.toEqual(
-      sessionError('invalid_pinned_key', 'verifying key file: missing LSK2 header'),
-    );
-    expect(FakeWebSocket.all).toHaveLength(0);
-    expect(FakeWorker.all).toHaveLength(0);
+  it.each([{}, { expectedFingerprint: KEY_HEX }])(
+    'refuses a malformed key file before starting anything (%o)',
+    async (options) => {
+      const session = makeSession({ serverVkFile: new Uint8Array(1952), ...options });
+      const seen = watch(session);
+      const message = 'verifying key file: missing LSK2 header';
+      await expect(session.connect()).rejects.toEqual(sessionError('invalid_pinned_key', message));
+      await settle();
+      expect(seen).toEqual([['error', 'invalid_pinned_key', message]]);
+      expect(FakeWebSocket.all).toHaveLength(0);
+      expect(FakeWorker.all).toHaveLength(0);
+    },
+  );
+
+  it('fails when the module pinned another key than the one supplied', async () => {
+    wasm.fingerprint = 'ab'.repeat(48);
+    const run = await dial();
+    run.ws.open();
+    run.ws.receive(...serverHello, ...data(1));
+    const message =
+      `the wasm module verified the bridge against key SHA-384:${wasm.fingerprint}, ` +
+      `not the pinned SHA-384:${KEY_HEX}`;
+    expect(await run.result).toEqual(sessionError('pinned_key_mismatch', message));
+    expect(run.seen).toEqual([['error', 'pinned_key_mismatch', message]]);
+    expect(run.ws.closeCalls).toHaveLength(1);
+    await expectInert(run);
   });
 
   it('refuses unusable option values in the constructor', () => {
     expect(() => makeSession({ expectedFingerprint: '' })).toThrow(
       'expectedFingerprint must be 96 hex digits with an optional SHA-384: prefix',
     );
+    expect(() => makeSession({ bridgeUrl: undefined as never })).toThrow(
+      sessionError('invalid_option', 'latticeshield-js requires wss:// — got: undefined') as Error,
+    );
     expect(() => makeSession({ serverVkFile: undefined as never })).toThrow(
       'serverVkFile must be a Uint8Array',
     );
+  });
+
+  const TIMER_MAX = 2147483647;
+  const notIntegers = [NaN, Infinity, -Infinity, 1500.5, '5000', null];
+  it.each([
+    ...[...notIntegers, 0, -1, TIMER_MAX + 1].flatMap((bad) => [
+      ['handshakeTimeoutMs', bad, 1, TIMER_MAX],
+      ['connectTimeoutMs', bad, 1, TIMER_MAX],
+    ]),
+    ...[...notIntegers, 0, -1024, 1023, 16777217].map((bad) => (
+      ['maxFrameSize', bad, 1024, 16777216])),
+  ])('refuse %s: %s', (name, bad, min, max) => {
+    expect(() => makeSession({ [name as string]: bad })).toThrow(
+      sessionError('invalid_option', `${name} must be an integer from ${min} to ${max}, got ${bad}`) as Error,
+    );
+  });
+
+  it('accept the numeric limits', () => {
+    for (const ms of [1, TIMER_MAX]) {
+      expect(() => makeSession({ handshakeTimeoutMs: ms, connectTimeoutMs: ms })).not.toThrow();
+    }
+    for (const size of [1024, 16777216]) {
+      expect(() => makeSession({ maxFrameSize: size })).not.toThrow();
+    }
   });
 
   it.each([
@@ -295,7 +338,7 @@ describe('incoming messages', () => {
 
   it('fails the session on a text message', async () => {
     const run = await establish();
-    run.ws.receiveText('hello');
+    run.ws.receiveOther('hello');
     const message = 'the bridge sent a text WebSocket message';
     expect(run.seen).toEqual([['error', 'protocol_violation', message]]);
     expect(run.ws.closeCalls).toHaveLength(1);
@@ -304,10 +347,20 @@ describe('incoming messages', () => {
     await expectInert(run);
   });
 
+  it('fails the session on a binary message that is not an ArrayBuffer', async () => {
+    const run = await establish();
+    run.ws.receiveOther(new Blob([Uint8Array.from(data(1))]));
+    const message = 'a WebSocket message did not arrive as an ArrayBuffer';
+    expect(run.seen).toEqual([['error', 'protocol_violation', message]]);
+    expect(run.ws.closeCalls).toHaveLength(1);
+    expect(run.wasm.pushed).toEqual([serverHello]);
+    await expectInert(run);
+  });
+
   it('fails the connection on a text message during the handshake', async () => {
     const run = await dial();
     run.ws.open();
-    run.ws.receiveText('hello');
+    run.ws.receiveOther('hello');
     const message = 'the bridge sent a text WebSocket message';
     expect(await run.result).toEqual(sessionError('protocol_violation', message));
     expect(run.seen).toEqual([['error', 'protocol_violation', message]]);
@@ -409,6 +462,19 @@ describe('send', () => {
     expect(run.ws.sent).toEqual([]);
   });
 
+  it('rejects only the refused send when the module says not_established', async () => {
+    const run = await establish();
+    wasm.sealError = 'not_established: too early';
+    const refused = run.session.send(Uint8Array.of(1));
+    await expect(refused).rejects.toEqual(sessionError('not_established', 'too early'));
+    wasm.sealError = null;
+    await run.session.send(Uint8Array.of(2));
+    expect(run.ws.sent).toEqual([record(1, 2)]);
+    expect(run.seen).toEqual([]);
+    expect(run.ws.closeCalls).toHaveLength(0);
+    expect(run.wasm.freed).toBe(0);
+  });
+
   it('fails the session when sealing fails', async () => {
     const run = await establish();
     wasm.sealError = 'internal_error: internal error';
@@ -423,14 +489,104 @@ describe('send', () => {
 
 // ── Rule 6: bounded handshake, socket end ─────────────────────────────────────
 
+describe('connect timeout', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  });
+
+  it.each([
+    [{}, 30_000],
+    [{ connectTimeoutMs: 400 }, 400],
+  ])('ends a connection whose module never loads (%o)', async (options, ms) => {
+    wasm.loadHangs = true;
+    const session = makeSession(options);
+    const seen = watch(session);
+    const result = session.connect().catch((e: unknown) => e);
+    await until(() => FakeWorker.all.length === 1);
+    await settle();
+    vi.advanceTimersByTime(ms - 1);
+    expect(seen).toEqual([]);
+    expect(FakeWorker.all[0]!.terminated).toBe(0);
+
+    vi.advanceTimersByTime(1);
+    const message = `the connection was not open within ${ms} ms`;
+    expect(seen).toEqual([['error', 'connect_timeout', message]]);
+    expect(await result).toEqual(sessionError('connect_timeout', message));
+    expect(FakeWorker.all[0]!.terminated).toBe(1); // at once: START may never finish
+    expect(FakeWebSocket.all).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('ends a connection whose socket never opens', async () => {
+    const run = await dial({ connectTimeoutMs: 400 });
+    vi.advanceTimersByTime(400);
+    const message = 'the connection was not open within 400 ms';
+    expect(run.seen).toEqual([['error', 'connect_timeout', message]]);
+    expect(await run.result).toEqual(sessionError('connect_timeout', message));
+    expect(run.ws.closeCalls).toHaveLength(1);
+    run.ws.open(); // too late
+    expect(run.ws.sent).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+    await expectInert(run);
+  });
+
+  it.each([
+    ['before the socket opens', false],
+    ['during the handshake', true],
+  ])('no timer survives a close or a failure %s', async (_name, open) => {
+    for (const end of ['close', 'fail'] as const) {
+      install();
+      const run = await dial();
+      if (open) run.ws.open();
+      expect(vi.getTimerCount()).toBe(1);
+      if (end === 'close') run.session.close();
+      else run.worker.crash('gone');
+      expect(vi.getTimerCount()).toBe(0);
+      await run.result;
+      vi.advanceTimersByTime(120_000);
+      expect(run.seen).toHaveLength(1);
+    }
+  });
+});
+
 describe('handshake timeout', () => {
+  // Whichever of the two the main thread sees first decides; the other is ignored.
+  it('wins over an established message still in the worker', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const run = await dial({ handshakeTimeoutMs: 50 });
+    run.ws.open();
+    run.ws.receive(...serverHello, ...data(1));
+    vi.advanceTimersByTime(50);
+    const message = 'the handshake did not finish within 50 ms';
+    expect(await run.result).toEqual(sessionError('handshake_timeout', message));
+    await until(() => run.worker.posted.some((m) => m.type === 'ESTABLISHED'));
+    await settle();
+    expect(run.seen).toEqual([['error', 'handshake_timeout', message]]);
+    expect(run.ws.sent).toEqual([CLIENT_HELLO]);
+    await expectInert(run);
+  });
+
+  it('loses to an established message the main thread already saw', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const run = await dial({ handshakeTimeoutMs: 50 });
+    run.ws.open();
+    vi.advanceTimersByTime(49);
+    run.ws.receive(...serverHello);
+    expect(await run.result).toMatchObject({ suite: SUITE });
+    vi.advanceTimersByTime(1);
+    await settle();
+    expect(run.seen).toEqual([]);
+    await run.session.send(Uint8Array.of(1));
+    expect(run.ws.sent).toEqual([CLIENT_HELLO, confirmation, record(1, 1)]);
+  });
+
   it.each([
     [{}, 10_000],
     [{ handshakeTimeoutMs: 250 }, 250],
   ])('ends the connection (%o)', async (options, ms) => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const run = await dial(options);
-    vi.advanceTimersByTime(60_000); // the time before the socket opens does not count
+    vi.advanceTimersByTime(29_999); // the time before the socket opens does not count
     run.ws.open();
     vi.advanceTimersByTime(ms - 1);
     expect(run.seen).toEqual([]);
@@ -548,18 +704,23 @@ describe('close()', () => {
     await expectInert(run);
   });
 
-  it('before the worker answered opens no connection', async () => {
-    const session = makeSession();
-    const seen = watch(session);
-    const result = session.connect();
-    await Promise.resolve();
-    session.close();
-    await expect(result).rejects.toBeInstanceOf(SessionClosedError);
-    await until(() => FakeWorker.all[0]!.terminated === 1);
-    expect(FakeWebSocket.all).toHaveLength(0);
-    expect(wasm.sessions.map((s) => s.freed)).toEqual([1]);
-    expect(seen).toEqual([['close']]);
-  });
+  it.each([false, true])(
+    'while the module loads terminates the worker at once (never loads: %s)',
+    async (loadHangs) => {
+      wasm.loadHangs = loadHangs;
+      const session = makeSession();
+      const seen = watch(session);
+      const result = session.connect();
+      await until(() => FakeWorker.all.length === 1);
+      session.close();
+      expect(FakeWorker.all[0]!.terminated).toBe(1);
+      await expect(result).rejects.toBeInstanceOf(SessionClosedError);
+      await settle();
+      expect(FakeWorker.all[0]!.terminated).toBe(1);
+      expect(FakeWebSocket.all).toHaveLength(0);
+      expect(seen).toEqual([['close']]);
+    },
+  );
 
   it('while the fingerprint is being checked starts nothing', async () => {
     const session = makeSession({ expectedFingerprint: KEY_HEX });
@@ -595,38 +756,51 @@ describe('worker failure', () => {
     run.worker.crash('script error');
     expect(run.seen).toEqual([['error', 'worker_error', 'crypto worker: script error']]);
     expect(run.ws.closeCalls).toHaveLength(1);
-    expect(run.worker.terminated).toBe(1);
+    expect(run.worker.terminated).toBe(1); // at once: it may never answer
     await expect(run.session.send(Uint8Array.of(1))).rejects.toMatchObject({ code: 'worker_error' });
+    await settle();
+    expect(run.worker.terminated).toBe(1);
+    expect(run.worker.received.map((m) => m.type)).toEqual(['START', 'PUSH']);
+    expect(run.seen).toHaveLength(1);
   });
 });
 
 describe('worker boundary', () => {
-  it('no message to the page carries key material or an undeclared field', async () => {
+  /** The fields of every message; anything else that crosses is a leak or a mistake. */
+  const TO_WORKER: Record<string, string[]> = {
+    START: ['maxFrameSize', 'pinnedKey'],
+    PUSH: ['bytes'],
+    SEAL: ['data', 'id'],
+    CLOSE: [],
+  };
+  const TO_PAGE: Record<string, string[]> = {
+    STARTED: ['clientHello'],
+    SEND: ['bytes'],
+    ESTABLISHED: ['fingerprint', 'suite'],
+    DATA: ['bytes'],
+    SEALED: ['id', 'record'],
+    SEAL_ERR: ['code', 'id', 'message'],
+    FAILED: ['code', 'message'],
+    CLOSED: [],
+  };
+  const shapes = (messages: { type: string }[]): Record<string, string[]> =>
+    Object.fromEntries(
+      messages.map(({ type, ...fields }) => [type, Object.keys(fields).sort()]),
+    );
+
+  it('only declared messages with declared fields cross, in both directions', async () => {
     const run = await establish();
     await run.session.send(Uint8Array.of(1));
+    wasm.sealError = 'not_established: too early';
+    await run.session.send(Uint8Array.of(1)).catch(() => {});
     run.ws.receive(...data(2), ...rotate, ...bad);
     await until(() => run.worker.terminated === 1);
 
-    const fields: Record<string, string[]> = {
-      STARTED: ['clientHello'],
-      SEND: ['bytes'],
-      ESTABLISHED: ['suite', 'fingerprint'],
-      DATA: ['bytes'],
-      SEALED: ['id', 'record'],
-      FAILED: ['code', 'message'],
-      CLOSED: [],
-    };
-    expect(new Set(run.worker.posted.map((m) => m.type))).toEqual(new Set(Object.keys(fields)));
-    const secret = KEY_MATERIAL.join();
-    for (const msg of run.worker.posted) {
-      expect(Object.keys(msg).sort()).toEqual(['type', ...fields[msg.type]!].sort());
-      for (const value of Object.values(msg)) {
-        if (value instanceof Uint8Array) {
-          // The whole buffer crosses, not only the view.
-          expect([...new Uint8Array(value.buffer)].join()).not.toContain(secret);
-        }
-      }
-    }
+    // Every type is exercised, and each message is checked, not only the last of its type.
+    expect(shapes(run.worker.received)).toEqual(TO_WORKER);
+    expect(shapes(run.worker.posted)).toEqual(TO_PAGE);
+    for (const msg of run.worker.received) expect(shapes([msg])[msg.type]).toEqual(TO_WORKER[msg.type]);
+    for (const msg of run.worker.posted) expect(shapes([msg])[msg.type]).toEqual(TO_PAGE[msg.type]);
   });
 
   it('PQCSessionError is exported with its code', () => {

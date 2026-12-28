@@ -1,56 +1,76 @@
 /**
- * hook.test.ts — usePQCSession hands every session option to PQCSession and does not
- * report a failed connection as connected. React is mocked: it is an optional peer
- * dependency and is not installed here.
+ * hook.test.ts — usePQCSession hands every session option to PQCSession and reports the
+ * states its type declares. Reconnection is in hook-reconnect.test.ts.
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { usePQCSession } from '../src/hooks/usePQCSession.js';
-import { FakeWebSocket, KEY_FILE, KEY_HEX, install, settle, until, wasm } from './support/harness.js';
+import {
+  FakeWebSocket, FakeWorker, KEY_FILE, KEY_HEX, data, install, serverHello, settle, until, wasm,
+} from './support/harness.js';
+import { resetReact, statuses, updates } from './support/react.js';
 
 vi.mock('latticeshield-wasm', async () => (await import('./support/harness.js')).wasmModule);
+vi.mock('react', async () => (await import('./support/react.js')).react);
 
-const { states } = vi.hoisted(() => ({ states: [] as unknown[] }));
-vi.mock('react', () => ({
-  useState: (initial: unknown) => [initial, (value: unknown) => states.push(value)],
-  useRef: (current: unknown) => ({ current }),
-  useCallback: (fn: unknown) => fn,
-  useEffect: (fn: () => void) => fn(),
-}));
+const base = { bridgeUrl: 'wss://localhost:8446', serverVkFile: KEY_FILE };
 
 beforeEach(() => {
   install();
-  states.length = 0;
+  resetReact();
 });
 
 describe('usePQCSession', () => {
-  it('passes the session options through', async () => {
+  it('passes the session options through and reports a failure as error', async () => {
     usePQCSession({
-      bridgeUrl: 'wss://localhost:8446',
-      serverVkFile: KEY_FILE,
-      expectedFingerprint: KEY_HEX,
-      maxFrameSize: 2048,
-      handshakeTimeoutMs: 20,
+      ...base, expectedFingerprint: KEY_HEX, maxFrameSize: 2048, handshakeTimeoutMs: 20,
+      workerUrl: 'https://example.com/worker.js',
     });
     await until(() => FakeWebSocket.all.length === 1);
     expect([...wasm.sessions[0]!.pinnedKey]).toEqual([...KEY_FILE]);
     expect(wasm.sessions[0]!.maxFrameSize).toBe(2048);
+    expect(FakeWorker.all[0]!.url).toBe('https://example.com/worker.js');
 
     FakeWebSocket.all[0]!.open();
-    await until(() => states.includes('error'));
+    await until(() => statuses().includes('error'));
     await settle();
-    expect(states).toContainEqual(expect.objectContaining({ code: 'handshake_timeout' }));
-    expect(states).not.toContain('connected');
+    expect(updates).toContainEqual(expect.objectContaining({ code: 'handshake_timeout' }));
+    expect(statuses()).toEqual(['connecting', 'error']);
+  });
+
+  it('passes connectTimeoutMs through', async () => {
+    wasm.loadHangs = true;
+    usePQCSession({ ...base, connectTimeoutMs: 20 });
+    await until(() => statuses().includes('error'));
+    expect(updates).toContainEqual(expect.objectContaining({ code: 'connect_timeout' }));
   });
 
   it('checks expectedFingerprint', async () => {
-    usePQCSession({
-      bridgeUrl: 'wss://localhost:8446',
-      serverVkFile: KEY_FILE,
-      expectedFingerprint: '0'.repeat(96),
-    });
-    await until(() => states.includes('error'));
-    expect(states).toContainEqual(expect.objectContaining({ code: 'fingerprint_mismatch' }));
+    usePQCSession({ ...base, expectedFingerprint: '0'.repeat(96) });
+    await until(() => statuses().includes('error'));
+    expect(updates).toContainEqual(expect.objectContaining({ code: 'fingerprint_mismatch' }));
     expect(FakeWebSocket.all).toHaveLength(0);
+  });
+
+  it('reports an unusable option as an error with its code', () => {
+    usePQCSession({ ...base, maxFrameSize: 1 });
+    expect(statuses()).toEqual(['connecting', 'error']);
+    expect(updates).toContainEqual(expect.objectContaining({ code: 'invalid_option' }));
+  });
+
+  it('reports ready once connected, sends and receives', async () => {
+    const hook = usePQCSession(base);
+    await until(() => FakeWebSocket.all.length === 1);
+    const ws = FakeWebSocket.all[0]!;
+    ws.open();
+    expect(statuses()).toEqual(['connecting']);
+    ws.receive(...serverHello);
+    await until(() => statuses().length === 2);
+    expect(statuses()).toEqual(['connecting', 'ready']);
+    await hook.send(Uint8Array.of(1));
+    ws.receive(...data(7));
+    await settle();
+    expect(ws.sent.at(-1)).toEqual([0xee, 1, 1]);
+    expect(updates.at(-1)).toEqual(Uint8Array.of(7));
   });
 });
