@@ -893,6 +893,44 @@ fn keygen_refuses_when_only_one_file_of_the_pair_exists() {
     }
 }
 
+/// DER bytes of a one-block PEM file.
+fn pem_body(file: &[u8]) -> Vec<u8> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let text = std::str::from_utf8(file).unwrap();
+    let (mut der, mut bits, mut acc) = (Vec::new(), 0, 0u32);
+    for c in text
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .flat_map(str::bytes)
+    {
+        if c == b'=' {
+            break;
+        }
+        acc = (acc << 6) | ALPHABET.iter().position(|a| *a == c).unwrap() as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            der.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    der
+}
+
+/// The uncompressed P-256 public point that ends a generated PKCS#8 private key.
+/// Read by hand: loading the pair through rustls needs a process-wide
+/// CryptoProvider, which this crate has no dependency to install.
+fn p256_public_point(private: &[u8]) -> Vec<u8> {
+    let der = pem_body(private);
+    let point = der[der.len() - 65..].to_vec();
+    // BIT STRING, 66 bytes, no unused bits, then the uncompressed-point marker.
+    assert_eq!(
+        der[der.len() - 68..der.len() - 64],
+        [0x03, 0x42, 0x00, 0x04]
+    );
+    point
+}
+
 /// A dangling symlink or a directory at the path of either file is refused, with
 /// the directory given as absolute, with a trailing slash or relative.
 #[test]
@@ -963,12 +1001,17 @@ fn keygen_with_force_replaces_the_pair() {
         }
         let [a, b] = files.map(|f| dir.path().join(f));
         if target == "tls" {
-            let build = latticeshield_bridge::tls::build_acceptor;
-            build(&a, &b).unwrap();
+            let cert = pem_body(&std::fs::read(&a).unwrap());
+            let certifies = |private: &[u8]| {
+                let point = p256_public_point(private);
+                cert.windows(point.len()).any(|w| w == point)
+            };
+            assert!(
+                certifies(&std::fs::read(&b).unwrap()),
+                "the new pair does not match"
+            );
             // Control: the replaced private key does not match the new certificate.
-            let old = dir.path().join("old");
-            std::fs::write(&old, &before[1].1).unwrap();
-            assert!(build(&a, &old).is_err(), "a mismatched pair was accepted");
+            assert!(!certifies(&before[1].1), "a mismatched pair was accepted");
         } else {
             let sk = keyfile::load_signing_key(&a).unwrap();
             assert_eq!(
