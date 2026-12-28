@@ -335,6 +335,7 @@ pub async fn run(config: ValidConfig) -> anyhow::Result<()> {
 
                 let ctx = session::SessionContext {
                     handshake: Arc::clone(&tcp_handshake),
+                    listener: "tcp",
                     metrics_state: Arc::clone(&metrics_state),
                     rotate_tx: Arc::clone(&rotate_tx),
                 };
@@ -732,6 +733,7 @@ fn spawn_ws_listener(
             let ip_counter = Arc::clone(&ip_counter);
             let ctx = session::SessionContext {
                 handshake: Arc::clone(&handshake),
+                listener: "ws",
                 metrics_state: Arc::clone(&metrics_state),
                 rotate_tx: Arc::clone(&rotate_tx),
             };

@@ -137,6 +137,7 @@ fn ctx_for(
 ) -> SessionContext {
     SessionContext {
         handshake: Arc::new(crate::session::server_config(cfg, identity, client).unwrap()),
+        listener: "tcp",
         metrics_state: MetricsState::new(),
         rotate_tx: test_rotate_tx(),
     }

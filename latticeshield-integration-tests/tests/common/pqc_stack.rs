@@ -157,6 +157,7 @@ fn spawn_bridge_listener(listener: TcpListener, parts: BridgeParts) -> JoinHandl
 
             let ctx = SessionContext {
                 handshake: Arc::clone(&parts.handshake),
+                listener: "tcp",
                 metrics_state: Arc::clone(&parts.metrics),
                 rotate_tx: Arc::clone(&rotate_tx),
             };

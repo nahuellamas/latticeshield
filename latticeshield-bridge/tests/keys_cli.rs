@@ -156,19 +156,24 @@ fn bridge_with_key_that_cannot_serve_allowed_suites_fails_and_does_not_listen() 
 /// is below the ephemeral ranges (Linux 32768+, macOS 49152+): an ephemeral one can
 /// be taken by any other connection before the bridge under test binds it. The check
 /// connects instead of binding: a bridge another test starts at that moment could
-/// inherit the bound socket and keep the port.
+/// inherit the bound socket and keep the port. The process id staggers the start so
+/// test processes running at the same time do not walk the same ports.
 fn free_addr() -> std::net::SocketAddr {
     use std::sync::atomic::{AtomicU32, Ordering};
+    const FIRST_PORT: u32 = 20_000;
+    const PORT_COUNT: u32 = 12_000;
+    /// Ports between the starts of two processes with consecutive ids.
+    const PROCESS_STRIDE: u32 = 100;
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    let start = std::process::id() % 120 * 100;
-    for _ in 0..12_000 {
-        let port = 20_000 + (start + NEXT.fetch_add(1, Ordering::Relaxed)) % 12_000;
+    let start = std::process::id() % (PORT_COUNT / PROCESS_STRIDE) * PROCESS_STRIDE;
+    for _ in 0..PORT_COUNT {
+        let port = FIRST_PORT + (start + NEXT.fetch_add(1, Ordering::Relaxed)) % PORT_COUNT;
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port as u16));
         if std::net::TcpStream::connect(addr).is_err() {
             return addr;
         }
     }
-    panic!("no free port in 20000-31999");
+    panic!("no free port from {FIRST_PORT} on");
 }
 
 /// Kills the child on drop so a failing assertion never leaves a bridge running.
@@ -215,13 +220,18 @@ fn hold(addrs: &[std::net::SocketAddr]) -> Vec<std::net::TcpListener> {
 }
 
 /// Every listener and the control-plane task log a line when they start or
-/// fail to bind; none may appear for a refused configuration.
+/// fail to bind; none may appear for a refused configuration. The warnings of the
+/// configuration, which may name a listener, are not one of them.
 fn assert_nothing_started(out: &Output) {
     let all = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    let all: String = all
+        .split_inclusive('\n')
+        .filter(|l| !l.contains(" WARN latticeshield_bridge::config: "))
+        .collect();
     for marker in [
         "metricas",
         "escuchando",
@@ -735,6 +745,9 @@ fn config_error_exits_1_and_keeps_the_warnings_before_it() {
 
 const WS_AUTH_OFF_WARNING: &str = "websocket.require_client_auth=false: browser (WebSocket) clients are accepted without a client key; the other listeners are not affected";
 
+/// Instead of `AUTH_OFF_WARNING` when WebSocket requires the key `[auth]` does not.
+const TCP_AUTH_OFF_WARNING: &str = "auth.require_client_auth=false: native (TCP) clients are accepted without a client key; the WebSocket listener still requires one (websocket.require_client_auth=true)";
+
 /// An enabled `[websocket]` section on `addr` (last section of the TOML, so more
 /// settings can follow) and the root store that trusts its certificate.
 fn websocket_section(dir: &Path, addr: std::net::SocketAddr) -> (String, rustls::RootCertStore) {
@@ -760,13 +773,16 @@ fn key_pair(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     (dir.join("admin.sk"), dir.join("admin.vk"))
 }
 
-/// The WebSocket warning appears once and only when the switch is off on an
-/// enabled listener; with the listener disabled the switch has no effect.
+/// Each warning appears once and only when it is true: the WebSocket one when the
+/// switch is off on an enabled listener, the general one when no data listener
+/// requires a key and the TCP one when only WebSocket does. With the listener
+/// disabled the switch has no effect.
 #[test]
-fn websocket_auth_off_logs_exactly_one_startup_warning() {
+fn auth_warnings_match_what_each_listener_requires() {
     let keys = tempfile::tempdir().unwrap();
     let vk = key_pair(keys.path()).1.display().to_string();
     let on = format!("[auth]\nclient_vk_path = \"{vk}\"\n");
+    let on_explicit = format!("{on}require_client_auth = true\n");
     let off = "[auth]\nrequire_client_auth = false\n".to_string();
     let off_with_vk = format!("{off}client_vk_path = \"{vk}\"\n");
     let (yes, no) = (
@@ -774,14 +790,18 @@ fn websocket_auth_off_logs_exactly_one_startup_warning() {
         "require_client_auth = false\n",
     );
     // ([auth], WebSocket enabled, switch, expected warnings)
-    let cases: [(&str, bool, &str, &[&str]); 9] = [
+    let cases: [(&str, bool, &str, &[&str]); 13] = [
         (&on, true, "", &[]),
         (&on, true, yes, &[]),
         (&on, true, no, &[WS_AUTH_OFF_WARNING]),
         (&on, false, no, &[]),
+        (&on_explicit, true, "", &[]),
+        (&on_explicit, true, no, &[WS_AUTH_OFF_WARNING]),
         (&off, true, "", &[AUTH_OFF_WARNING]),
+        (&off_with_vk, true, "", &[AUTH_OFF_WARNING]),
         (&off, true, no, &[AUTH_OFF_WARNING, WS_AUTH_OFF_WARNING]),
-        (&off_with_vk, true, yes, &[AUTH_OFF_WARNING]),
+        (&off_with_vk, true, yes, &[TCP_AUTH_OFF_WARNING]),
+        (&off_with_vk, false, yes, &[AUTH_OFF_WARNING]),
         (&off, false, no, &[AUTH_OFF_WARNING]),
         // No accepted client key, but nothing to require it on.
         (&off, false, yes, &[AUTH_OFF_WARNING]),
@@ -799,11 +819,13 @@ fn websocket_auth_off_logs_exactly_one_startup_warning() {
         let out = output_once_listening(dir.path(), &extra, &[], also, &extra);
         assert_eq!(config_warnings(&out), expected, "{extra}");
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert_eq!(
-            stdout.matches("websocket.require_client_auth").count(),
-            usize::from(expected.contains(&WS_AUTH_OFF_WARNING)),
-            "{extra}: {stdout}"
-        );
+        for warning in [AUTH_OFF_WARNING, WS_AUTH_OFF_WARNING, TCP_AUTH_OFF_WARNING] {
+            assert_eq!(
+                stdout.matches(warning).count(),
+                usize::from(expected.contains(&warning)),
+                "{extra}: {stdout}"
+            );
+        }
     }
 }
 
@@ -822,31 +844,43 @@ fn websocket_auth_on_without_an_accepted_key_stops_startup() {
         ),
         (
             format!("client_vk_path = \"{}\"\n", missing.display()),
-            format!("Error: no se pudo cargar la VK del cliente desde {}: ", missing.display()),
+            format!(
+                "Error: no se pudo cargar la VK del cliente desde {}: No such file or directory (os error 2)\n\
+                 Hint: distribuye la VK del cliente en la ruta configurada en [auth].client_vk_path.\n",
+                missing.display()
+            ),
         ),
     ];
     for (vk_line, expected) in cases {
         let dir = tempfile::tempdir().unwrap();
         let ws_addr = free_addr();
         let (ws, _) = websocket_section(dir.path(), ws_addr);
-        let extra = format!(
-            "[auth]\nrequire_client_auth = false\n{vk_line}\n{ws}require_client_auth = true\n"
-        );
+        let rest = format!("[auth]\nrequire_client_auth = false\n{vk_line}\n{ws}");
+        // The WebSocket rule is the only cause: without it the same file starts, and
+        // never reads the key file.
+        for switch in ["", "require_client_auth = false\n"] {
+            let extra = format!("{rest}{switch}");
+            let control = tempfile::tempdir().unwrap();
+            output_once_listening(control.path(), &extra, &[], Some(ws_addr), &extra);
+        }
+        let extra = format!("{rest}require_client_auth = true\n");
         let (config, listen, metrics) = write_config(dir.path(), &extra);
         let _held = hold(&[listen, metrics, ws_addr]);
         let out = run_expect_exit(&config, &extra);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if vk_line.is_empty() {
-            assert_eq!(stderr, expected);
-        } else {
-            // The rest is the operating system's reason and the existing hint.
-            assert!(stderr.starts_with(&expected), "{stderr}");
-        }
+        assert_eq!(String::from_utf8_lossy(&out.stderr), expected);
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         assert_nothing_started(&out);
-        assert_eq!(config_warnings(&out), [AUTH_OFF_WARNING]);
+        assert_eq!(config_warnings(&out), [TCP_AUTH_OFF_WARNING]);
     }
 }
+
+use latticeshield_crypto::channel::FrameResult;
+use latticeshield_crypto::handshake_v2::{ClientConfig, ClientHandshake, HandshakeError};
+use latticeshield_crypto::transport::{self, TransportError};
+use latticeshield_crypto::wire::{ErrorReason, ServerHello};
+use rand_core::OsRng;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 trait Duplex: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Duplex for T {}
@@ -888,18 +922,139 @@ async fn connect(
     Box::new(latticeshield_bridge::ws::WsStream::new(ws))
 }
 
-/// The real bridge with the TCP, WebSocket and admin listeners on: checks on each
-/// one what the server hello asks for and what a client without and with the
-/// accepted key gets, and what the bridge logged and counted for them.
-async fn assert_listener_rules(auth: &str, switch: &str, tcp_requires: bool, ws_requires: bool) {
-    use latticeshield_crypto::channel::FrameResult;
-    use latticeshield_crypto::handshake_v2::{ClientConfig, ClientHandshake, HandshakeError};
-    use latticeshield_crypto::transport::{self, TransportError};
-    use latticeshield_crypto::wire::{ErrorReason, ServerHello};
-    use rand_core::OsRng;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+/// A client session: the established channel and its stream.
+struct ClientSession {
+    stream: Box<dyn Duplex>,
+    est: latticeshield_crypto::transport::Established,
+}
 
+impl ClientSession {
+    async fn open(
+        mut stream: Box<dyn Duplex>,
+        cfg: &ClientConfig,
+        label: &str,
+    ) -> Result<Self, TransportError> {
+        let mut rng = OsRng;
+        let handshake = transport::client_handshake(&mut stream, cfg, &mut rng, 65536);
+        let est = within(label, handshake).await?;
+        Ok(Self { stream, est })
+    }
+
+    async fn write(&mut self, data: &[u8], label: &str) {
+        let write = self.est.channel.write_frame(&mut self.stream, data);
+        within(label, write).await.unwrap();
+    }
+
+    async fn read(&mut self, label: &str) -> FrameResult {
+        within(label, self.est.channel.read_frame(&mut self.stream))
+            .await
+            .unwrap()
+    }
+
+    /// Sends data and requires the backend's echo of it.
+    async fn echo(&mut self, label: &str) {
+        let payload = vec![0x5A; 3000];
+        self.write(&payload, label).await;
+        let mut echoed = Vec::new();
+        while echoed.len() < payload.len() {
+            match self.read(label).await {
+                FrameResult::Data(d) => echoed.extend_from_slice(&d),
+                FrameResult::KeyRotate(_) => panic!("{label}: unexpected rotation"),
+            }
+        }
+        assert_eq!(echoed, payload, "{label}");
+    }
+}
+
+/// Closes the client's sending side and returns what the bridge still sent until
+/// it closed too, which it does after it logged and counted the session.
+async fn close(mut stream: Box<dyn Duplex>, label: &str) -> Vec<u8> {
+    let _ = within(label, stream.shutdown()).await;
+    drain(&mut stream, label).await
+}
+
+/// Everything the bridge sends until it closes the connection.
+async fn drain(stream: &mut Box<dyn Duplex>, label: &str) -> Vec<u8> {
+    let mut rest = Vec::new();
+    // A WebSocket peer that goes away without a closing frame is an error.
+    let _ = within(label, stream.read_to_end(&mut rest)).await;
+    rest
+}
+
+/// Runs the handshake up to the server hello, which must carry the listener's
+/// rule. Returns the client's authentication message: a client that holds a key
+/// makes one only when asked.
+async fn hello(
+    stream: &mut Box<dyn Duplex>,
+    keyed: &ClientConfig,
+    requires: bool,
+    label: &str,
+) -> Option<Vec<u8>> {
+    let (hello, m1) = ClientHandshake::start(keyed, &mut OsRng).unwrap();
+    within(label, stream.write_all(&m1)).await.unwrap();
+    within(label, stream.flush()).await.unwrap();
+    let m2 = within(label, transport::read_handshake_frame(stream))
+        .await
+        .unwrap();
+    assert_eq!(
+        ServerHello::decode(&m2).unwrap().client_auth_required,
+        requires,
+        "{label}"
+    );
+    let client_auth = hello.finish(&m2, &mut OsRng).unwrap().client_auth;
+    assert_eq!(client_auth.is_some(), requires, "{label}");
+    client_auth
+}
+
+/// A client without a key is refused for that reason and nothing is exchanged.
+async fn assert_keyless_refused(stream: Box<dyn Duplex>, cfg: &ClientConfig, label: &str) {
+    let mut stream = stream;
+    let mut rng = OsRng;
+    let handshake = transport::client_handshake(&mut stream, cfg, &mut rng, 65536);
+    let Err(TransportError::Handshake(e)) = within(label, handshake).await else {
+        panic!("{label}: expected a refusal");
+    };
+    assert!(
+        matches!(e, HandshakeError::ClientAuthUnavailable),
+        "{label}: {e:?}"
+    );
+    assert_eq!(e.error_reason(), Some(ErrorReason::ClientAuthRequired));
+    assert!(drain(&mut stream, label).await.is_empty(), "{label}");
+}
+
+/// A client whose key is not the accepted one gets only the error frame of a
+/// failed client authentication.
+async fn assert_other_key_refused(stream: Box<dyn Duplex>, cfg: &ClientConfig, label: &str) {
+    let mut stream = stream;
+    let m3 = hello(&mut stream, cfg, true, label).await.unwrap();
+    within(label, stream.write_all(&m3)).await.unwrap();
+    within(label, stream.flush()).await.unwrap();
+    let expected = HandshakeError::ClientAuthenticationFailed.error_frame();
+    assert_eq!(Some(drain(&mut stream, label).await), expected, "{label}");
+}
+
+/// The totals of connections and channel errors in the metrics page.
+async fn totals(metrics: std::net::SocketAddr) -> (u64, u64) {
+    let mut http = connect(metrics, None).await;
+    let request = b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    within("metrics", http.write_all(request)).await.unwrap();
+    let page = String::from_utf8(drain(&mut http, "metrics").await).unwrap();
+    let total = |name: &str| {
+        page.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
+            .map_or(0, |v| v.parse().unwrap())
+    };
+    (
+        total("latticeshield_connections_total"),
+        total("latticeshield_channel_errors_total"),
+    )
+}
+
+/// The real bridge with the TCP, WebSocket and admin listeners on: checks on each
+/// one what the server hello asks for and what a client gets without a key, with
+/// the accepted key and with another one, before and after an admin rotation, and
+/// what the bridge counted and logged for each listener.
+async fn assert_listener_rules(auth: &str, switch: &str, tcp_requires: bool, ws_requires: bool) {
     let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend_addr = backend.local_addr().unwrap();
     let relayed = std::sync::Arc::new(AtomicUsize::new(0));
@@ -916,12 +1071,13 @@ async fn assert_listener_rules(auth: &str, switch: &str, tcp_requires: bool, ws_
 
     let dir = tempfile::tempdir().unwrap();
     let (client_sk, client_vk) = key_pair(&dir.path().join("client"));
-    let (_, admin_vk) = key_pair(&dir.path().join("control-plane"));
+    let (other_sk, _) = key_pair(&dir.path().join("other"));
+    let (admin_sk, admin_vk) = key_pair(&dir.path().join("control-plane"));
     let (ws_addr, admin_addr) = (free_addr(), free_addr());
     let (ws, roots) = websocket_section(dir.path(), ws_addr);
     let extra = format!(
         "[auth]\n{auth}client_vk_path = \"{}\"\n\n[admin]\nenabled = true\nlisten_addr = \"{admin_addr}\"\n\
-         control_plane_vk_path = \"{}\"\n\n{ws}{switch}",
+         control_plane_vk_path = \"{}\"\nrate_limit_per_second = 1000\n\n{ws}{switch}",
         client_vk.display(),
         admin_vk.display()
     );
@@ -938,103 +1094,102 @@ async fn assert_listener_rules(auth: &str, switch: &str, tcp_requires: bool, ws_
     for addr in [listen, ws_addr, admin_addr] {
         wait_serving(addr);
     }
+    // Two connections on TCP and one on admin that are not a handshake; the one on
+    // WebSocket does not get past TLS.
+    within("startup connections", async {
+        while totals(metrics).await != (2, 3) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
 
-    let client_config = |with_key: bool| {
+    let client = |key: Option<&Path>| {
         let vk = keyfile::load_verifying_key(&dir.path().join("server.vk")).unwrap();
-        let key = with_key.then(|| keyfile::load_signing_key(&client_sk).unwrap());
+        let key = key.map(|path| keyfile::load_signing_key(path).unwrap());
         let suites = latticeshield_crypto::suite::DEFAULT_ALLOWED_SUITES.to_vec();
         ClientConfig::new(suites, vk, key).unwrap()
     };
-
-    let (mut accepted, mut authenticated, mut refused) = (0, 0, 0);
-    for (name, addr, wss, requires) in [
+    let keyless = client(None);
+    let accepted = client(Some(&client_sk));
+    let other = client(Some(&other_sk));
+    let control_plane = client(Some(&admin_sk));
+    let data_listeners = [
         ("tcp", listen, None, tcp_requires),
-        ("websocket", ws_addr, Some(&roots), ws_requires),
-        ("admin", admin_addr, None, true),
-    ] {
-        let label = format!("{name}: {extra}");
-        // The server hello carries the rule of its listener, and a client that
-        // holds a key sends it only when asked.
-        let keyed = client_config(true);
-        let mut stream = connect(addr, wss).await;
-        let (hello, m1) = ClientHandshake::start(&keyed, &mut OsRng).unwrap();
-        within(&label, stream.write_all(&m1)).await.unwrap();
-        within(&label, stream.flush()).await.unwrap();
-        let m2 = within(&label, transport::read_handshake_frame(&mut stream))
-            .await
-            .unwrap();
-        assert_eq!(
-            ServerHello::decode(&m2).unwrap().client_auth_required,
-            requires,
-            "{label}"
-        );
-        let finished = hello.finish(&m2, &mut OsRng).unwrap();
-        assert_eq!(finished.client_auth.is_some(), requires, "{label}");
-        drop(stream);
+        ("ws", ws_addr, Some(&roots), ws_requires),
+    ];
 
-        for with_key in [false, true] {
-            if name == "admin" && with_key {
-                continue; // the data client's key is not the control plane's
-            }
-            let label = format!("with_key={with_key} {label}");
-            let cfg = client_config(with_key);
+    for round in ["before the rotation", "after the rotation"] {
+        for (name, addr, wss, requires) in data_listeners {
+            let label = format!("{name} {round}: {extra}");
+            let before = totals(metrics).await;
+            let relayed_before = relayed.load(Ordering::SeqCst);
+
             let mut stream = connect(addr, wss).await;
-            let result = within(
-                &label,
-                transport::client_handshake(&mut stream, &cfg, &mut OsRng, 65536),
-            )
-            .await;
-            if requires && !with_key {
-                let Err(TransportError::Handshake(e)) = result else {
-                    panic!("{label}: expected a refusal, got {result:?}");
-                };
-                assert!(
-                    matches!(e, HandshakeError::ClientAuthUnavailable),
-                    "{label}: {e:?}"
-                );
-                assert_eq!(e.error_reason(), Some(ErrorReason::ClientAuthRequired));
-                // The bridge closes without sending anything else.
-                let mut rest = Vec::new();
-                let _ = within(&label, stream.read_to_end(&mut rest)).await;
-                assert!(rest.is_empty(), "{label}: {rest:?}");
-                refused += usize::from(name != "admin");
-                continue;
+            hello(&mut stream, &accepted, requires, &label).await;
+            assert!(close(stream, &label).await.is_empty(), "{label}");
+
+            // Any client is served where no key is required.
+            let mut served = vec![("accepted key", &accepted)];
+            if requires {
+                assert_keyless_refused(connect(addr, wss).await, &keyless, &label).await;
+                assert_other_key_refused(connect(addr, wss).await, &other, &label).await;
+            } else {
+                served.extend([("no key", &keyless), ("other key", &other)]);
             }
-            let mut est = result.unwrap_or_else(|e| panic!("{label}: {e}"));
-            let payload = vec![0x5A; 3000];
-            within(&label, est.channel.write_frame(&mut stream, &payload))
-                .await
-                .unwrap();
-            let mut echoed = Vec::new();
-            while echoed.len() < payload.len() {
-                match within(&label, est.channel.read_frame(&mut stream))
+            for (who, cfg) in &served {
+                let label = format!("{who}, {label}");
+                let mut session = ClientSession::open(connect(addr, wss).await, cfg, &label)
                     .await
-                    .unwrap()
-                {
-                    FrameResult::Data(d) => echoed.extend_from_slice(&d),
-                    FrameResult::KeyRotate(_) => panic!("{label}: no rotation configured"),
-                }
+                    .unwrap_or_else(|e| panic!("{label}: {e}"));
+                session.echo(&label).await;
+                assert!(close(session.stream, &label).await.is_empty(), "{label}");
             }
-            assert_eq!(echoed, payload, "{label}");
-            accepted += 1;
-            authenticated += usize::from(requires);
+            assert_eq!(
+                relayed.load(Ordering::SeqCst) - relayed_before,
+                served.len(),
+                "{label}"
+            );
+            // The hello check, which never finishes its handshake, and the three
+            // clients; the refused ones are errors too.
+            let errors = if requires { 3 } else { 1 };
+            assert_eq!(
+                totals(metrics).await,
+                (before.0 + 4, before.1 + errors),
+                "{label}"
+            );
+        }
+
+        // The control plane's listener takes neither no key nor the data client's.
+        let label = format!("admin {round}: {extra}");
+        assert_keyless_refused(connect(admin_addr, None).await, &keyless, &label).await;
+        assert_other_key_refused(connect(admin_addr, None).await, &accepted, &label).await;
+
+        if round == "before the rotation" {
+            let mut live = Vec::new();
+            for (name, addr, wss, _) in data_listeners {
+                let mut session = ClientSession::open(connect(addr, wss).await, &accepted, name)
+                    .await
+                    .unwrap();
+                session.echo(name).await;
+                live.push((name, session));
+            }
+            let mut admin =
+                ClientSession::open(connect(admin_addr, None).await, &control_plane, &label)
+                    .await
+                    .unwrap();
+            admin.write(br#"{"seq":1,"cmd":"Rotate"}"#, &label).await;
+            let FrameResult::Data(answer) = admin.read(&label).await else {
+                panic!("{label}: expected the answer to Rotate");
+            };
+            assert_eq!(answer, br#"{"type":"Rotated","count":2}"#, "{label}");
+            for (name, mut session) in live {
+                let rotated = session.read(name).await;
+                assert!(matches!(rotated, FrameResult::KeyRotate(_)), "{name}");
+                session.echo(name).await;
+                close(session.stream, name).await;
+            }
         }
     }
-    assert_eq!(relayed.load(Ordering::SeqCst), accepted, "{extra}");
-
-    // One connection of `wait_listening`, one of `wait_serving` on TCP, and on each
-    // data listener the hello check plus the two clients.
-    let mut http = connect(metrics, None).await;
-    let request = b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-    within("metrics", http.write_all(request)).await.unwrap();
-    let mut page = String::new();
-    within("metrics", http.read_to_string(&mut page))
-        .await
-        .unwrap();
-    assert!(
-        page.contains("\nlatticeshield_connections_total 8\n"),
-        "{page}"
-    );
 
     let mut child = bridge.0.take().unwrap();
     child.kill().unwrap();
@@ -1045,25 +1200,54 @@ async fn assert_listener_rules(auth: &str, switch: &str, tcp_requires: bool, ws_
             .count()
     };
     let fp = keyfile::fingerprint(&keyfile::load_verifying_key(&client_vk).unwrap());
-    let client_key = format!("client_key=SHA-384:{fp}");
-    assert_eq!(
-        lines(&["cliente autenticado", &client_key]),
-        authenticated,
-        "{log}"
-    );
-    assert_eq!(
-        lines(&["handshake PQC completado — canal cifrado activo"]),
-        accepted - authenticated,
-        "{log}"
-    );
-    assert_eq!(
-        lines(&["handshake PQC fallido: peer reported ClientAuthRequired"]),
-        refused,
-        "{log}"
-    );
+    let authenticated = format!(" suite=p384-mlkem1024 client_key=SHA-384:{fp} listener=");
+    // Two rounds, and the session that was live during the rotation.
+    for (name, _, _, requires) in data_listeners {
+        let field = format!(" listener={name}");
+        let count = |message: &str| lines(&[message, &field]);
+        let label = format!("{name}: {extra}\n{log}");
+        let expect = |on: usize, off: usize| if requires { on } else { off };
+        assert_eq!(
+            lines(&[
+                "handshake PQC completado — cliente autenticado, canal cifrado activo peer=",
+                &format!("{authenticated}{name}"),
+            ]),
+            expect(3, 0),
+            "{label}"
+        );
+        assert_eq!(
+            lines(&[
+                "handshake PQC completado — canal cifrado activo peer=",
+                &format!(" suite=p384-mlkem1024 listener={name}"),
+            ]),
+            expect(0, 7),
+            "{label}"
+        );
+        assert_eq!(
+            count("handshake PQC fallido: peer reported ClientAuthRequired peer="),
+            expect(2, 0),
+            "{label}"
+        );
+        assert_eq!(
+            count("handshake PQC fallido: handshake failed: client authentication failed peer="),
+            expect(2, 0),
+            "{label}"
+        );
+        // The hello checks, and on TCP the connection of `wait_listening`.
+        assert_eq!(
+            count("el peer cerro durante el handshake: "),
+            2 + usize::from(name == "tcp"),
+            "{label}"
+        );
+    }
     assert_eq!(
         lines(&["admin: handshake failed: peer reported ClientAuthRequired"]),
-        1,
+        2,
+        "{log}"
+    );
+    assert_eq!(
+        lines(&["admin: handshake failed: handshake failed: client authentication failed"]),
+        2,
         "{log}"
     );
 }
@@ -1090,6 +1274,50 @@ async fn websocket_auth_equal_to_the_global_setting_changes_nothing() {
     assert_listener_rules("", "require_client_auth = true\n", true, true).await;
     let off = "require_client_auth = false\n";
     assert_listener_rules(off, off, false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_global_auth_on_behaves_as_unset() {
+    let on = "require_client_auth = true\n";
+    assert_listener_rules(on, "", true, true).await;
+    assert_listener_rules(on, "require_client_auth = false\n", true, false).await;
+}
+
+/// A client that never speaks is dropped with a line that names its listener.
+#[tokio::test(flavor = "multi_thread")]
+async fn handshake_timeout_log_names_the_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_addr = free_addr();
+    let (ws, roots) = websocket_section(dir.path(), ws_addr);
+    let extra = format!("[auth]\nrequire_client_auth = false\n\n{ws}handshake_timeout_secs = 1\n");
+    let (config, listen, _) = write_config(dir.path(), &extra);
+    let toml = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        toml.replace("[server]\n", "[server]\nhandshake_timeout_secs = 1\n"),
+    )
+    .unwrap();
+    let mut bridge = spawn_bridge(&config);
+    wait_listening(&mut bridge, listen, "timeout");
+    wait_serving(ws_addr);
+    for (addr, wss) in [(listen, None), (ws_addr, Some(&roots))] {
+        let mut silent = connect(addr, wss).await;
+        assert!(drain(&mut silent, "silent client").await.is_empty());
+    }
+    let mut child = bridge.0.take().unwrap();
+    child.kill().unwrap();
+    let log = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    for name in ["tcp", "ws"] {
+        let field = format!(" listener={name}");
+        let found = log
+            .lines()
+            .filter(|l| {
+                l.contains("handshake timeout after 1s — closing connection peer=")
+                    && l.ends_with(&field)
+            })
+            .count();
+        assert_eq!(found, 1, "{name}: {log}");
+    }
 }
 
 // ── T4.3h: key generation never destroys an existing key ─────────────────────

@@ -441,7 +441,8 @@ pub struct ValidConfig {
     pub quic_listen_addr: SocketAddr,
     pub quic_cert_path: PathBuf, // only meaningful when quic_enabled = true
     pub quic_key_path: PathBuf,  // only meaningful when quic_enabled = true
-    /// true si se configuro [auth].client_vk_path — el bridge exigira autenticacion del cliente.
+    /// Sigue la regla de [auth].require_client_auth: el listener TCP exige autenticacion
+    /// del cliente. No decide para el listener WebSocket (`ws_client_auth_enabled`).
     pub client_auth_enabled: bool,
     /// Ruta a la VK del cliente (solo significativa cuando client_auth_enabled o
     /// ws_client_auth_enabled = true).
@@ -752,7 +753,16 @@ impl Config {
             );
         }
         let client_auth_enabled = require_client_auth && self.auth.client_vk_path.is_some();
-        if !client_auth_enabled {
+        if !client_auth_enabled
+            && self.websocket.enabled
+            && self.websocket.require_client_auth == Some(true)
+        {
+            tracing::warn!(
+                "auth.require_client_auth=false: native (TCP) clients are accepted without a \
+                 client key; the WebSocket listener still requires one \
+                 (websocket.require_client_auth=true)"
+            );
+        } else if !client_auth_enabled {
             tracing::warn!(
                 "client_auth_enabled=false: mutual authentication is disabled; \
                  any client can connect without a verifying key"

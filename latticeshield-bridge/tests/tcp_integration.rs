@@ -151,6 +151,7 @@ async fn spawn_capped_listener(
             let ip_counter_for_task = Arc::clone(&ip_counter);
             let ctx = SessionContext {
                 handshake: Arc::clone(&handshake),
+                listener: "tcp",
                 metrics_state: MetricsState::new(),
                 rotate_tx: Arc::clone(&rotate_tx),
             };
