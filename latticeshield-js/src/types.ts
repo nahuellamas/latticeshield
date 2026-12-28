@@ -18,6 +18,13 @@ export interface PQCSessionOptions {
   workerUrl?: string;
 }
 
+/** Algorithm and fingerprint of an `LSK2` verifying-key file, computed from its bytes. */
+export interface VerifyingKeyInfo {
+  algorithm: 'ML-DSA-65' | 'ML-DSA-87';
+  /** `SHA-384:<96 lowercase hex>` over the whole file, header included */
+  fingerprint: string;
+}
+
 // ── Worker message protocol (main thread → Worker) ────────────────────────────
 
 export type WorkerInMessage =

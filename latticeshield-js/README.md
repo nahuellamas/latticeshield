@@ -101,6 +101,45 @@ does not start with `wss://`.
 | `connect` | `() => void` | Manually trigger connect |
 | `disconnect` | `() => void` | Close and disable auto-reconnect |
 
+### `fetchVK(baseUrl, token, expectedFingerprint?)`
+
+Downloads the bridge's verifying key with a one-time token (`GET /vk/:token`)
+and returns the `LSK2` verifying-key file as a `Uint8Array`: a 6-byte header
+followed by the ML-DSA-65 (1952 bytes) or ML-DSA-87 (2592 bytes) key. The SDK
+never calls it on its own.
+
+```ts
+import { fetchVK, verifyingKeyInfo } from '@latticeshield/js';
+
+const file = await fetchVK(
+  'https://bridge.example.com:8440',
+  token,
+  'SHA-384:<96 hex digits from the operator>',
+);
+const { algorithm, fingerprint } = await verifyingKeyInfo(file);
+```
+
+`expectedFingerprint` is the check that protects you against a wrong or hostile
+server: the fingerprint inside the response comes from that same server, so it
+only detects corruption. The expected value must come from the operator through
+another channel, for example the output of `latticeshield vk-info`. It is 96 hex
+digits; the `SHA-384:` prefix is optional and upper or lower case is accepted.
+
+The promise rejects, without returning any bytes, when the token is unknown
+(404), expired or already used (410), when the key file is malformed, when the
+response's `algorithm` or `fingerprint` disagrees with the file, or when the
+file does not match `expectedFingerprint`.
+
+> `PQCSession` does not accept the `LSK2` file yet: `serverVkBytes` is still the
+> raw 1952-byte ML-DSA-65 key.
+
+### `verifyingKeyInfo(file)`
+
+Checks an `LSK2` verifying-key file and resolves to `{ algorithm, fingerprint }`,
+both computed from the bytes: `algorithm` is `'ML-DSA-65'` or `'ML-DSA-87'`, and
+`fingerprint` is `SHA-384:` plus 96 lowercase hex digits over the whole file, as
+printed by `latticeshield vk-info`. Rejects if the file is malformed.
+
 ---
 
 ## Building the WASM module

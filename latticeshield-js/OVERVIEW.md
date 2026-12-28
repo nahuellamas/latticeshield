@@ -16,6 +16,10 @@ if the connection drops.
 - Automatically reconnects if the server restarts or the network drops — with exponential backoff
 - Provides a React hook (`usePQCSession`) for state-driven UI integration
 - Rejects any connection that tries to use plain WebSocket (no `wss://`, no tunnel)
+- Downloads the bridge's verifying-key file (`LSK2` format) with a one-time token when you ask
+  for it (`fetchVK`). Pass `expectedFingerprint` to be protected against a wrong or hostile
+  server; that fingerprint must come from the operator through another channel, for example the
+  output of `latticeshield vk-info`
 
 ## How It Fits Together
 
