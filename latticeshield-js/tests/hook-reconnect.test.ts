@@ -58,6 +58,19 @@ describe('automatic reconnection', () => {
     expect(statuses()).toEqual(['connecting', 'ready', 'closed', 'connecting', 'ready']);
   });
 
+  it('follows every drop, after the same second, when maxReconnectAttempts is 1', async () => {
+    mount({ maxReconnectAttempts: 1 });
+    for (const n of [1, 2, 3]) {
+      (await accept(n)).drop(1006);
+      await until(() => statuses().at(-1) === 'closed');
+      vi.advanceTimersByTime(999);
+      await settle();
+      expect(FakeWorker.all).toHaveLength(n);
+      vi.advanceTimersByTime(1);
+    }
+    await accept(4);
+  });
+
   it('is off when maxReconnectAttempts is 0', async () => {
     mount({ maxReconnectAttempts: 0 });
     (await accept(1)).drop(1006);

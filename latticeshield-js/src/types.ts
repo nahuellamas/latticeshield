@@ -79,27 +79,13 @@ export type WorkerOutMessage =
   | { type: 'FAILED'; code: PQCSessionErrorCode; message: string }
   | { type: 'CLOSED' };
 
-// ── Protocol v1 wire format constants (not used by PQCSession) ────────────────
-
-/** DATA frame tag byte */
-export const FRAME_DATA = 0x01 as const;
-/** KEY_ROTATE frame tag byte */
-export const FRAME_KEY_ROTATE = 0x02 as const;
-/** Size of a signed ServerHello from the bridge (bytes) */
-export const SERVER_HELLO_SIGNED_LEN = 4557 as const;
-/** Size of a ClientResponse sent to the bridge (bytes) */
-export const CLIENT_RESPONSE_LEN = 1120 as const;
-/** Size of a KEY_ROTATE frame (bytes): tag(1) + nonce(12) + enc_nonce(32) + tag(16) */
-export const KEY_ROTATE_FRAME_LEN = 61 as const;
-/** Size of a pre-shared ML-DSA-65 verifying key (bytes) */
-export const VERIFYING_KEY_LEN = 1952 as const;
-
 // ── Error classes ─────────────────────────────────────────────────────────────
 
 /** Why a session failed. The README says what to do about each one. */
 export type PQCSessionErrorCode =
   // Raised by this package
   | 'invalid_option'
+  | 'insecure_context'
   | 'fingerprint_mismatch'
   | 'pinned_key_mismatch'
   | 'connect_timeout'

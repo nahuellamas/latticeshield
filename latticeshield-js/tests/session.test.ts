@@ -5,17 +5,10 @@
  * worker-queue.test.ts.
  */
 
+import { runInNewContext } from 'node:vm';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { PQCSession } from '../src/session.js';
 import { PQCSessionError, SessionClosedError } from '../src/types.js';
-import {
-  SERVER_HELLO_SIGNED_LEN,
-  CLIENT_RESPONSE_LEN,
-  VERIFYING_KEY_LEN,
-  FRAME_DATA,
-  FRAME_KEY_ROTATE,
-  KEY_ROTATE_FRAME_LEN,
-} from '../src/types.js';
 import {
   CLIENT_HELLO, FakeWebSocket, FakeWorker, KEY_FILE, KEY_HEX, SUITE,
   answer, bad, confirmation, data, dial, establish, install, makeSession, record, rotate,
@@ -61,7 +54,7 @@ async function expectInert(run: Run): Promise<void> {
 // ── wss:// enforcement (EC-14) ────────────────────────────────────────────────
 
 describe('PQCSession constructor — wss:// enforcement (EC-14)', () => {
-  const vk = new Uint8Array(VERIFYING_KEY_LEN);
+  const vk = new Uint8Array(1952);
 
   it('throws immediately for ws:// URL', () => {
     expect(() => new PQCSession({ bridgeUrl: 'ws://localhost:8446', serverVkFile: vk }))
@@ -90,39 +83,10 @@ describe('PQCSession constructor — wss:// enforcement (EC-14)', () => {
   });
 });
 
-// ── Wire format constants ─────────────────────────────────────────────────────
-
-describe('Wire format constants (spec alignment)', () => {
-  it('SERVER_HELLO_SIGNED_LEN = 4557', () => {
-    expect(SERVER_HELLO_SIGNED_LEN).toBe(4557);
-  });
-
-  it('CLIENT_RESPONSE_LEN = 1120', () => {
-    expect(CLIENT_RESPONSE_LEN).toBe(1120);
-  });
-
-  it('VERIFYING_KEY_LEN = 1952', () => {
-    expect(VERIFYING_KEY_LEN).toBe(1952);
-  });
-
-  it('FRAME_DATA = 0x01', () => {
-    expect(FRAME_DATA).toBe(0x01);
-  });
-
-  it('FRAME_KEY_ROTATE = 0x02', () => {
-    expect(FRAME_KEY_ROTATE).toBe(0x02);
-  });
-
-  it('KEY_ROTATE_FRAME_LEN = 61', () => {
-    // tag(1) + nonce(12) + enc_rotation_nonce(32) + tag(16) = 61
-    expect(KEY_ROTATE_FRAME_LEN).toBe(61);
-  });
-});
-
 // ── Event emitter ─────────────────────────────────────────────────────────────
 
 describe('PQCSession event emitter', () => {
-  const vk = new Uint8Array(VERIFYING_KEY_LEN);
+  const vk = new Uint8Array(1952);
 
   it('on/off: registers and removes listener', () => {
     const session = new PQCSession({ bridgeUrl: 'wss://localhost:8446', serverVkFile: vk });
@@ -175,7 +139,15 @@ const NOT_BYTES: [string, unknown][] = [
   ['a plain array', [1, 2]],
   ['an ArrayBuffer', new ArrayBuffer(3)],
   ['a Uint16Array', Uint16Array.of(1, 258)],
+  ['an object that calls itself a Uint8Array', { [Symbol.toStringTag]: 'Uint8Array' }],
+  ...[
+    'new Uint16Array([1, 258])', 'new ArrayBuffer(3)', 'new DataView(new ArrayBuffer(3))', '[1, 2]',
+  ].map((code): [string, unknown] => [`${code} from another realm`, runInNewContext(code)]),
 ];
+
+/** The same bytes in a `Uint8Array` of another realm, as an iframe would hand over. */
+const inAnotherRealm = (bytes: Uint8Array): Uint8Array =>
+  runInNewContext('Uint8Array.from(bytes)', { bytes: [...bytes] }) as Uint8Array;
 
 // ── Rule 1: options ───────────────────────────────────────────────────────────
 
@@ -205,6 +177,19 @@ describe('options', () => {
     const start = FakeWorker.all[0]!.received[0] as { type: string; pinnedKey: Uint8Array };
     expect(start.type).toBe('START');
     expect([...start.pinnedKey]).toEqual([...KEY_FILE]);
+  });
+
+  it('takes a key file created in another realm and posts a copy of this one', async () => {
+    const callerFile = inAnotherRealm(KEY_FILE);
+    expect(callerFile).not.toBeInstanceOf(Uint8Array);
+    const post = vi.spyOn(FakeWorker.prototype, 'postMessage');
+    const { wasm: session } = await dial({ serverVkFile: callerFile });
+
+    const [start] = post.mock.calls[0]! as [{ type: string; pinnedKey: Uint8Array }];
+    post.mockRestore();
+    expect(start.type).toBe('START');
+    expect(start.pinnedKey).toBeInstanceOf(Uint8Array);
+    expect([...session.pinnedKey]).toEqual([...KEY_FILE]);
   });
 
   it('hands maxFrameSize to the wasm session', async () => {
@@ -242,6 +227,29 @@ describe('options', () => {
       expect(seen).toEqual([['error', 'invalid_pinned_key', message]]);
       expect(FakeWebSocket.all).toHaveLength(0);
       expect(FakeWorker.all).toHaveLength(0);
+    },
+  );
+
+  it.each([{}, { expectedFingerprint: KEY_HEX }, { serverVkFile: new Uint8Array(1952) }])(
+    'reports a page without Web Crypto as such before starting anything (%#)',
+    async (options) => {
+      vi.stubGlobal('crypto', {}); // a page outside a secure context has no crypto.subtle
+      try {
+        const session = makeSession(options);
+        const seen = watch(session);
+        const failure = await session.connect().catch((e: unknown) => e);
+        await settle();
+        const message =
+          'Web Crypto (crypto.subtle) is not available: ' +
+          'the page must be a secure context, served over HTTPS or from localhost';
+        expect(failure).toBeInstanceOf(PQCSessionError);
+        expect(failure).toEqual(sessionError('insecure_context', message));
+        expect(seen).toEqual([['error', 'insecure_context', message]]);
+        expect(FakeWebSocket.all).toHaveLength(0);
+        expect(FakeWorker.all).toHaveLength(0);
+      } finally {
+        vi.unstubAllGlobals();
+      }
     },
   );
 
@@ -485,6 +493,21 @@ describe('send', () => {
     expect([...view]).toEqual([1, 2, 3, 4, 5]);
     expect(memory.byteLength).toBe(before.length);
     expect(all).toEqual(before);
+  });
+
+  it('takes a Uint8Array created in another realm and posts a copy of this one', async () => {
+    const run = await establish();
+    const foreign = inAnotherRealm(Uint8Array.of(1, 2, 3));
+    expect(foreign).not.toBeInstanceOf(Uint8Array);
+    const post = vi.spyOn(run.worker, 'postMessage');
+    await run.session.send(foreign);
+
+    const [seal] = post.mock.calls[0]! as [{ type: string; data: Uint8Array }];
+    expect(seal.type).toBe('SEAL');
+    expect(seal.data).toBeInstanceOf(Uint8Array);
+    expect(run.wasm.sealed).toEqual([[1, 2, 3]]);
+    expect(run.ws.sent).toEqual([record(1, 1, 2, 3)]);
+    expect([...foreign]).toEqual([1, 2, 3]);
   });
 
   it.each(NOT_BYTES)('refuses %s without posting it, and goes on', async (_kind, value) => {
@@ -874,19 +897,5 @@ describe('worker boundary', () => {
     const e = new PQCSessionError('handshake_timeout', 'late');
     expect(e).toBeInstanceOf(Error);
     expect([e.name, e.code, e.message]).toEqual(['PQCSessionError', 'handshake_timeout', 'late']);
-  });
-});
-
-// ── Rule 8: no protocol v1 in the session path ────────────────────────────────
-
-describe('protocol v1', () => {
-  it('is neither imported nor called by the session path', async () => {
-    const { readFileSync } = await import('node:fs');
-    for (const file of ['session.ts', 'worker/crypto.worker.ts', 'hooks/usePQCSession.ts']) {
-      const source = readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8');
-      expect(source).not.toMatch(/framing|SERVER_HELLO_SIGNED_LEN|wasm_generate/);
-    }
-    await establish();
-    expect(wasm.v1Calls).toBe(0);
   });
 });

@@ -22,7 +22,7 @@ import type {
   WorkerOutMessage,
 } from './types.js';
 import { PQCSessionError, SessionClosedError } from './types.js';
-import { isFingerprint, normalizeFingerprint, verifyingKeyInfo } from './vk.js';
+import { isFingerprint, isUint8Array, normalizeFingerprint, verifyingKeyInfo } from './vk.js';
 
 /** The default of the bridge's `[server].max_frame_size`. */
 const DEFAULT_MAX_FRAME_SIZE = 65536;
@@ -109,7 +109,7 @@ export class PQCSession {
         `latticeshield-js requires wss:// — got: ${options.bridgeUrl}`,
       );
     }
-    if (!(options.serverVkFile instanceof Uint8Array)) {
+    if (!isUint8Array(options.serverVkFile)) {
       throw new PQCSessionError('invalid_option', 'serverVkFile must be a Uint8Array');
     }
     if (options.expectedFingerprint !== undefined && !isFingerprint(options.expectedFingerprint)) {
@@ -191,7 +191,7 @@ export class PQCSession {
       throw new PQCSessionError('not_established', 'the session is not established yet');
     }
     // Untyped callers: the copy below would turn a string or a number into other bytes.
-    if (!(data instanceof Uint8Array)) {
+    if (!isUint8Array(data)) {
       throw new PQCSessionError('invalid_option', 'send() takes a Uint8Array');
     }
 
@@ -302,7 +302,9 @@ export class PQCSession {
     try {
       conn.fingerprint = (await verifyingKeyInfo(this.serverVkFile)).fingerprint;
     } catch (e) {
-      this.fail(conn, new PQCSessionError('invalid_pinned_key', messageOf(e)));
+      this.fail(conn, e instanceof PQCSessionError
+        ? e // no Web Crypto: not a defect of the key
+        : new PQCSessionError('invalid_pinned_key', messageOf(e)));
       return;
     }
     if (

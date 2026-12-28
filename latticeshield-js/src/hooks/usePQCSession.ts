@@ -18,10 +18,17 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { PQCSession } from '../session.js';
 import type { PQCSessionError, PQCSessionStatus, PQCSessionOptions } from '../types.js';
 
+/** Between the drop of an established session and the automatic reconnect. */
+const RECONNECT_DELAY_MS = 1000;
+
 export interface UsePQCSessionOptions extends PQCSessionOptions {
   /** Automatically connect on mount (default: true) */
   autoConnect?: boolean;
-  /** Maximum reconnect attempts before giving up (default: 3) */
+  /**
+   * 0 disables the automatic reconnect. Any positive value (default: 3) allows one
+   * reconnect, after a fixed delay of one second, each time an established session drops;
+   * a reconnect that fails is not retried. How large the value is makes no difference.
+   */
   maxReconnectAttempts?: number;
 }
 
@@ -51,7 +58,6 @@ export function usePQCSession(options: UsePQCSessionOptions): UsePQCSessionResul
   const [error, setError] = useState<PQCSessionError | null>(null);
 
   const sessionRef = useRef<PQCSession | null>(null);
-  const reconnectAttempts = useRef(0);
   const isMounted = useRef(true);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -100,12 +106,8 @@ export function usePQCSession(options: UsePQCSessionOptions): UsePQCSessionResul
       if (sessionRef.current !== session) return;
       setStatus('closed');
 
-      // Attempt reconnect with exponential backoff
-      if (reconnectAttempts.current < maxReconnectAttempts) {
-        const delay = Math.min(1000 * 2 ** reconnectAttempts.current, 30_000);
-        reconnectAttempts.current += 1;
-
-        reconnectTimerRef.current = setTimeout(doConnect, delay);
+      if (maxReconnectAttempts > 0) {
+        reconnectTimerRef.current = setTimeout(doConnect, RECONNECT_DELAY_MS);
       }
     });
 
@@ -120,7 +122,6 @@ export function usePQCSession(options: UsePQCSessionOptions): UsePQCSessionResul
     session.connect().then(() => {
       if (sessionRef.current !== session) return;
       setStatus('ready');
-      reconnectAttempts.current = 0;
     }).catch(() => {
       // Reported by the 'error' event, or closed on purpose.
     });
@@ -152,7 +153,6 @@ export function usePQCSession(options: UsePQCSessionOptions): UsePQCSessionResul
   // Mount/unmount lifecycle
   useEffect(() => {
     isMounted.current = true;
-    reconnectAttempts.current = 0;
 
     if (autoConnect) {
       doConnect();

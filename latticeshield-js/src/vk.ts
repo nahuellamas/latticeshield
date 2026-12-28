@@ -7,6 +7,7 @@
  */
 
 import type { VerifyingKeyInfo } from './types.js';
+import { PQCSessionError } from './types.js';
 
 // ── LSK2 key file layout (match latticeshield-crypto/src/keyfile.rs) ──────────
 // magic "LSK2" (4 B) | kind u8 | algorithm id u8 | verifying key
@@ -40,15 +41,43 @@ export const normalizeFingerprint = (fingerprint: string): string =>
 export const isFingerprint = (fingerprint: unknown): boolean =>
   typeof fingerprint === 'string' && /^(?:sha-384:)?[0-9a-f]{96}$/i.test(fingerprint);
 
+/** Reads the type name from the internal slot of a typed array; undefined for anything else. */
+const typedArrayName = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype),
+  Symbol.toStringTag,
+)!.get!;
+
+/**
+ * Whether `value` is a `Uint8Array` (a `Buffer` is one), also when an iframe or another
+ * VM context created it: `instanceof` is false for those.
+ */
+export const isUint8Array = (value: unknown): value is Uint8Array =>
+  typedArrayName.call(value) === 'Uint8Array';
+
+/** Browsers offer `crypto.subtle` only to pages in a secure context. */
+function webCrypto(): SubtleCrypto {
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle === undefined) {
+    throw new PQCSessionError(
+      'insecure_context',
+      'Web Crypto (crypto.subtle) is not available: ' +
+        'the page must be a secure context, served over HTTPS or from localhost',
+    );
+  }
+  return subtle;
+}
+
 /**
  * Checks an `LSK2` verifying-key file and returns its algorithm and fingerprint,
  * both computed from the bytes. The fingerprint is `SHA-384:<96 lowercase hex>`
  * over the whole file, the same value `latticeshield vk-info` prints.
  *
- * Rejects when the bytes are not a well-formed verifying-key file.
+ * Rejects when the bytes are not a well-formed verifying-key file, and with a
+ * `PQCSessionError` of code `insecure_context` when Web Crypto is not available.
  */
 export async function verifyingKeyInfo(file: Uint8Array): Promise<VerifyingKeyInfo> {
-  if (!(file instanceof Uint8Array)) {
+  const subtle = webCrypto();
+  if (!isUint8Array(file)) {
     throw new Error('verifying key file: must be a Uint8Array');
   }
   if (file.length < HEADER_LEN) {
@@ -78,7 +107,7 @@ export async function verifyingKeyInfo(file: Uint8Array): Promise<VerifyingKeyIn
   }
 
   // Cast: crypto.subtle expects an ArrayBuffer-backed view
-  const digest = await crypto.subtle.digest('SHA-384', file as Uint8Array<ArrayBuffer>);
+  const digest = await subtle.digest('SHA-384', file as Uint8Array<ArrayBuffer>);
   return {
     algorithm: algorithm.name,
     fingerprint: FINGERPRINT_PREFIX + toHex(new Uint8Array(digest)),
@@ -104,6 +133,8 @@ export async function verifyingKeyInfo(file: Uint8Array): Promise<VerifyingKeyIn
  *                             accepted.
  * @returns                    The `LSK2` verifying-key file (6-byte header + key),
  *                             the `serverVkFile` option of PQCSession.
+ * @throws                     `PQCSessionError` of code `insecure_context`, before the
+ *                             request, when Web Crypto is not available.
  */
 export async function fetchVK(
   baseUrl: string,
@@ -118,6 +149,7 @@ export async function fetchVK(
       'fetchVK: expectedFingerprint must be 96 hex digits with an optional SHA-384: prefix',
     );
   }
+  webCrypto(); // before the request, which uses up the token
 
   const url = `${baseUrl.replace(/\/$/, '')}/vk/${encodeURIComponent(token)}`;
   const response = await fetch(url);
