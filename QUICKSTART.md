@@ -55,8 +55,10 @@ backend_addr = "127.0.0.1:8080"
 signing_key_path = "./keys/server.sk"
 
 [auth]
-require_client_auth = false  # set to true once you have a client VK
+require_client_auth = false  # local testing only: any client is accepted
 ```
+
+> **For real use, require client authentication**: on the frontend server run `latticeshield keygen client ./keys` and copy only `client.vk` to the backend server. Set `[auth].client_vk_path` to that file here, set `[client].client_sk_path = "./keys/client.sk"` in `client.toml` (Step 7), and remove `require_client_auth = false`. The client key must use the same algorithm as the server key.
 
 ---
 
@@ -132,7 +134,7 @@ Traffic flows: `curl → latticeshield-client (plain TCP) → PQC tunnel → lat
 
 ## Next steps
 
-- **Enable mutual client auth** — see [README.md](README.md#auth) for `[auth]` config
+- **Enable mutual client auth** — follow the note in [Step 3](#step-3--configure-the-bridge); [README.md](README.md#auth) describes the `[auth]` settings
 - **Add TLS for HTTPS clients** — add a `[tls]` section to the bridge config
 - **Enable WebSocket support** — add a `[websocket]` section for browser clients
 - **Run as a system service** — see `contrib/systemd/` (Linux) or `contrib/launchd/` (macOS)

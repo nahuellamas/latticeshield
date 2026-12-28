@@ -157,6 +157,8 @@ This creates two files: `server.sk` (private, mode 0600) and `server.vk` (public
 
 > **Upgrading from 0.4.0 or earlier**: key files from those versions are refused. Generate new key pairs (server, client and admin) and give every client the new `server.vk`. A new ML-DSA-65 key works only with `allowed_suites = ["x25519-mlkem768"]` on the bridge and `suites = ["x25519-mlkem768"]` on the client.
 
+The server, client and admin keys must all use the same algorithm: generate them with the same `--algorithm` value.
+
 ### 3. Write a config
 
 ```sh
@@ -169,9 +171,11 @@ backend_addr     = "127.0.0.1:8080"  # your app is already here
 signing_key_path = "./keys/server.sk"
 
 [auth]
-require_client_auth = false          # accept any client for now
+require_client_auth = false          # local testing only: any client is accepted
 EOF
 ```
+
+> **For real use, require client authentication**: generate a client key pair (`latticeshield keygen client <dir>`), set `[auth].client_vk_path` to its `client.vk` on the bridge and `[client].client_sk_path` to its `client.sk` on the client, and remove `require_client_auth = false`.
 
 `backend_addr` is wherever your app is listening right now. The bridge decrypts client traffic and forwards raw bytes to your app — no code changes, no new dependencies on the backend side.
 
@@ -197,7 +201,7 @@ COPY keys/server.vk /etc/latticeshield/server.vk
 
 Every client needs `server.vk` before it can connect. Ship it out-of-band — SSH, config management, Docker image, whatever fits your deployment. Never fetch it over the same connection it protects; that would defeat the authentication entirely. A client that has the wrong VK (or no VK) will reject the handshake.
 
-> **Mutual client authentication** is required by default: without `[auth].client_vk_path` the bridge refuses to start unless `require_client_auth = false` is set, as in the config above. Then it accepts any client and logs a `WARN` at startup. For production deployments with mutual auth enabled see **[QUICKSTART.md](QUICKSTART.md)**.
+> **Mutual client authentication** is required by default: without `[auth].client_vk_path` the bridge refuses to start unless `require_client_auth = false` is set (local testing only), as in the config above. Then it accepts any client. For real use, follow the note in [step 3](#3-write-a-config); the settings are described in [`[auth]`](#auth).
 
 ---
 
@@ -210,7 +214,7 @@ Every client needs `server.vk` before it can connect. Ship it out-of-band — SS
 | QUIC (UDP) | `0.0.0.0:8441` | `[quic]` | `quic.enabled = true` |
 | WebSocket (WSS) | `0.0.0.0:8446` | `[websocket]` | `websocket.enabled = true` |
 | Prometheus metrics | `0.0.0.0:8444` | `[metrics]` | Always on (plain HTTP) |
-| Admin PQC | `0.0.0.0:8445` | `[admin]` | `admin.enabled = true` |
+| Admin PQC | `127.0.0.1:8445` | `[admin]` | `admin.enabled = true` |
 
 All ports must be distinct. The bridge validates for collisions at startup and refuses to start if any two listeners share a port.
 
@@ -310,7 +314,7 @@ The verifying key (`server.vk`) is loaded automatically from next to `signing_ke
 | `client_vk_path` | — | when `require_client_auth = true` | Path to the client's verifying key (`client.vk`, v2 key file). The bridge requires every client to prove its identity during the PQC handshake |
 | `require_client_auth` | `true` | — | When `true` and `client_vk_path` is missing, the bridge refuses to start. Set it to `false` to accept clients without authentication (`client_vk_path` is then ignored) |
 
-Omitting the `[auth]` section keeps `require_client_auth = true`, so the bridge refuses to start until `client_vk_path` is set or authentication is turned off. With authentication off, a `WARN` is emitted at startup to remind operators that client identity is not being verified.
+Omitting the `[auth]` section keeps `require_client_auth = true`, so the bridge refuses to start until `client_vk_path` is set or authentication is turned off. With authentication off, the bridge accepts any client and does not verify its identity.
 
 ### [tls]
 
@@ -321,7 +325,7 @@ Omitting the `[auth]` section keeps `require_client_auth = true`, so the bridge 
 | `cert_path` | `"./keys/tls.crt"` | when enabled | PEM certificate |
 | `key_path` | `"./keys/tls.key"` | when enabled | PEM private key |
 
-Generate a self-signed cert for development: `latticeshield-bridge tls-keygen ./keys`
+Generate a self-signed cert for development: `latticeshield keygen tls ./keys`
 
 ### [quic]
 
@@ -426,6 +430,7 @@ latticeshield-bridge keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65]
 # → <dir>/server.vk  (permissions 0644)
 
 # Generate self-signed TLS certificate (development)
+# Needs a bridge built with `--features tls-keygen`; `latticeshield keygen tls <dir>` always works
 latticeshield-bridge tls-keygen <dir>
 # → <dir>/tls.crt
 # → <dir>/tls.key
@@ -464,7 +469,7 @@ latticeshield-client --config ./latticeshield-client.toml
 
 Accepts local TCP connections and forwards them to the bridge using the full PQC handshake — for server-to-server scenarios where you can't modify the originating service.
 
-`[client].suites` lists the suites offered to the bridge (default `["p384-mlkem1024"]`; it must share a suite with the bridge's `[crypto].allowed_suites`), and `[client].client_sk_path` points to `client.sk` (with `client.vk` next to it) when the bridge requires client authentication. A pinned `server.vk` that cannot match any listed suite stops the client at startup.
+`[client].suites` lists the suites offered to the bridge (default `["p384-mlkem1024"]`; it must share a suite with the bridge's `[crypto].allowed_suites`), and `[client].client_sk_path` points to `client.sk` (with `client.vk` next to it) when the bridge requires client authentication. A pinned `server.vk` that cannot match any listed suite stops the client at startup. The client key and the admin key must use the same algorithm as the server key; a mismatch is refused.
 
 **Auto-reconnect** (opt-in): when the bridge drops a session, the client silently reconnects with exponential backoff. Every reconnect performs a fresh full PQC handshake — no session resumption, no key reuse.
 

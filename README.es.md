@@ -157,6 +157,8 @@ Esto crea dos archivos: `server.sk` (clave privada, permisos 0600) y `server.vk`
 
 > **Si actualizás desde 0.4.0 o anterior**: los archivos de clave de esas versiones se rechazan. Generá pares de claves nuevos (servidor, cliente y admin) y dale a cada cliente el `server.vk` nuevo. Una clave ML-DSA-65 nueva funciona solo con `allowed_suites = ["x25519-mlkem768"]` en el bridge y `suites = ["x25519-mlkem768"]` en el cliente.
 
+Las claves de servidor, cliente y admin tienen que usar todas el mismo algoritmo: generalas con el mismo valor de `--algorithm`.
+
 ### 3. Escribir la configuración
 
 ```sh
@@ -169,9 +171,11 @@ backend_addr     = "127.0.0.1:8080"  # tu app ya está escuchando acá
 signing_key_path = "./keys/server.sk"
 
 [auth]
-require_client_auth = false          # por ahora acepta cualquier cliente
+require_client_auth = false          # solo para pruebas locales: acepta cualquier cliente
 EOF
 ```
+
+> **Para uso real, exigí autenticación de clientes**: generá un par de claves de cliente (`latticeshield keygen client <dir>`), apuntá `[auth].client_vk_path` a su `client.vk` en el bridge y `[client].client_sk_path` a su `client.sk` en el cliente, y sacá `require_client_auth = false`.
 
 `backend_addr` es donde tu app ya está escuchando. El bridge descifra el tráfico del cliente y reenvía bytes crudos a tu app — sin cambios de código ni dependencias nuevas del lado del backend.
 
@@ -197,7 +201,7 @@ COPY keys/server.vk /etc/latticeshield/server.vk
 
 Cada cliente necesita `server.vk` antes de conectarse. Distribuila fuera de banda — SSH, gestión de configuración, imagen Docker, lo que encaje con tu deployment. Nunca la descargues en tiempo de conexión por el mismo canal que protege; eso anularía la autenticación. Un cliente con la VK incorrecta (o sin VK) rechazará el handshake.
 
-> **La autenticación mutua de clientes** es obligatoria por defecto: sin `[auth].client_vk_path` el bridge no arranca salvo que pongas `require_client_auth = false`, como en la configuración de arriba. Así acepta cualquier cliente y registra un `WARN` al arrancar. Para deployments en producción con autenticación mutua habilitada consultá **[QUICKSTART.md](QUICKSTART.md)**.
+> **La autenticación mutua de clientes** es obligatoria por defecto: sin `[auth].client_vk_path` el bridge no arranca salvo que pongas `require_client_auth = false` (solo para pruebas locales), como en la configuración de arriba. Así acepta cualquier cliente. Para uso real, seguí la nota del [paso 3](#3-escribir-la-configuración); las opciones están descriptas en [`[auth]`](#auth).
 
 ---
 
@@ -210,7 +214,7 @@ Cada cliente necesita `server.vk` antes de conectarse. Distribuila fuera de band
 | QUIC (UDP) | `0.0.0.0:8441` | `[quic]` | `quic.enabled = true` |
 | WebSocket (WSS) | `0.0.0.0:8446` | `[websocket]` | `websocket.enabled = true` |
 | Métricas Prometheus | `0.0.0.0:8444` | `[metrics]` | Siempre activo (HTTP plano) |
-| Admin PQC | `0.0.0.0:8445` | `[admin]` | `admin.enabled = true` |
+| Admin PQC | `127.0.0.1:8445` | `[admin]` | `admin.enabled = true` |
 
 Todos los puertos deben ser distintos. El bridge valida colisiones al iniciar y rechaza arrancar si dos listeners comparten un puerto.
 
@@ -310,7 +314,7 @@ La clave pública (`server.vk`) se carga automáticamente desde al lado de `sign
 | `client_vk_path` | — | cuando `require_client_auth = true` | Ruta a la clave pública del cliente (`client.vk`, archivo de clave v2). El bridge exige que cada cliente pruebe su identidad durante el handshake PQC |
 | `require_client_auth` | `true` | — | Si es `true` y falta `client_vk_path`, el bridge no arranca. Ponelo en `false` para aceptar clientes sin autenticación (en ese caso `client_vk_path` se ignora) |
 
-Omitir la sección `[auth]` deja `require_client_auth = true`, así que el bridge no arranca hasta que configures `client_vk_path` o desactives la autenticación. Con la autenticación desactivada, el bridge emite un `WARN` al arrancar para recordar a los operadores que la identidad del cliente no está siendo verificada.
+Omitir la sección `[auth]` deja `require_client_auth = true`, así que el bridge no arranca hasta que configures `client_vk_path` o desactives la autenticación. Con la autenticación desactivada, el bridge acepta cualquier cliente y no verifica su identidad.
 
 ### [tls]
 
@@ -321,7 +325,7 @@ Omitir la sección `[auth]` deja `require_client_auth = true`, así que el bridg
 | `cert_path` | `"./keys/tls.crt"` | cuando enabled | Certificado PEM |
 | `key_path` | `"./keys/tls.key"` | cuando enabled | Clave privada PEM |
 
-Generá un certificado autofirmado para desarrollo: `latticeshield-bridge tls-keygen ./keys`
+Generá un certificado autofirmado para desarrollo: `latticeshield keygen tls ./keys`
 
 ### [quic]
 
@@ -426,6 +430,7 @@ latticeshield-bridge keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65]
 # → <dir>/server.vk  (permisos 0644)
 
 # Generar certificado TLS autofirmado (para desarrollo)
+# Necesita un bridge compilado con `--features tls-keygen`; `latticeshield keygen tls <dir>` funciona siempre
 latticeshield-bridge tls-keygen <dir>
 # → <dir>/tls.crt
 # → <dir>/tls.key
@@ -464,7 +469,7 @@ latticeshield-client --config ./latticeshield-client.toml
 
 Acepta conexiones TCP locales y las reenvía al bridge usando el handshake PQC completo — para escenarios server-to-server donde no podés modificar el servicio originador.
 
-`[client].suites` lista las suites que se ofrecen al bridge (por defecto `["p384-mlkem1024"]`; tiene que compartir una suite con `[crypto].allowed_suites` del bridge), y `[client].client_sk_path` apunta a `client.sk` (con `client.vk` al lado) cuando el bridge exige autenticación del cliente. Si el `server.vk` fijado no corresponde a ninguna suite de la lista, el cliente no arranca.
+`[client].suites` lista las suites que se ofrecen al bridge (por defecto `["p384-mlkem1024"]`; tiene que compartir una suite con `[crypto].allowed_suites` del bridge), y `[client].client_sk_path` apunta a `client.sk` (con `client.vk` al lado) cuando el bridge exige autenticación del cliente. Si el `server.vk` fijado no corresponde a ninguna suite de la lista, el cliente no arranca. La clave de cliente y la clave admin tienen que usar el mismo algoritmo que la clave del servidor; si no coinciden, se rechazan.
 
 **Reconexión automática** (opt-in): cuando el bridge cierra una sesión, el cliente reconecta silenciosamente con backoff exponencial. Cada reconexión realiza un handshake PQC completo y fresco — sin reutilización de sesión ni de claves.
 
@@ -725,6 +730,18 @@ cd latticeshield-js && npm test           # 112 tests en TypeScript
 | `latticeshield-wasm` | 5 (1 unit + 4 integración) | Paridad de wire format WASM↔Rust |
 | `latticeshield-integration-tests` | 10 (2 gRPC + 2 HTTP + 1 matrix + 5 TCP raw) | Clasificación de reconexión por protocolo, invariante de claves efímeras PQC |
 | `latticeshield-js` | 112 | Ciclo de vida de PQCSession, copia de VK, cierre inesperado, framing, layout de nonce |
+
+---
+
+## Benchmarks
+
+Microbenchmarks en memoria (sin I/O de red — todos los bytes pasan por `Vec<u8>` / `Cursor`):
+
+```sh
+cargo bench -p latticeshield-crypto
+```
+
+Los benchmarks miden el handshake del protocolo v2 por suite y el sellado y la apertura de registros. Acá no se publican tiempos.
 
 ---
 
