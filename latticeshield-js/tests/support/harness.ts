@@ -116,12 +116,6 @@ export const wasm = {
   /** The bridge key the module says it pinned. */
   fingerprint: KEY_HEX,
   failure: { code: 'protocol_violation', message: 'replayed record' },
-  v1Calls: 0,
-};
-
-const v1 = (): never => {
-  wasm.v1Calls += 1;
-  throw new Error('protocol v1 called');
 };
 
 export const wasmModule = {
@@ -137,10 +131,6 @@ export const wasmModule = {
       return { session, client_hello: Uint8Array.from(CLIENT_HELLO) };
     },
   },
-  wasm_generate_client_response: v1,
-  wasm_generate_keypair: v1,
-  wasm_sign: v1,
-  wasm_verify: v1,
 };
 
 // ── Fake WebSocket ────────────────────────────────────────────────────────────
@@ -266,7 +256,6 @@ export function install(): void {
     loadHangs: false,
     fingerprint: KEY_HEX,
     failure: { code: 'protocol_violation', message: 'replayed record' },
-    v1Calls: 0,
   });
   FakeWebSocket.all = [];
   FakeWorker.all = [];

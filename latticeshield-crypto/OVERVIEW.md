@@ -45,7 +45,6 @@ These modules make up protocol v2, the handshake and record layer the bridge, th
 
 - The crate can be built without tokio and without file access (features `transport` and `keyfile-io`), has a synchronous record API, an END record that closes one direction, and a started client handshake (`ClientHandshake`) no longer borrows its configuration: it shares it, without copying the client signing key.
 - Protocol v1 is gone from the crate: the v1 handshake (`handshake`), the v1 signing module (`signing`) with its v1 key adapter, and the v1 record layer path (`EncryptedChannel::new`, `rotate_key`) were removed. Their tests were deleted, or replaced by v2 tests that pin the same property (known answers, the FIPS 203 key check, record tampering and replay). The benchmarks now measure the v2 handshake of each suite and the v2 record layer.
-- Two reference files used by the browser SDK tests, `tests/vectors/traffic_keys.json` and `tests/vectors/interop_transcript.json`, describe the old protocol and stay until the SDK moves to v2.
 
 ---
 *Last updated: 2026-12-28 — pqc-hardening-v2 (T4.3g1)*

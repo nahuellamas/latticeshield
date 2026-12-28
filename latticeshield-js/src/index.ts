@@ -20,15 +20,5 @@ export type {
 } from './types.js';
 export { PQCSessionError, SessionClosedError } from './types.js';
 
-// ── Wire format constants ─────────────────────────────────────────────────────
-export {
-  FRAME_DATA,
-  FRAME_KEY_ROTATE,
-  SERVER_HELLO_SIGNED_LEN,
-  CLIENT_RESPONSE_LEN,
-  KEY_ROTATE_FRAME_LEN,
-  VERIFYING_KEY_LEN,
-} from './types.js';
-
 // ── VK bootstrap utility (explicit opt-in, never called autonomously, EC-1) ───
 export { fetchVK, verifyingKeyInfo } from './vk.js';

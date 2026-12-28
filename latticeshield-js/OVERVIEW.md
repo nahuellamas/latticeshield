@@ -16,7 +16,8 @@ connects when the component mounts and reconnects when an established connection
 - Lets the React hook reconnect by itself when an established connection drops, and only then:
   never after a failure
 - Tells you which suite was negotiated and the fingerprint of the bridge key when it connects
-- Fails with a stable error code when something is wrong, and gives up when the connection does
+- Fails with a stable error code when something is wrong (`insecure_context` when the page is
+  not served over HTTPS or from `localhost`), and gives up when the connection does
   not open in time (30 seconds by default) or the handshake does not finish (10 seconds)
 - Checks that the key the bridge was verified against is the one your application supplied
 - Provides a React hook (`usePQCSession`) for state-driven UI integration
@@ -56,5 +57,6 @@ and the React integration layer.
 - Failures are `PQCSessionError` objects with a stable `code`, and end the session
 - The `keyrotate` event is gone: rotation is handled inside the worker
 - Data that arrived just before the bridge closed the connection is delivered before `close`
+- The wire format constants are no longer exported: the format is the WebAssembly module's concern
 - The React hook reports `ready` and `closed`, as documented, and no longer reconnects because of
   the application's own `connect` or `disconnect`

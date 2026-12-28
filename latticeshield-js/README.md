@@ -31,7 +31,8 @@ crypto code.
   users in the application behind the bridge. With the setting on, `connect()` fails
   with `client_key_required`.
 - **The page must be a secure context** (HTTPS, or `localhost`): the SDK checks the
-  pinned key file with Web Crypto, which browsers offer only there.
+  pinned key file with Web Crypto, which browsers offer only there. Elsewhere `connect()`
+  fails with `insecure_context`.
 
 ---
 
@@ -72,7 +73,7 @@ function App() {
     bridgeUrl: 'wss://bridge.example.com:8446',
     serverVkFile: MY_PINNED_VK_FILE,
     autoConnect: true,           // connect on mount (default)
-    maxReconnectAttempts: 3,     // default; 0 turns automatic reconnection off
+    maxReconnectAttempts: 3,     // default; 0 disables the automatic reconnect
   });
 
   return (
@@ -101,7 +102,7 @@ does not start with `wss://`.
 |---|---|
 | `new PQCSession(options)` | Constructs a session — does not connect yet |
 | `connect(): Promise<PQCConnectionInfo>` | Opens the WebSocket and performs the PQC handshake. Resolves to `{ suite, fingerprint }`; rejects if it fails |
-| `send(data: Uint8Array): Promise<void>` | Encrypts and sends data. Overlapping calls are sent in call order. Anything but a `Uint8Array` (a `Buffer` is one) is refused with `invalid_option`, and the session goes on |
+| `send(data: Uint8Array): Promise<void>` | Encrypts and sends data. Overlapping calls are sent in call order. Anything but a `Uint8Array` (a `Buffer` is one, and so is a `Uint8Array` created in an iframe) is refused with `invalid_option`, and the session goes on |
 | `recv(): Promise<Uint8Array>` | Awaits the next decrypted message (sequential reads); rejects if the session ends |
 | `close(): void` | Closes the WebSocket, releases the keys and terminates the Worker |
 | `on(event, handler)` | Subscribe: `'message'`, `'error'`, `'close'` |
@@ -160,9 +161,10 @@ people. Operations cut short by a close reject with `SessionClosedError` (code
 | Code | What to do |
 |---|---|
 | `invalid_option` | Correct the option, or the argument of `send()`, that the message names |
+| `insecure_context` | Web Crypto is not available: serve the page over HTTPS or from `localhost` |
 | `fingerprint_mismatch` | Do not connect. The pinned key file is not the one you expected: get the right file or fingerprint from the operator |
 | `pinned_key_mismatch` | Do not connect. The WebAssembly module checked the bridge against another key than the one you supplied: check where the module and the worker come from |
-| `invalid_pinned_key` | Pass the whole `LSK2` verifying-key file (`server.vk`), not a raw key or a signing key, and serve the page from a secure context |
+| `invalid_pinned_key` | Pass the whole `LSK2` verifying-key file (`server.vk`), not a raw key or a signing key |
 | `invalid_max_frame_size` | The WebAssembly module refused `maxFrameSize`: check that the module and this package are compatible versions |
 | `wasm_unavailable` | Provide the `latticeshield-wasm` module and check that your bundler and CSP allow it |
 | `worker_error` | Check `workerUrl`, the `worker-src` directive and the browser console |
@@ -185,7 +187,12 @@ diagnose, not as proof of what the bridge said.
 
 ### `usePQCSession`
 
-Takes every `PQCSessionOptions` field plus `autoConnect` and `maxReconnectAttempts`.
+Takes every `PQCSessionOptions` field plus:
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `autoConnect` | `boolean` | `true` | Connect on mount |
+| `maxReconnectAttempts` | `number` | `3` | 0 disables the automatic reconnect. Any positive value allows one reconnect each time an established session drops; how large it is makes no difference |
 
 | Field returned | Type | Description |
 |---|---|---|
@@ -197,7 +204,7 @@ Takes every `PQCSessionOptions` field plus `autoConnect` and `maxReconnectAttemp
 | `disconnect` | `() => void` | Close, and cancel a pending automatic reconnect |
 
 **When the hook reconnects.** It opens a new session by itself in one case only: the
-socket of an established session closed. It does so one second later, unless
+socket of an established session closed. It does so once, one second later, unless
 `maxReconnectAttempts` is 0. It never reconnects after a failure, whatever its code,
 and that includes a failure of the reconnection itself: `status` is then `'error'` and
 your application decides whether to call `connect()`. An authentication or pinning
@@ -238,7 +245,8 @@ The promise rejects, without returning any bytes, when the token is unknown
 (404), expired or already used (410), when the response is larger than 16384
 bytes (the largest valid one is 5349), when the key file is malformed, when the
 response's `algorithm` or `fingerprint` disagrees with the file, or when the
-file does not match `expectedFingerprint`.
+file does not match `expectedFingerprint`. Without Web Crypto it rejects with a
+`PQCSessionError` of code `insecure_context` before the request is sent.
 
 The file is what `PQCSession` takes as `serverVkFile`.
 
@@ -248,7 +256,8 @@ Checks an `LSK2` verifying-key file and resolves to `{ algorithm, fingerprint }`
 both computed from the bytes: `algorithm` is `'ML-DSA-65'` or `'ML-DSA-87'`, and
 `fingerprint` is `SHA-384:` plus 96 lowercase hex digits over the whole file, as
 printed by `latticeshield vk-info`. Rejects if the argument is not a `Uint8Array`
-or the file is malformed.
+or the file is malformed, and with a `PQCSessionError` of code `insecure_context` when Web
+Crypto is not available.
 
 ---
 
@@ -415,22 +424,6 @@ to `PQCSession`, which then refuses any other key before it opens a connection.
 
 Plain `ws://` is rejected at construction time. Sending the PQC handshake over
 an unencrypted WebSocket would expose the session setup to a network observer.
-
----
-
-## Wire format constants
-
-These describe protocol v1. They are still exported, but `PQCSession` does not use
-them:
-
-| Constant | Value | Description |
-|---|---|---|
-| `FRAME_DATA` | `0x01` | DATA frame tag byte |
-| `FRAME_KEY_ROTATE` | `0x02` | KEY_ROTATE frame tag byte |
-| `SERVER_HELLO_SIGNED_LEN` | `4557` | Signed ServerHello size (bytes) |
-| `CLIENT_RESPONSE_LEN` | `1120` | ClientResponse size (bytes) |
-| `KEY_ROTATE_FRAME_LEN` | `61` | KEY_ROTATE frame size (bytes) |
-| `VERIFYING_KEY_LEN` | `1952` | ML-DSA-65 verifying key size (bytes) |
 
 ---
 
