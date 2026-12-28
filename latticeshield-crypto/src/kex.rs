@@ -19,8 +19,31 @@ use rand_core::CryptoRngCore;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::handshake::ForwardRng;
 use crate::suite::SuiteId;
+
+/// Lets ml-kem and x25519-dalek (rand_core 0.10) draw randomness from the caller's
+/// rand_core 0.6 CSPRNG. It only forwards bytes and adds no state: every byte comes
+/// straight from the wrapped RNG, in the order requested.
+struct ForwardRng<'a, R: CryptoRngCore + ?Sized>(&'a mut R);
+
+impl<R: CryptoRngCore + ?Sized> rand_core_10::TryRng for ForwardRng<'_, R> {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(self.0.next_u32())
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(self.0.next_u64())
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        self.0.fill_bytes(dst);
+        Ok(())
+    }
+}
+
+impl<R: CryptoRngCore + ?Sized> rand_core_10::TryCryptoRng for ForwardRng<'_, R> {}
 
 /// Peer input rejected by the key exchange. Messages never carry input bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]

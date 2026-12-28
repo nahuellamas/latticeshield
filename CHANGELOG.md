@@ -83,6 +83,12 @@ All notable changes to LatticeShield will be documented in this file.
   verifying keys on the bridge. Until the browser SDK moves to protocol v2,
   its VK download helper does not read the new VK-share response.
 
+### Removed
+
+- The protocol v1 modules of `latticeshield-crypto` are gone: `handshake`,
+  `signing` (with the `v1_signing_key` / `v1_verifying_key` adapter) and the v1
+  record layer path (`EncryptedChannel::new`, `rotate_key`, `traffic_keys`).
+
 ### Fixed
 
 - `install.sh` checks authentication only for the host verification uses
