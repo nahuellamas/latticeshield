@@ -166,6 +166,17 @@ describe('PQCSession event emitter', () => {
   });
 });
 
+/** What untyped JavaScript may pass where the signatures ask for a Uint8Array. */
+const NOT_BYTES: [string, unknown][] = [
+  ['a string', 'hello'],
+  ['a number', 5],
+  ['undefined', undefined],
+  ['null', null],
+  ['a plain array', [1, 2]],
+  ['an ArrayBuffer', new ArrayBuffer(3)],
+  ['a Uint16Array', Uint16Array.of(1, 258)],
+];
+
 // ── Rule 1: options ───────────────────────────────────────────────────────────
 
 describe('options', () => {
@@ -181,6 +192,19 @@ describe('options', () => {
     expect(wasm.sessions[0]!.maxFrameSize).toBe(65536);
     expect(FakeWebSocket.all[0]!.url).toBe('wss://localhost:8446');
     expect(FakeWebSocket.all[0]!.binaryType).toBe('arraybuffer');
+  });
+
+  it('keeps the pinned key when the caller overwrites the Buffer it came in', async () => {
+    // slice() of a Buffer is a view on the same memory, not a copy.
+    const callerFile = Buffer.from(KEY_FILE);
+    const session = makeSession({ serverVkFile: callerFile });
+    callerFile.fill(0);
+    session.connect().catch(() => {});
+    await until(() => FakeWebSocket.all.length === 1);
+
+    const start = FakeWorker.all[0]!.received[0] as { type: string; pinnedKey: Uint8Array };
+    expect(start.type).toBe('START');
+    expect([...start.pinnedKey]).toEqual([...KEY_FILE]);
   });
 
   it('hands maxFrameSize to the wasm session', async () => {
@@ -242,9 +266,14 @@ describe('options', () => {
     expect(() => makeSession({ bridgeUrl: undefined as never })).toThrow(
       sessionError('invalid_option', 'latticeshield-js requires wss:// — got: undefined') as Error,
     );
-    expect(() => makeSession({ serverVkFile: undefined as never })).toThrow(
-      'serverVkFile must be a Uint8Array',
+  });
+
+  it.each(NOT_BYTES)('refuses %s as serverVkFile', (_kind, value) => {
+    expect(() => makeSession({ serverVkFile: value as never })).toThrow(
+      sessionError('invalid_option', 'serverVkFile must be a Uint8Array') as Error,
     );
+    expect(FakeWorker.all).toHaveLength(0);
+    expect(FakeWebSocket.all).toHaveLength(0);
   });
 
   const TIMER_MAX = 2147483647;
@@ -433,6 +462,44 @@ describe('send', () => {
     expect(run.wasm.sealed).toEqual([[1, 2]]);
     expect(run.ws.sent).toEqual([record(1, 1, 2)]);
     expect([...buffer]).toEqual([9, 1, 2, 9]);
+  });
+
+  it.each([
+    ['a plain Uint8Array', () => Uint8Array.of(1, 2, 3, 4, 5)],
+    ['a Uint8Array.subarray', () => Uint8Array.of(9, 1, 2, 3, 4, 5, 9, 9).subarray(1, 6)],
+    ['a Buffer on a larger ArrayBuffer', () =>
+      Buffer.from(Uint8Array.of(9, 1, 2, 3, 4, 5, 9, 9).buffer, 1, 5)],
+    ['a small pooled Buffer', () => Buffer.from([1, 2, 3, 4, 5])],
+  ])('posts the bytes of %s and leaves its memory untouched', async (_kind, make) => {
+    const run = await establish();
+    const view = make();
+    const memory = view.buffer;
+    const all = new Uint8Array(memory); // another view, which the caller did not pass
+    const before = all.slice();
+
+    await run.session.send(view);
+
+    const seal = run.worker.received.at(-1) as { type: string; data: Uint8Array };
+    expect(seal.type).toBe('SEAL');
+    expect([...seal.data]).toEqual([1, 2, 3, 4, 5]);
+    expect([...view]).toEqual([1, 2, 3, 4, 5]);
+    expect(memory.byteLength).toBe(before.length);
+    expect(all).toEqual(before);
+  });
+
+  it.each(NOT_BYTES)('refuses %s without posting it, and goes on', async (_kind, value) => {
+    const run = await establish();
+    const posted = run.worker.received.length;
+    await expect(run.session.send(value as never)).rejects.toEqual(
+      sessionError('invalid_option', 'send() takes a Uint8Array'),
+    );
+    await settle();
+    expect(run.worker.received).toHaveLength(posted);
+    expect(run.ws.sent).toEqual([]);
+    expect(run.seen).toEqual([]);
+
+    await run.session.send(Uint8Array.of(7));
+    expect(run.ws.sent).toEqual([record(1, 7)]);
   });
 
   it('writes nothing for empty data', async () => {
