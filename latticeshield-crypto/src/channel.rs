@@ -87,8 +87,11 @@ const ROTATION_INFO_S2C: &[u8] = b"latticeshield-v2 key rotation s2c";
 /// [0x02][12B GCM nonce][32B encrypted rotation salt + 16B GCM tag] = 61 bytes
 pub const KEY_ROTATE_FRAME_LEN: usize = 1 + NONCE_LEN + ROTATION_NONCE_LEN + TAG_LEN;
 
+/// First part of a DATA header, enough to know the frame's length: type 1 | len 4.
+const DATA_PREFIX_LEN: usize = 1 + 4;
+
 /// DATA header before the ciphertext: type 1 | len 4 | seq 8 | nonce 12.
-const DATA_HEADER_LEN: usize = 1 + 4 + SEQ_LEN + NONCE_LEN;
+const DATA_HEADER_LEN: usize = DATA_PREFIX_LEN + SEQ_LEN + NONCE_LEN;
 
 /// The DATA `len` field (ciphertext + tag) must lie in `TAG_LEN..=max + TAG_LEN`.
 fn check_data_len(len: usize, max_frame_size: usize) -> Result<(), FrameError> {
@@ -106,7 +109,7 @@ fn announced_frame_len(buf: &[u8], max_frame_size: usize) -> Result<Option<usize
     };
     match frame_type {
         FRAME_DATA => {
-            let Some(len_bytes) = buf.get(1..5) else {
+            let Some(len_bytes) = buf.get(1..DATA_PREFIX_LEN) else {
                 return Ok(None);
             };
             let len = u32::from_be_bytes(len_bytes.try_into().expect("4 bytes")) as usize;
@@ -279,10 +282,19 @@ impl EncryptedChannel {
     /// Encrypts `data` under the send key and appends the complete DATA frame to `out`.
     /// Layout: [0x01][4B len][8B seq][12B nonce][ciphertext][16B GCM tag]
     ///
-    /// The caller keeps `data` within the channel's `max_frame_size` (the peer refuses a
-    /// longer frame) and sends the appended frames whole and in order: the seq is
-    /// consumed even if they are never sent. On error `out` is as it was.
+    /// `data` longer than the channel's `max_frame_size` is refused with
+    /// [`FrameError::Invalid`] and consumes no seq: a peer with the same limit would refuse
+    /// the frame, and the next one would then be a gap. The caller sends the appended
+    /// frames whole and in order: the seq is consumed even if they are never sent. On
+    /// error `out` is as it was.
     pub fn seal_frame(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), FrameError> {
+        if data.len() > self.max_frame_size {
+            return Err(FrameError::Invalid(format!(
+                "payload of {} bytes exceeds the channel limit of {} bytes",
+                data.len(),
+                self.max_frame_size
+            )));
+        }
         let nonce_bytes = data_nonce(self.send_seq, self.epoch);
         // len = ciphertext + TAG_LEN
         let len = (data.len() + TAG_LEN) as u32;
@@ -368,7 +380,7 @@ impl EncryptedChannel {
             Ok(FrameResult::KeyRotate(salt))
         } else {
             // check_header already refused a replayed seq.
-            let (seq, rest) = frame[5..].split_at(SEQ_LEN);
+            let (seq, rest) = frame[DATA_PREFIX_LEN..].split_at(SEQ_LEN);
             let wire_seq = u64::from_be_bytes(seq.try_into().expect("8 bytes"));
             let (nonce, sealed) = split_nonce(rest);
             let (ciphertext, tag) = sealed.split_at(sealed.len() - TAG_LEN);
@@ -389,11 +401,11 @@ impl EncryptedChannel {
             return Ok(1);
         }
         let Some(total) = announced_frame_len(head, self.max_frame_size)? else {
-            return Ok(5);
+            return Ok(DATA_PREFIX_LEN);
         };
         if head[0] == FRAME_DATA {
-            let Some(seq) = head.get(5..5 + SEQ_LEN) else {
-                return Ok(5 + SEQ_LEN);
+            let Some(seq) = head.get(DATA_PREFIX_LEN..DATA_PREFIX_LEN + SEQ_LEN) else {
+                return Ok(DATA_PREFIX_LEN + SEQ_LEN);
             };
             // Monotonic check: the first frame of an epoch bootstraps recv_seq;
             // afterwards the wire seq must be strictly greater than recv_seq.

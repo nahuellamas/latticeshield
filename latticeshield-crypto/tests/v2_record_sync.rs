@@ -318,9 +318,83 @@ fn open_frame_sequence_gap_is_sticky() {
     }
 }
 
+/// The refusal of a payload over the channel's limit, as `seal_frame` words it.
+fn over_limit(len: usize) -> String {
+    format!("payload of {len} bytes exceeds the channel limit of {MAX} bytes")
+}
+
+/// A record the peer would refuse is not sealed: no sequence number is consumed, so
+/// the next valid record is the one the peer expects.
+#[test]
+fn seal_frame_refuses_a_payload_over_the_limit() {
+    for suite in SuiteId::ALL {
+        let (mut tx, mut rx) = (ch(suite, Client), ch(suite, Server));
+        let mut out = Vec::new();
+        tx.seal_frame(b"first", &mut out).unwrap();
+        assert_eq!(open_data(&mut rx, &out), b"first");
+        let before = out.clone();
+        for len in [MAX + 1, 2 * MAX] {
+            let e = tx.seal_frame(&vec![7; len], &mut out).unwrap_err();
+            assert!(
+                matches!(&e, FrameError::Invalid(m) if *m == over_limit(len)),
+                "{suite:?}: {e:?}"
+            );
+            assert_eq!(out, before, "{suite:?}");
+        }
+        // The limit itself is allowed, and is the peer's next sequence.
+        let largest = vec![7; MAX];
+        let frame = seal(&mut tx, &largest);
+        assert_eq!(frame[5..13], 1u64.to_be_bytes());
+        assert_eq!(open_data(&mut rx, &frame), largest, "{suite:?}");
+        let kr = rotate(&mut tx, &SALT);
+        assert_eq!(open_rotate(&mut rx, &kr), SALT);
+        let last = seal(&mut tx, b"last");
+        assert_eq!(open_data(&mut rx, &last), b"last");
+    }
+}
+
+#[test]
+fn open_frame_rejects_a_wrong_carried_nonce_without_changing_state() {
+    // DATA: type 1 | len 4 | seq 8 | nonce (seq 8 | epoch 4). KEY_ROTATE: type 1 | nonce.
+    for suite in SuiteId::ALL {
+        let good = next(suite);
+        for (name, frame, at, seq) in [
+            ("DATA, sequence field", &good.data, 12, 9),
+            ("DATA, sequence in the nonce", &good.data, 20, 1),
+            ("DATA, epoch in the nonce", &good.data, 24, 1),
+            ("KEY_ROTATE, epoch in the nonce", &good.rotate, 12, 2),
+        ] {
+            let tag = format!("{suite:?} {name}");
+            let mut frame = frame.clone();
+            frame[at] ^= 8;
+            let mut n = next(suite);
+            let e = n.rx.open_frame(&frame).unwrap_err();
+            let want = format!("nonce mismatch for seq {seq} at epoch 0");
+            assert!(
+                matches!(&e, FrameError::Invalid(m) if *m == want),
+                "{tag}: {e:?}"
+            );
+            assert_unchanged(suite, n, &tag);
+        }
+    }
+}
+
 #[cfg(feature = "transport")]
 mod against_async {
     use super::*;
+    use std::collections::HashSet;
+    use std::future::Future;
+    use std::io::ErrorKind;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    /// Fails instead of hanging when a future never completes.
+    async fn within<F: Future>(f: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(120), f)
+            .await
+            .expect("timed out")
+    }
 
     /// Same script on a pair driven by the async functions and a pair driven by the
     /// synchronous ones; every frame is read by the other pair's receiver.
@@ -402,6 +476,229 @@ mod against_async {
             let mut stream = &two[..];
             n.rx.read_frame(&mut stream).await.unwrap();
             assert_eq!(stream, [1]);
+        }
+    }
+
+    #[tokio::test]
+    async fn write_frame_refuses_a_payload_over_the_limit_and_writes_nothing() {
+        for suite in SuiteId::ALL {
+            let (mut tx, mut rx) = (ch(suite, Client), ch(suite, Server));
+            let mut wire = Vec::new();
+            let e = within(tx.write_frame(&mut wire, &vec![7; MAX + 1]))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&e, FrameError::Invalid(m) if *m == over_limit(MAX + 1)),
+                "{suite:?}: {e:?}"
+            );
+            assert!(wire.is_empty(), "{suite:?}");
+            within(tx.write_frame(&mut wire, b"next")).await.unwrap();
+            assert_eq!(open_data(&mut rx, &wire), b"next", "{suite:?}");
+        }
+    }
+
+    /// Takes `left` bytes; then every write and flush fails, or stays pending.
+    struct StopsAfter {
+        left: usize,
+        pending: bool,
+        written: Vec<u8>,
+    }
+
+    impl StopsAfter {
+        fn stop<T>(&self) -> Poll<std::io::Result<T>> {
+            if self.pending {
+                Poll::Pending
+            } else {
+                Poll::Ready(Err(ErrorKind::BrokenPipe.into()))
+            }
+        }
+    }
+
+    impl tokio::io::AsyncWrite for StopsAfter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let n = buf.len().min(self.left);
+            if n == 0 {
+                return self.stop();
+            }
+            self.left -= n;
+            self.written.extend_from_slice(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            self.stop()
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_send_consumes_its_seq_and_does_not_rekey() {
+        for suite in SuiteId::ALL {
+            for rotation in [false, true] {
+                let mut reference = ch(suite, Client);
+                let full = if rotation {
+                    rotate(&mut reference, &SALT)
+                } else {
+                    seal(&mut reference, b"unfinished")
+                };
+                // Stopping at `full.len()` means every byte went out but the flush did not.
+                for left in 0..=full.len() {
+                    for pending in [false, true] {
+                        let tag = format!("{suite:?} rotation={rotation} {left} {pending}");
+                        let mut tx = ch(suite, Client);
+                        let mut sink = StopsAfter {
+                            left,
+                            pending,
+                            written: Vec::new(),
+                        };
+                        let send = async {
+                            if rotation {
+                                let r = tx.send_key_rotate(&mut sink, &SALT).await;
+                                r.map_err(|e| e.downcast::<std::io::Error>().unwrap().kind())
+                            } else {
+                                match tx.write_frame(&mut sink, b"unfinished").await {
+                                    Err(FrameError::Io(e)) => Err(e.kind()),
+                                    r => panic!("{tag}: {r:?}"),
+                                }
+                            }
+                        };
+                        if pending {
+                            // Polled once, then dropped.
+                            let r = tokio::time::timeout(Duration::ZERO, send).await;
+                            assert!(r.is_err(), "{tag}: {r:?}");
+                        } else {
+                            assert_eq!(within(send).await, Err(ErrorKind::BrokenPipe), "{tag}");
+                        }
+                        assert_eq!(sink.written, full[..left], "{tag}");
+
+                        let mut twin = ch(suite, Client);
+                        seal(&mut twin, b"one record");
+                        assert_eq!(seal(&mut tx, b"next"), seal(&mut twin, b"next"), "{tag}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// One end of a pair, driven by the async or by the synchronous functions.
+    struct End {
+        ch: EncryptedChannel,
+        is_async: bool,
+    }
+
+    impl End {
+        /// `Err` is the salt of a rotation, `Ok` the payload of a DATA record.
+        async fn send(&mut self, op: &Result<Vec<u8>, [u8; 32]>) -> Vec<u8> {
+            let mut wire = Vec::new();
+            match (op, self.is_async) {
+                (Ok(d), true) => self.ch.write_frame(&mut wire, d).await.unwrap(),
+                (Ok(d), false) => self.ch.seal_frame(d, &mut wire).unwrap(),
+                (Err(s), true) => self.ch.send_key_rotate(&mut wire, s).await.unwrap(),
+                (Err(s), false) => self.ch.seal_key_rotate(s, &mut wire).unwrap(),
+            }
+            wire
+        }
+
+        async fn receive(&mut self, mut wire: &[u8]) -> Result<Vec<u8>, [u8; 32]> {
+            let got = if self.is_async {
+                let got = self.ch.read_frame(&mut wire).await;
+                assert!(wire.is_empty());
+                got
+            } else {
+                self.ch.open_frame(wire)
+            };
+            match got.unwrap() {
+                FrameResult::Data(d) => Ok(d),
+                FrameResult::KeyRotate(s) => Err(s),
+            }
+        }
+    }
+
+    /// Fixed-seed generator (SplitMix64), so a failure repeats.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+    }
+
+    #[tokio::test]
+    async fn random_scripts_agree_on_every_pairing_and_never_repeat_a_nonce() {
+        for suite in SuiteId::ALL {
+            // (client is async, server is async)
+            let mut pairs = [(true, true), (false, false), (true, false), (false, true)].map(
+                |(client, server)| {
+                    [(Client, client), (Server, server)].map(|(role, is_async)| End {
+                        ch: ch(suite, role),
+                        is_async,
+                    })
+                },
+            );
+            let mut rng = Rng(u64::from(suite.wire_id()));
+            let mut nonces = [HashSet::new(), HashSet::new()];
+            let mut rotations = [0, 0];
+            for i in 0..2000 {
+                let from = (rng.next() % 2) as usize;
+                let op = if rng.next() < u64::MAX / 10 {
+                    rotations[from] += 1;
+                    Err([rng.next() as u8; 32])
+                } else {
+                    let len = (rng.next() % 200) as usize;
+                    Ok((0..len).map(|_| rng.next() as u8).collect())
+                };
+                let mut first: Option<Vec<u8>> = None;
+                for (p, pair) in pairs.iter_mut().enumerate() {
+                    let tag = format!("{suite:?} operation {i} pair {p}");
+                    let wire = within(pair[from].send(&op)).await;
+                    assert_eq!(within(pair[1 - from].receive(&wire)).await, op, "{tag}");
+                    assert_eq!(*first.get_or_insert_with(|| wire.clone()), wire, "{tag}");
+                }
+                let wire = first.unwrap();
+                let nonce = if op.is_ok() {
+                    &wire[13..25]
+                } else {
+                    &wire[1..13]
+                };
+                assert!(
+                    nonces[from].insert(nonce.to_vec()),
+                    "{suite:?} operation {i}: nonce repeated"
+                );
+            }
+            assert!(rotations.iter().all(|&n| n > 50), "{rotations:?}");
+        }
+    }
+
+    /// The one frame the two readers refuse with different errors: a DATA length
+    /// lowered to another valid value. The stream reader takes the shorter record,
+    /// whose tag is wrong; the slice reader sees the bytes left over.
+    #[tokio::test]
+    async fn a_lowered_length_is_refused_by_both_readers_with_their_own_error() {
+        for suite in SuiteId::ALL {
+            let mut frame = next(suite).data;
+            assert_eq!(frame[1..5], 20u32.to_be_bytes());
+            frame[4] = 19;
+
+            let mut n = next(suite);
+            let e = within(n.rx.read_frame(&mut &frame[..])).await.unwrap_err();
+            assert!(matches!(e, FrameError::AeadFailure), "{suite:?}: {e:?}");
+            assert_unchanged(suite, n, "read_frame");
+
+            let mut n = next(suite);
+            let e = n.rx.open_frame(&frame).unwrap_err();
+            assert!(
+                matches!(&e, FrameError::Invalid(m) if m == "1 bytes after the frame"),
+                "{suite:?}: {e:?}"
+            );
+            assert_unchanged(suite, n, "open_frame");
         }
     }
 }
