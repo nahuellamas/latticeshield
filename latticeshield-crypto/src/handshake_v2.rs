@@ -29,6 +29,8 @@
 //! Every error names the error frame the caller should send
 //! ([`HandshakeError::error_frame`]); errors carry no secret material.
 
+use std::sync::Arc;
+
 use rand_core::CryptoRngCore;
 use sha2::{Digest, Sha384};
 use thiserror::Error;
@@ -126,8 +128,11 @@ fn receive<T>(
     Ok(decode(frame)?)
 }
 
-/// Validated client configuration.
-pub struct ClientConfig {
+/// Validated client configuration. A started [`ClientHandshake`] shares it, so it
+/// borrows nothing and the client signing key is never copied.
+pub struct ClientConfig(Arc<ClientSettings>);
+
+struct ClientSettings {
     suites: Vec<SuiteId>,
     server_key: VerifyingKey,
     client_key: Option<(SigningKey, [u8; KEY_ID_LEN])>,
@@ -155,11 +160,11 @@ impl ClientConfig {
             let id = key_id(&k.verifying_key());
             (k, id)
         });
-        Ok(Self {
+        Ok(Self(Arc::new(ClientSettings {
             suites,
             server_key,
             client_key,
-        })
+        })))
     }
 }
 
@@ -331,8 +336,9 @@ fn derive(
 }
 
 /// Client after sending M1. Holds the ephemeral secrets (zeroized on drop).
-pub struct ClientHandshake<'a> {
-    config: &'a ClientConfig,
+/// Owns everything it needs: it can be stored and moved to another thread.
+pub struct ClientHandshake {
+    config: Arc<ClientSettings>,
     shares: Vec<ClientKeyShare>,
     hello: ClientHello,
     m1: Vec<u8>,
@@ -356,12 +362,13 @@ impl std::fmt::Debug for ClientFinished {
     }
 }
 
-impl<'a> ClientHandshake<'a> {
+impl ClientHandshake {
     /// Generates one key share per configured suite and returns the M1 frame.
     pub fn start(
-        config: &'a ClientConfig,
+        config: &ClientConfig,
         rng: &mut impl CryptoRngCore,
     ) -> Result<(Self, Vec<u8>), HandshakeError> {
+        let config = Arc::clone(&config.0);
         // Offer (and generate shares for) only the suites the pinned key can sign.
         let pinned = config.server_key.algorithm();
         let shares: Vec<_> = config
@@ -458,7 +465,7 @@ impl<'a> ClientHandshake<'a> {
     }
 }
 
-impl std::fmt::Debug for ClientHandshake<'_> {
+impl std::fmt::Debug for ClientHandshake {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ClientHandshake([REDACTED])")
     }

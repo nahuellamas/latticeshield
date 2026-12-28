@@ -1143,3 +1143,40 @@ fn invalid_configurations_are_refused_at_construction() {
         assert_eq!(e.error_frame(), None);
     }
 }
+
+/// What a JS-facing session object needs: the pending handshake stored without a
+/// lifetime, outliving the configuration it started from.
+struct Pending {
+    handshake: ClientHandshake,
+}
+
+#[test]
+fn client_handshake_outlives_its_config_and_moves_to_another_thread() {
+    for suite in [S1, S2] {
+        for auth in [false, true] {
+            let (c, s) = pair(suite, auth);
+            let mut r = rng(90);
+            let (handshake, m1) = ClientHandshake::start(&c, &mut r).unwrap();
+            let pending = Pending { handshake };
+            drop(c);
+            let resp = server_respond(&s, &m1, &mut r).unwrap();
+            let m2 = resp.server_hello;
+            let fin = std::thread::spawn(move || pending.handshake.finish(&m2, &mut r).unwrap())
+                .join()
+                .unwrap();
+            assert_eq!(fin.client_auth.is_some(), auth, "{suite:?}");
+            let server = match resp.next {
+                ServerNext::Done(x) => x,
+                ServerNext::AwaitClientAuth(st) => st.finish(&fin.client_auth.unwrap()).unwrap(),
+            };
+            let keys = |x: &Session| {
+                (
+                    *x.client_to_server().as_bytes(),
+                    *x.server_to_client().as_bytes(),
+                )
+            };
+            assert_eq!(fin.session.suite(), suite);
+            assert_eq!(keys(&fin.session), keys(&server), "{suite:?} auth={auth}");
+        }
+    }
+}

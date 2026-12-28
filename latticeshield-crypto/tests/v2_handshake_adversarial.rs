@@ -113,7 +113,7 @@ fn sig_range(s: SuiteId) -> std::ops::Range<usize> {
     n..n + s.params().signature_len
 }
 
-fn start(c: &ClientConfig, seed: u64) -> (ClientHandshake<'_>, Vec<u8>) {
+fn start(c: &ClientConfig, seed: u64) -> (ClientHandshake, Vec<u8>) {
     ClientHandshake::start(c, &mut rng(seed)).unwrap()
 }
 
