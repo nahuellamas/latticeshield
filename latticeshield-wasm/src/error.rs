@@ -4,6 +4,8 @@
 
 use wasm_bindgen::JsValue;
 
+use crate::session::SessionError;
+
 /// Errores del crate `latticeshield-wasm`.
 #[derive(Debug)]
 pub enum WasmError {
@@ -64,5 +66,12 @@ impl std::fmt::Display for WasmError {
 impl From<WasmError> for JsValue {
     fn from(e: WasmError) -> Self {
         e.into_js()
+    }
+}
+
+/// `WasmClientSession.start` and `seal` throw a JavaScript `Error` whose message is `code: message`.
+impl From<SessionError> for JsValue {
+    fn from(e: SessionError) -> Self {
+        js_sys::Error::new(&e.to_string()).into()
     }
 }
