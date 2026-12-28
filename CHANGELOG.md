@@ -55,6 +55,18 @@ All notable changes to LatticeShield will be documented in this file.
   labels, plus shared JSON vectors and their Python generator. A server
   configuration that accepts the public dummy client key is refused. The v1
   channel is unchanged.
+- `latticeshield-crypto` gained the cargo features `transport` (async streams,
+  tokio) and `keyfile-io` (key files on disk), both on by default; with
+  `default-features = false` the crate compiles for `wasm32-unknown-unknown`.
+  The record layer gained a synchronous API over byte slices (`seal_frame`,
+  `seal_key_rotate`, `open_frame`), and `ClientHandshake` no longer borrows its
+  configuration.
+- `[websocket].require_client_auth` sets client authentication for the
+  WebSocket listener only; the TCP and admin listeners are not affected.
+  Unset, it follows `[auth].require_client_auth`. `false` accepts clients
+  without a client key, which browsers need, and logs a warning at startup.
+  `true` requires a client key even when `[auth]` does not; the bridge refuses
+  to start if the listener is enabled and `[auth].client_vk_path` is not set.
 
 ### Changed
 
@@ -99,6 +111,15 @@ All notable changes to LatticeShield will be documented in this file.
   an optional `expectedFingerprint`, validated before the request, and rejects
   a response larger than 16384 bytes. New export `verifyingKeyInfo`, which
   checks a key file and returns its algorithm and SHA-384 fingerprint.
+- `EncryptedChannel::seal_frame` and `write_frame` refuse a payload over the
+  channel's `max_frame_size` without consuming a sequence number, so the
+  channel stays usable. `write_frame` used to send it, and a peer with the same
+  limit refused it.
+- The bridge log lines for established sessions, failed handshakes and
+  handshake timeouts carry a `listener` field (`tcp` or `ws`).
+- With `[auth].require_client_auth = false` and
+  `[websocket].require_client_auth = true`, the startup warning says that only
+  native (TCP) clients are accepted without a client key.
 
 ### Removed
 
@@ -124,6 +145,13 @@ All notable changes to LatticeShield will be documented in this file.
 - Clarification: `LATTICESHIELD_REQUIRE_ATTESTATION=1` aborts before any
   release asset is downloaded; the latest-release lookup itself still happens
   first.
+
+### CI / Release
+
+- `ci.yml`: new `wasm` job that checks `latticeshield-crypto` (without default
+  features) and `latticeshield-wasm` for `wasm32-unknown-unknown`, runs the
+  crypto tests without default features and checks each feature alone. The
+  `test` job also type-checks the JS SDK, and uses Node 22 (was 20).
 
 ## [0.4.0] - 2026-12-08
 
