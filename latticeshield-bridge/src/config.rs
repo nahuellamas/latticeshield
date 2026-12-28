@@ -1,4 +1,4 @@
-//! Configuracion del proxy. Se carga desde un archivo TOML via `Config::load(path)`.
+//! Configuracion del proxy. Se carga desde un archivo TOML via `Config::read(path)` y `Config::validate()`.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -538,22 +538,26 @@ impl std::fmt::Debug for ValidConfig {
     }
 }
 
-// ── Config::load + validate ────────────────────────────────────────────────────
+// ── Config::read + validate ────────────────────────────────────────────────────
 
 impl Config {
-    /// Carga la configuracion desde un archivo TOML en `path`.
-    ///
-    /// Lee el archivo, lo parsea como TOML y aplica validacion semantica.
-    /// Retorna `ValidConfig` con todos los campos listos para usar.
-    pub fn load(path: &Path) -> anyhow::Result<ValidConfig> {
+    /// Lee y parsea el archivo TOML en `path`, sin validar y sin loguear nada: el
+    /// nivel de log sale de aca, asi que el logging todavia no esta inicializado.
+    pub fn read(path: &Path) -> anyhow::Result<Config> {
         let contents = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read config file: {}", path.display()))?;
-        let config: Config = toml::from_str(&contents)
-            .with_context(|| format!("invalid TOML in {}", path.display()))?;
-        config.validate()
+        toml::from_str(&contents).with_context(|| format!("invalid TOML in {}", path.display()))
     }
 
-    fn validate(self) -> anyhow::Result<ValidConfig> {
+    /// `read` + `validate`, para los tests.
+    #[cfg(test)]
+    pub fn load(path: &Path) -> anyhow::Result<ValidConfig> {
+        Self::read(path)?.validate()
+    }
+
+    /// Validacion semantica. Retorna `ValidConfig` con todos los campos listos para
+    /// usar. Loguea advertencias: llamar con el logging ya inicializado.
+    pub fn validate(self) -> anyhow::Result<ValidConfig> {
         let listen_addr: SocketAddr = self
             .server
             .listen_addr

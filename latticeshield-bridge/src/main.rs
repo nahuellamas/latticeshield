@@ -89,14 +89,16 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command {
         Commands::Run { config } => {
-            // Load config FIRST so log_level is available for tracing init
-            let config = config::Config::load(&config)?;
+            // The file gives the log level; validation logs warnings, so it runs
+            // only once logging is initialised.
+            let config = config::Config::read(&config)?;
 
             tracing_subscriber::fmt()
                 .with_env_filter(
-                    std::env::var("RUST_LOG").unwrap_or_else(|_| config.log_level.clone()),
+                    std::env::var("RUST_LOG").unwrap_or_else(|_| config.logging.level.clone()),
                 )
                 .init();
+            let config = config.validate()?;
 
             tracing::info!(
                 version = env!("CARGO_PKG_VERSION"),
