@@ -50,6 +50,25 @@ fn key_file_error(e: KeyFileIoError, keygen: &str) -> anyhow::Error {
     }
 }
 
+/// Se llama antes de generar: falla si alguno de `names` ya existe en `dir`, salvo
+/// con `force`. Asi ningun comando de generacion destruye una clave por accidente.
+pub fn refuse_overwrite(dir: &Path, names: [&str; 2], force: bool) -> anyhow::Result<()> {
+    let existing: Vec<_> = names
+        .iter()
+        .map(|n| dir.join(n))
+        // symlink_metadata: un symlink roto tambien cuenta como existente.
+        .filter(|p| p.symlink_metadata().is_ok())
+        .map(|p| p.display().to_string())
+        .collect();
+    if !force && !existing.is_empty() {
+        anyhow::bail!(
+            "no se sobrescribe {}; no se escribio nada (usa --force para sobrescribir)",
+            existing.join(", ")
+        );
+    }
+    Ok(())
+}
+
 /// Genera un par de claves de `alg` y lo guarda en `dir/<stem>.sk` (0600) y
 /// `dir/<stem>.vk` (0644). Devuelve la verifying key.
 pub fn save_key_pair(

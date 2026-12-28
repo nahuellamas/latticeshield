@@ -679,13 +679,6 @@ fn spawn_ws_listener(
         };
         info!(addr = %config.ws_listen_addr, "WebSocket (WSS) listener active");
 
-        // Warn if origin validation is disabled (development mode)
-        if config.ws_allowed_origins.is_empty() {
-            warn!(
-                "websocket.allowed_origins is empty — origin validation is disabled (development mode)"
-            );
-        }
-
         // Per-IP connection counter shared across connection tasks
         let ip_counter: ws::IpCounterMap =
             Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));

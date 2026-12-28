@@ -2,22 +2,26 @@
 //!
 //! Usage:
 //!   latticeshield                              # Shows welcome banner
-//!   latticeshield keygen server <dir> [--algorithm ml-dsa-87|ml-dsa-65]  # default ml-dsa-87; server.sk + server.vk
-//!   latticeshield keygen client <dir> [--algorithm ml-dsa-87|ml-dsa-65]  # default ml-dsa-87; client.sk + client.vk
-//!   latticeshield keygen tls <dir>             # Generate tls.crt + tls.key
+//!   latticeshield keygen server <dir> [--algorithm ml-dsa-87|ml-dsa-65] [--force]  # default ml-dsa-87; server.sk + server.vk
+//!   latticeshield keygen client <dir> [--algorithm ml-dsa-87|ml-dsa-65] [--force]  # default ml-dsa-87; client.sk + client.vk
+//!   latticeshield keygen tls <dir> [--force]   # Generate tls.crt + tls.key
 //!   latticeshield vk-info <path>               # Show VK algorithm, size + SHA-384 fingerprint
 //!   latticeshield vk-share --admin-addr ...    # Request one-time VK download URL via PQC admin channel
+//!
+//! `keygen` refuses to overwrite existing files unless `--force`.
 
 use clap::{Parser, Subcommand};
 use colored::Colorize;
 use std::path::{Path, PathBuf};
 
-use latticeshield_crypto::channel::FrameResult;
+use latticeshield_crypto::channel::{EncryptedChannel, FrameError, FrameResult};
 use latticeshield_crypto::handshake_v2::{ClientConfig, HandshakeError};
 use latticeshield_crypto::suite::{suites_for_algorithm, SignatureAlgorithm};
 use latticeshield_crypto::transport::{self, TransportError};
-use latticeshield_crypto::wire::ErrorReason;
+use latticeshield_crypto::wire::{ErrorFrame, ErrorReason, MessageType};
 use rand_core::{OsRng, RngCore};
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpStream;
 
 // ── Local admin protocol types (mirrors latticeshield-bridge::admin, not re-exported) ──
 
@@ -94,6 +98,9 @@ enum KeygenTarget {
         /// Signature algorithm of the key pair
         #[arg(long, default_value = "ml-dsa-87", value_parser = latticeshield_bridge::identity::algorithm_value_parser())]
         algorithm: SignatureAlgorithm,
+        /// Overwrite existing files (the previous key is lost)
+        #[arg(long)]
+        force: bool,
     },
     /// Generate client keypair — client.sk (0600) + client.vk (0644)
     Client {
@@ -103,13 +110,38 @@ enum KeygenTarget {
         /// Signature algorithm of the key pair
         #[arg(long, default_value = "ml-dsa-87", value_parser = latticeshield_bridge::identity::algorithm_value_parser())]
         algorithm: SignatureAlgorithm,
+        /// Overwrite existing files (the previous key is lost)
+        #[arg(long)]
+        force: bool,
     },
     /// Generate self-signed TLS certificate — tls.crt (0644) + tls.key (0600)
     Tls {
         /// Directory to write cert+key into (created if absent)
         #[arg(default_value = "./keys")]
         dir: PathBuf,
+        /// Overwrite existing files (the previous key is lost)
+        #[arg(long)]
+        force: bool,
     },
+}
+
+/// Called before generating anything: fails when one of `names` already exists in
+/// `dir`, unless `force`, so no `keygen` target destroys a key by accident.
+fn refuse_overwrite(dir: &Path, names: [&str; 2], force: bool) -> anyhow::Result<()> {
+    let existing: Vec<_> = names
+        .iter()
+        .map(|n| dir.join(n))
+        // symlink_metadata: a dangling symlink also counts as existing.
+        .filter(|p| p.symlink_metadata().is_ok())
+        .map(|p| p.display().to_string())
+        .collect();
+    if !force && !existing.is_empty() {
+        anyhow::bail!(
+            "refusing to overwrite {}; nothing was written (use --force to overwrite)",
+            existing.join(", ")
+        );
+    }
+    Ok(())
 }
 
 // ── PQC admin channel client ─────────────────────────────────────────────────
@@ -121,11 +153,23 @@ const ADMIN_MAX_FRAME: usize = 64 * 1024;
 const REJECTED_ADMIN_KEY: &str = "the bridge rejected the admin key (--admin-sk)\n\
      hint: the bridge accepts only the admin key whose .vk is configured as [admin].control_plane_vk_path";
 
-fn handshake_error(e: TransportError) -> anyhow::Error {
+/// `alg` is the algorithm of `--bridge-vk`, which fixes the offered suites.
+fn handshake_error(e: TransportError, alg: SignatureAlgorithm) -> anyhow::Error {
     match e {
         TransportError::PeerReported(
             ErrorReason::AuthenticationFailed | ErrorReason::ClientAuthRequired,
         ) => anyhow::anyhow!("admin handshake failed: {REJECTED_ADMIN_KEY}"),
+        TransportError::PeerReported(r @ ErrorReason::NoAcceptableSuite) => {
+            let suites: Vec<_> = suites_for_algorithm(alg)
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            anyhow::anyhow!(
+                "admin handshake failed: the bridge reported {r:?}: {r}\n\
+                 hint: compare the algorithm of --bridge-vk ({alg}, suite {}) with [crypto].allowed_suites on the bridge",
+                suites.join(", ")
+            )
+        }
         TransportError::PeerReported(r) => {
             anyhow::anyhow!("admin handshake failed: the bridge reported {r:?}: {r}")
         }
@@ -136,10 +180,43 @@ fn handshake_error(e: TransportError) -> anyhow::Error {
     }
 }
 
-/// After a handshake with client authentication, a failed exchange is the
-/// bridge refusing the admin key (it reports that after the client returned).
-fn rejected(what: &str, e: impl std::fmt::Display) -> anyhow::Error {
-    anyhow::anyhow!("{what}: {REJECTED_ADMIN_KEY}\ncause: {e}")
+/// A failure after the handshake without a reason from the bridge. The bridge
+/// checks the admin key after the client's handshake returned, so a refused key
+/// can also look like this.
+fn unexplained(what: &str, e: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{what}: {e}\n\
+         hint: this is a connection or protocol failure; it may also mean a rejected admin key (--admin-sk), see the bridge log"
+    )
+}
+
+/// Reads the first frame after the handshake. Only here an error frame may come
+/// instead of a record: the bridge refused the handshake's last messages.
+async fn read_first_frame(
+    channel: &mut EncryptedChannel,
+    stream: &mut TcpStream,
+    alg: SignatureAlgorithm,
+) -> anyhow::Result<FrameResult> {
+    const WHAT: &str = "reading response frame";
+    let mut first = [0u8; 1];
+    stream
+        .read_exact(&mut first)
+        .await
+        .map_err(|e| unexplained(WHAT, FrameError::Io(e)))?;
+    let mut stream = (&first[..]).chain(stream);
+    if first[0] == MessageType::Error.wire_id() {
+        let frame = transport::read_handshake_frame(&mut stream)
+            .await
+            .map_err(|e| unexplained(WHAT, e))?;
+        let reason = ErrorFrame::decode(&frame)
+            .map_err(|e| unexplained(WHAT, e))?
+            .reason;
+        return Err(handshake_error(TransportError::PeerReported(reason), alg));
+    }
+    channel
+        .read_frame(&mut stream)
+        .await
+        .map_err(|e| unexplained(WHAT, e))
 }
 
 async fn cmd_vk_share(
@@ -176,7 +253,7 @@ async fn cmd_vk_share(
     // Wrap the entire network operation in a single timeout
     tokio::time::timeout(
         std::time::Duration::from_secs(ADMIN_TIMEOUT_SECS),
-        run_admin_command(admin_addr, &config),
+        run_admin_command(admin_addr, &config, alg),
     )
     .await
     .map_err(|_| {
@@ -186,18 +263,22 @@ async fn cmd_vk_share(
     })?
 }
 
-async fn run_admin_command(admin_addr: &str, config: &ClientConfig) -> anyhow::Result<()> {
+async fn run_admin_command(
+    admin_addr: &str,
+    config: &ClientConfig,
+    alg: SignatureAlgorithm,
+) -> anyhow::Result<()> {
     use anyhow::Context;
 
     // TCP connect — set_nodelay prevents Nagle from batching small handshake writes
-    let mut stream = tokio::net::TcpStream::connect(admin_addr)
+    let mut stream = TcpStream::connect(admin_addr)
         .await
         .with_context(|| format!("connecting to admin channel at {admin_addr}"))?;
     stream.set_nodelay(true).context("set_nodelay")?;
 
     let mut channel = transport::client_handshake(&mut stream, config, &mut OsRng, ADMIN_MAX_FRAME)
         .await
-        .map_err(handshake_error)?
+        .map_err(|e| handshake_error(e, alg))?
         .channel;
 
     // Microsecond timestamp as seq — monotonically increasing, collision-safe within a session
@@ -210,22 +291,15 @@ async fn run_admin_command(admin_addr: &str, config: &ClientConfig) -> anyhow::R
         seq,
         cmd: "GetVkToken",
     })?;
-    channel
-        .write_frame(&mut stream, &cmd)
-        .await
-        .map_err(|e| rejected("writing command frame", e))?;
+    let written = channel.write_frame(&mut stream, &cmd).await;
+    // Read even after a failed write: a bridge that refused the admin key closes
+    // the connection, and its error frame may still be waiting.
+    let mut frame = read_first_frame(&mut channel, &mut stream, alg).await?;
+    written.map_err(|e| unexplained("writing command frame", e))?;
 
     // Read the answer; a rotation started by the bridge is answered once.
     // Any read or write error ends the command (the connection is dropped).
-    let mut first = true;
     let resp_bytes = loop {
-        let frame = channel.read_frame(&mut stream).await;
-        let frame = match frame {
-            Ok(f) => f,
-            Err(e) if first => return Err(rejected("reading response frame", e)),
-            Err(e) => return Err(anyhow::anyhow!("reading response frame: {e}")),
-        };
-        first = false;
         match frame {
             FrameResult::Data(b) => break b,
             FrameResult::KeyRotate(_) => {
@@ -239,6 +313,10 @@ async fn run_admin_command(admin_addr: &str, config: &ClientConfig) -> anyhow::R
                 }
             }
         }
+        frame = channel
+            .read_frame(&mut stream)
+            .await
+            .map_err(|e| anyhow::anyhow!("reading response frame: {e}"))?;
     };
 
     let resp: AdminResponse =
@@ -334,6 +412,7 @@ fn print_banner() {
     println!("  keygen server <dir>    Generate server keys (--algorithm ml-dsa-87|ml-dsa-65, default ml-dsa-87)");
     println!("  keygen client <dir>    Generate client keys (--algorithm ml-dsa-87|ml-dsa-65, default ml-dsa-87)");
     println!("  keygen tls <dir>       Generate TLS certificate (rcgen)");
+    println!("                         keygen refuses to overwrite existing files unless --force");
     println!("  vk-info <path>         Show verifying key algorithm and fingerprint");
     println!("  vk-share               Request one-time VK URL via PQC admin channel");
     println!();
@@ -351,13 +430,26 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Some(Commands::Keygen { target }) => match target {
-            KeygenTarget::Server { dir, algorithm } => {
+            KeygenTarget::Server {
+                dir,
+                algorithm,
+                force,
+            } => {
+                refuse_overwrite(&dir, ["server.sk", "server.vk"], force)?;
                 latticeshield_bridge::identity::ServerIdentity::generate_and_save(&dir, algorithm)
             }
-            KeygenTarget::Client { dir, algorithm } => {
+            KeygenTarget::Client {
+                dir,
+                algorithm,
+                force,
+            } => {
+                refuse_overwrite(&dir, ["client.sk", "client.vk"], force)?;
                 latticeshield_client::identity::ClientIdentity::generate_and_save(&dir, algorithm)
             }
-            KeygenTarget::Tls { dir } => latticeshield_bridge::tls::generate_self_signed(&dir),
+            KeygenTarget::Tls { dir, force } => {
+                refuse_overwrite(&dir, ["tls.crt", "tls.key"], force)?;
+                latticeshield_bridge::tls::generate_self_signed(&dir)
+            }
         },
         Some(Commands::VkInfo { path }) => {
             let vk = latticeshield_client::identity::load_any_verifying_key(&path)?;

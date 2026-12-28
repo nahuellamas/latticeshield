@@ -90,9 +90,10 @@ fn classify_reason(reason: ErrorReason) -> HandshakeError {
         ErrorReason::AuthenticationFailed | ErrorReason::ClientAuthRequired => {
             HandshakeError::Auth(e)
         }
-        ErrorReason::NoAcceptableSuite | ErrorReason::UnsupportedVersion => {
-            HandshakeError::Negotiation(e)
-        }
+        ErrorReason::NoAcceptableSuite => HandshakeError::Negotiation(anyhow::anyhow!(
+            "{e}; compare [client].suites on the client with [crypto].allowed_suites on the bridge"
+        )),
+        ErrorReason::UnsupportedVersion => HandshakeError::Negotiation(e),
         ErrorReason::MalformedMessage | ErrorReason::Unknown(_) => HandshakeError::Transport(e),
     }
 }

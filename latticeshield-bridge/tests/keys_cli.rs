@@ -170,9 +170,20 @@ impl Drop for Killer {
 }
 
 fn spawn_bridge(config: &Path) -> Killer {
+    spawn_bridge_env(config, &[])
+}
+
+/// `spawn_bridge` with only `envs` of the variables that change what the bridge
+/// logs or warns about, and uncoloured logs.
+fn spawn_bridge_env(config: &Path, envs: &[(&str, &str)]) -> Killer {
     Killer(Some(
         Command::new(BIN)
             .args(["run", "--config", config.to_str().unwrap()])
+            .env_remove("RUST_LOG")
+            .env_remove("INSTALL_TOKEN")
+            .env_remove("LATTICE_VK_TOKEN_MAX")
+            .env("NO_COLOR", "1")
+            .envs(envs.iter().copied())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -534,4 +545,339 @@ async fn default_bridge_serves_suite_0x0002_with_ml_dsa_87_key() {
         bridge.0.as_mut().unwrap().try_wait().unwrap().is_none(),
         "bridge must still run"
     );
+}
+
+// ── T4.3h: warnings of the configuration reach the log ───────────────────────
+
+const AUTH_OFF_WARNING: &str = "client_auth_enabled=false: mutual authentication is disabled; any client can connect without a verifying key";
+
+/// The WARN lines the configuration logged on stdout (the bridge's log stream),
+/// without timestamp and target.
+fn config_warnings(out: &Output) -> Vec<String> {
+    String::from_utf8(out.stdout.clone())
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.split_once("  WARN latticeshield_bridge::config: "))
+        .map(|(_, message)| message.to_string())
+        .collect()
+}
+
+/// Waits until the listener on `addr` has accepted and closed a connection that
+/// does not speak its protocol, so everything it logs when it starts is written.
+fn wait_serving(addr: std::net::SocketAddr) {
+    use std::io::{Read, Write};
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut s = loop {
+        match std::net::TcpStream::connect(addr) {
+            Ok(s) => break s,
+            Err(e) => assert!(std::time::Instant::now() < deadline, "{addr}: {e}"),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    s.set_read_timeout(Some(std::time::Duration::from_secs(15)))
+        .unwrap();
+    s.write_all(&[0xAB; 64]).unwrap();
+    match s.read_to_end(&mut Vec::new()) {
+        Ok(_) => {}
+        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{addr}"),
+    }
+}
+
+/// Starts the bridge, waits until it listens (and `also` serves), kills it and
+/// returns its output.
+fn output_once_listening(
+    dir: &Path,
+    extra: &str,
+    envs: &[(&str, &str)],
+    also: Option<std::net::SocketAddr>,
+    label: &str,
+) -> Output {
+    let (config, listen, _) = write_config(dir, extra);
+    let mut bridge = spawn_bridge_env(&config, envs);
+    wait_listening(&mut bridge, listen, label);
+    if let Some(addr) = also {
+        wait_serving(addr);
+    }
+    let mut child = bridge.0.take().unwrap();
+    child.kill().unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn auth_off_logs_exactly_one_startup_warning() {
+    for envs in [&[][..], &[("RUST_LOG", "warn")]] {
+        let dir = tempfile::tempdir().unwrap();
+        let extra = "[auth]\nrequire_client_auth = false\n";
+        let out = output_once_listening(dir.path(), extra, envs, None, "auth off");
+        assert_eq!(config_warnings(&out), [AUTH_OFF_WARNING], "{envs:?}");
+    }
+}
+
+/// With client authentication on, each other configuration warning is logged
+/// exactly once when its setting asks for it, and none otherwise.
+#[test]
+fn auth_on_logs_only_the_warnings_the_configuration_asks_for() {
+    let keys = tempfile::tempdir().unwrap();
+    let out = run(&["admin-keygen", keys.path().to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    let vk = keys.path().join("admin.vk").display().to_string();
+    let control_plane = format!(
+        "[control_plane]\nenabled = true\nendpoint = \"http://{}\"\ncloud_vk_path = \"{vk}\"\n",
+        free_addr()
+    );
+    let tls = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let (cert, key) = (keys.path().join("ws-cert"), keys.path().join("ws-private"));
+    std::fs::write(&cert, tls.cert.pem()).unwrap();
+    std::fs::write(&key, tls.key_pair.serialize_pem()).unwrap();
+    let ws_addr = free_addr();
+    let websocket = format!(
+        "[websocket]\nenabled = true\nlisten_addr = \"{ws_addr}\"\ncert_path = \"{}\"\nkey_path = \"{}\"\n",
+        cert.display(),
+        key.display()
+    );
+    let token_in_toml = format!("{control_plane}install_token = \"t0ken\"\n");
+    // (extra TOML, environment, expected warnings)
+    type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
+    let cases: [Case; 7] = [
+        ("", &[], &[]),
+        // The environment takes over a token left in the file: no warning.
+        (&token_in_toml, &[("INSTALL_TOKEN", "env-t0ken")], &[]),
+        (
+            &token_in_toml,
+            &[],
+            &["install_token is set in TOML config — in production, use the $INSTALL_TOKEN env var instead to avoid credentials in config files"],
+        ),
+        (
+            &control_plane,
+            &[],
+            &["control_plane.install_token is not set — the cloud cannot authenticate this bridge on registration"],
+        ),
+        (
+            &websocket,
+            &[],
+            &["websocket.allowed_origins is empty — origin validation is disabled (development mode)"],
+        ),
+        (
+            "",
+            &[("LATTICE_VK_TOKEN_MAX", "0")],
+            &["LATTICE_VK_TOKEN_MAX=0 is invalid — using default 1000"],
+        ),
+        (
+            "",
+            &[("LATTICE_VK_TOKEN_MAX", "many")],
+            &["LATTICE_VK_TOKEN_MAX=\"many\" is not a valid usize — using default 1000"],
+        ),
+    ];
+    for (extra, envs, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let extra = format!("[auth]\nclient_vk_path = \"{vk}\"\n\n{extra}");
+        let label = format!("{extra} {envs:?}");
+        let ws = extra.contains("[websocket]").then_some(ws_addr);
+        let out = output_once_listening(dir.path(), &extra, envs, ws, &label);
+        assert_eq!(config_warnings(&out), expected, "{label}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for e in expected {
+            assert_eq!(stdout.matches(e).count(), 1, "{label}: {stdout}");
+        }
+        assert!(!stdout.contains("t0ken"), "token in the log: {stdout}");
+    }
+}
+
+/// `[logging].level` decides what reaches the log, warnings of the configuration
+/// included: `warn` shows the auth-off line and nothing else, `error` nothing.
+#[test]
+fn logging_level_of_the_config_filters_the_startup_log() {
+    for (level, expected) in [("warn", &[AUTH_OFF_WARNING][..]), ("error", &[])] {
+        let dir = tempfile::tempdir().unwrap();
+        let extra =
+            format!("[auth]\nrequire_client_auth = false\n\n[logging]\nlevel = \"{level}\"\n");
+        let out = output_once_listening(dir.path(), &extra, &[], None, level);
+        assert_eq!(config_warnings(&out), expected, "{level}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(stdout.lines().count(), expected.len(), "{level}: {stdout}");
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), "", "{level}");
+    }
+}
+
+/// A configuration error still stops the bridge with its message before any
+/// listener, and does not swallow a warning found before it.
+#[test]
+fn config_error_exits_1_and_keeps_the_warnings_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let extra = "[auth]\nrequire_client_auth = false\n\n[websocket]\nenabled = true\n";
+    let (config, listen, metrics) = write_config(dir.path(), extra);
+    let _held = hold(&[listen, metrics]);
+    let out = run_expect_exit(&config, "websocket without cert_path");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "Error: websocket.cert_path must be set when websocket.enabled = true\n"
+    );
+    assert_nothing_started(&out);
+    assert_eq!(config_warnings(&out), [AUTH_OFF_WARNING]);
+}
+
+// ── T4.3h: key generation never destroys an existing key ─────────────────────
+
+/// Every command that writes key files, with the two files it writes.
+const KEYGEN_COMMANDS: &[(&str, [&str; 2])] = &[
+    ("keygen", ["server.sk", "server.vk"]),
+    ("admin-keygen", ["admin.sk", "admin.vk"]),
+    #[cfg(feature = "tls-keygen")]
+    ("tls-keygen", ["tls.crt", "tls.key"]),
+];
+
+/// Name and content of every file in `dir`, sorted by name.
+fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            let name = e.file_name().into_string().unwrap();
+            (name, std::fs::read(e.path()).unwrap())
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Runs `cmd dir` and requires the refusal naming `existing`, with `dir` unchanged.
+fn assert_refused(cmd: &str, dir: &Path, existing: &[&str]) {
+    let before = snapshot(dir);
+    let out = run(&[cmd, dir.to_str().unwrap()]);
+    let names: Vec<_> = existing
+        .iter()
+        .map(|n| dir.join(n).display().to_string())
+        .collect();
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!(
+            "Error: no se sobrescribe {}; no se escribio nada (usa --force para sobrescribir)\n",
+            names.join(", ")
+        ),
+        "{cmd}"
+    );
+    assert_eq!(out.status.code(), Some(1), "{cmd}");
+    assert!(out.stdout.is_empty(), "{cmd}");
+    assert!(snapshot(dir) == before, "{cmd}: files changed");
+}
+
+#[test]
+fn keygen_commands_refuse_to_overwrite_an_existing_pair() {
+    for (cmd, files) in KEYGEN_COMMANDS {
+        let dir = tempfile::tempdir().unwrap();
+        let out = run(&[cmd, dir.path().to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(0), "{cmd}: {out:?}");
+        assert_eq!(snapshot(dir.path()).len(), 2, "{cmd}");
+        assert_refused(cmd, dir.path(), files);
+    }
+}
+
+#[test]
+fn keygen_commands_refuse_when_only_one_file_of_the_pair_exists() {
+    for (cmd, files) in KEYGEN_COMMANDS {
+        for lone in files {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(lone), b"lone file").unwrap();
+            assert_refused(cmd, dir.path(), &[lone]);
+        }
+    }
+}
+
+/// A dangling symlink or a directory at the path of either file is refused, with
+/// the directory given as absolute, with a trailing slash or relative.
+#[test]
+fn keygen_commands_refuse_a_dangling_symlink_or_directory_at_either_path() {
+    for (cmd, files) in KEYGEN_COMMANDS {
+        for name in files {
+            for symlink in [true, false] {
+                let parent = tempfile::tempdir().unwrap();
+                let dir = parent.path().join("keys");
+                std::fs::create_dir(&dir).unwrap();
+                let path = dir.join(name);
+                let target = parent.path().join("missing");
+                if symlink {
+                    std::os::unix::fs::symlink(&target, &path).unwrap();
+                } else {
+                    std::fs::create_dir(&path).unwrap();
+                }
+                let absolute = dir.to_str().unwrap().to_string();
+                for arg in [&absolute, &format!("{absolute}/"), "keys"] {
+                    let label = format!("{cmd} {arg} {name} symlink={symlink}");
+                    let out = Command::new(BIN)
+                        .args([cmd, arg])
+                        .current_dir(parent.path())
+                        .output()
+                        .unwrap();
+                    assert_eq!(out.status.code(), Some(1), "{label}: {out:?}");
+                    assert!(out.stdout.is_empty(), "{label}: {out:?}");
+                    assert_eq!(
+                        String::from_utf8(out.stderr).unwrap(),
+                        format!(
+                            "Error: no se sobrescribe {}; no se escribio nada (usa --force para sobrescribir)\n",
+                            Path::new(arg).join(name).display()
+                        ),
+                        "{label}"
+                    );
+                    if symlink {
+                        assert_eq!(std::fs::read_link(&path).unwrap(), target, "{label}");
+                        assert!(!target.exists(), "{label}: target created");
+                    } else {
+                        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0, "{label}");
+                    }
+                    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{label}");
+                    assert_eq!(
+                        std::fs::read_dir(parent.path()).unwrap().count(),
+                        1,
+                        "{label}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn keygen_commands_with_force_replace_the_pair() {
+    for (cmd, files) in KEYGEN_COMMANDS {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_str().unwrap();
+        assert_eq!(run(&[cmd, d]).status.code(), Some(0), "{cmd}");
+        let before = snapshot(dir.path());
+        let out = run(&[cmd, d, "--force"]);
+        assert_eq!(out.status.code(), Some(0), "{cmd}: {out:?}");
+        let after = snapshot(dir.path());
+        assert_eq!(after.len(), 2, "{cmd}");
+        for (old, new) in before.iter().zip(&after) {
+            assert_eq!(old.0, new.0, "{cmd}");
+            assert!(old.1 != new.1, "{cmd}: {} was not replaced", old.0);
+        }
+        let [a, b] = files.map(|f| dir.path().join(f));
+        if *cmd == "tls-keygen" {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            latticeshield_bridge::tls::build_acceptor(&a, &b).unwrap();
+        } else {
+            assert_pair(
+                dir.path(),
+                files[0].strip_suffix(".sk").unwrap(),
+                &out,
+                "ML-DSA-87",
+                2592,
+            );
+        }
+    }
+}
+
+#[test]
+fn keygen_commands_help_documents_force() {
+    for cmd in ["keygen", "admin-keygen", "tls-keygen"] {
+        let out = run(&[cmd, "--help"]);
+        assert_eq!(out.status.code(), Some(0), "{cmd}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.contains("--force"), "{cmd}: {stdout}");
+        assert!(
+            stdout.contains("Overwrite existing files (the previous key is lost)"),
+            "{cmd}: {stdout}"
+        );
+    }
 }
