@@ -893,6 +893,59 @@ fn keygen_refuses_when_only_one_file_of_the_pair_exists() {
     }
 }
 
+/// A dangling symlink or a directory at the path of either file is refused, with
+/// the directory given as absolute, with a trailing slash or relative.
+#[test]
+fn keygen_refuses_a_dangling_symlink_or_directory_at_either_path() {
+    for (keygen_target, files) in KEYGEN_TARGETS {
+        for name in files {
+            for symlink in [true, false] {
+                let parent = tempdir().unwrap();
+                let dir = parent.path().join("keys");
+                std::fs::create_dir(&dir).unwrap();
+                let path = dir.join(name);
+                let target = parent.path().join("missing");
+                if symlink {
+                    std::os::unix::fs::symlink(&target, &path).unwrap();
+                } else {
+                    std::fs::create_dir(&path).unwrap();
+                }
+                let absolute = dir.to_str().unwrap().to_string();
+                for arg in [&absolute, &format!("{absolute}/"), "keys"] {
+                    let label = format!("{keygen_target} {arg} {name} symlink={symlink}");
+                    let out = cli()
+                        .args(["keygen", keygen_target, arg])
+                        .current_dir(parent.path())
+                        .output()
+                        .unwrap();
+                    assert_eq!(out.status.code(), Some(1), "{label}: {out:?}");
+                    assert!(out.stdout.is_empty(), "{label}: {out:?}");
+                    assert_eq!(
+                        String::from_utf8(out.stderr).unwrap(),
+                        format!(
+                            "Error: refusing to overwrite {}; nothing was written (use --force to overwrite)\n",
+                            Path::new(arg).join(name).display()
+                        ),
+                        "{label}"
+                    );
+                    if symlink {
+                        assert_eq!(std::fs::read_link(&path).unwrap(), target, "{label}");
+                        assert!(!target.exists(), "{label}: target created");
+                    } else {
+                        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0, "{label}");
+                    }
+                    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{label}");
+                    assert_eq!(
+                        std::fs::read_dir(parent.path()).unwrap().count(),
+                        1,
+                        "{label}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn keygen_with_force_replaces_the_pair() {
     for (target, files) in KEYGEN_TARGETS {
@@ -910,8 +963,12 @@ fn keygen_with_force_replaces_the_pair() {
         }
         let [a, b] = files.map(|f| dir.path().join(f));
         if target == "tls" {
-            let crt = std::fs::read_to_string(&a).unwrap();
-            assert!(crt.starts_with("-----BEGIN CERTIFICATE-----"), "{crt}");
+            let build = latticeshield_bridge::tls::build_acceptor;
+            build(&a, &b).unwrap();
+            // Control: the replaced private key does not match the new certificate.
+            let old = dir.path().join("old");
+            std::fs::write(&old, &before[1].1).unwrap();
+            assert!(build(&a, &old).is_err(), "a mismatched pair was accepted");
         } else {
             let sk = keyfile::load_signing_key(&a).unwrap();
             assert_eq!(

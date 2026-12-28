@@ -638,8 +638,10 @@ fn auth_on_logs_only_the_warnings_the_configuration_asks_for() {
     let token_in_toml = format!("{control_plane}install_token = \"t0ken\"\n");
     // (extra TOML, environment, expected warnings)
     type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
-    let cases: [Case; 6] = [
+    let cases: [Case; 7] = [
         ("", &[], &[]),
+        // The environment takes over a token left in the file: no warning.
+        (&token_in_toml, &[("INSTALL_TOKEN", "env-t0ken")], &[]),
         (
             &token_in_toml,
             &[],
@@ -678,6 +680,22 @@ fn auth_on_logs_only_the_warnings_the_configuration_asks_for() {
             assert_eq!(stdout.matches(e).count(), 1, "{label}: {stdout}");
         }
         assert!(!stdout.contains("t0ken"), "token in the log: {stdout}");
+    }
+}
+
+/// `[logging].level` decides what reaches the log, warnings of the configuration
+/// included: `warn` shows the auth-off line and nothing else, `error` nothing.
+#[test]
+fn logging_level_of_the_config_filters_the_startup_log() {
+    for (level, expected) in [("warn", &[AUTH_OFF_WARNING][..]), ("error", &[])] {
+        let dir = tempfile::tempdir().unwrap();
+        let extra =
+            format!("[auth]\nrequire_client_auth = false\n\n[logging]\nlevel = \"{level}\"\n");
+        let out = output_once_listening(dir.path(), &extra, &[], None, level);
+        assert_eq!(config_warnings(&out), expected, "{level}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(stdout.lines().count(), expected.len(), "{level}: {stdout}");
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), "", "{level}");
     }
 }
 
@@ -762,6 +780,59 @@ fn keygen_commands_refuse_when_only_one_file_of_the_pair_exists() {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join(lone), b"lone file").unwrap();
             assert_refused(cmd, dir.path(), &[lone]);
+        }
+    }
+}
+
+/// A dangling symlink or a directory at the path of either file is refused, with
+/// the directory given as absolute, with a trailing slash or relative.
+#[test]
+fn keygen_commands_refuse_a_dangling_symlink_or_directory_at_either_path() {
+    for (cmd, files) in KEYGEN_COMMANDS {
+        for name in files {
+            for symlink in [true, false] {
+                let parent = tempfile::tempdir().unwrap();
+                let dir = parent.path().join("keys");
+                std::fs::create_dir(&dir).unwrap();
+                let path = dir.join(name);
+                let target = parent.path().join("missing");
+                if symlink {
+                    std::os::unix::fs::symlink(&target, &path).unwrap();
+                } else {
+                    std::fs::create_dir(&path).unwrap();
+                }
+                let absolute = dir.to_str().unwrap().to_string();
+                for arg in [&absolute, &format!("{absolute}/"), "keys"] {
+                    let label = format!("{cmd} {arg} {name} symlink={symlink}");
+                    let out = Command::new(BIN)
+                        .args([cmd, arg])
+                        .current_dir(parent.path())
+                        .output()
+                        .unwrap();
+                    assert_eq!(out.status.code(), Some(1), "{label}: {out:?}");
+                    assert!(out.stdout.is_empty(), "{label}: {out:?}");
+                    assert_eq!(
+                        String::from_utf8(out.stderr).unwrap(),
+                        format!(
+                            "Error: no se sobrescribe {}; no se escribio nada (usa --force para sobrescribir)\n",
+                            Path::new(arg).join(name).display()
+                        ),
+                        "{label}"
+                    );
+                    if symlink {
+                        assert_eq!(std::fs::read_link(&path).unwrap(), target, "{label}");
+                        assert!(!target.exists(), "{label}: target created");
+                    } else {
+                        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0, "{label}");
+                    }
+                    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{label}");
+                    assert_eq!(
+                        std::fs::read_dir(parent.path()).unwrap().count(),
+                        1,
+                        "{label}"
+                    );
+                }
+            }
         }
     }
 }
