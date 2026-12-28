@@ -25,12 +25,26 @@ use latticeshield_crypto::suite::suites_for_algorithm;
 use latticeshield_crypto::wire::{
     ErrorFrame, ErrorReason, FrameHeader, MessageType, WireError, HEADER_LEN,
 };
-use latticeshield_crypto::{EncryptedChannel, FrameResult};
+use latticeshield_crypto::{EncryptedChannel, FrameError, FrameResult};
 use rand_core::CryptoRngCore;
 
-/// Limits of `max_frame_size`, the same as in the bridge and native client configuration.
+/// Limits of `max_frame_size`: copies of the literals that `Config::validate` checks in
+/// `latticeshield-bridge/src/config.rs` and `ClientConfig::validate` in
+/// `latticeshield-client/src/config.rs`. No crate exports them as constants, so nothing
+/// checks that the copies agree.
 const MIN_FRAME_SIZE: usize = 1024;
 const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+
+/// `max_frame_size` as JavaScript passes it. A number that is not an integer within the
+/// limits is refused; converting it to `u32` would wrap 2^32 + 1024 to 1024.
+pub(crate) fn frame_size_from_js(number: f64) -> Result<usize, SessionError> {
+    let limits = MIN_FRAME_SIZE as f64..=MAX_FRAME_SIZE as f64;
+    if number.fract() == 0.0 && limits.contains(&number) {
+        Ok(number as usize)
+    } else {
+        Err(SessionError::frame_size(number))
+    }
+}
 
 /// One thing that happened while processing bytes from the bridge.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +82,18 @@ impl SessionError {
 
     fn violation(e: impl std::fmt::Display) -> Self {
         Self::new("protocol_violation", e.to_string())
+    }
+
+    fn frame_size(got: impl std::fmt::Display) -> Self {
+        Self::new(
+            "invalid_max_frame_size",
+            format!("max frame size must be an integer between {MIN_FRAME_SIZE} and {MAX_FRAME_SIZE} bytes, got {got}"),
+        )
+    }
+
+    /// The channel refused to seal a record; the channel's error is the cause.
+    fn sealing(e: FrameError) -> Self {
+        Self::new("internal_error", format!("sealing a record failed: {e}"))
     }
 
     fn dead() -> Self {
@@ -175,10 +201,7 @@ impl ClientSession {
     ) -> Result<(Self, Vec<u8>), SessionError> {
         let key = decode_verifying_key(pinned_key)?;
         if !(MIN_FRAME_SIZE..=MAX_FRAME_SIZE).contains(&max_frame_size) {
-            return Err(SessionError::new(
-                "invalid_max_frame_size",
-                format!("max frame size must be between {MIN_FRAME_SIZE} and {MAX_FRAME_SIZE} bytes, got {max_frame_size}"),
-            ));
+            return Err(SessionError::frame_size(max_frame_size));
         }
         let config = ClientConfig::new(suites_for_algorithm(key.algorithm()), key, None)?;
         let (handshake, client_hello) = ClientHandshake::start(&config, rng)?;
@@ -218,9 +241,9 @@ impl ClientSession {
         };
         let mut out = Vec::new();
         for chunk in data.chunks(self.max_frame_size) {
-            if channel.seal_frame(chunk, &mut out).is_err() {
+            if let Err(e) = channel.seal_frame(chunk, &mut out) {
                 self.fail();
-                return Err(HandshakeError::Internal.into());
+                return Err(SessionError::sealing(e));
             }
         }
         Ok(out)
@@ -282,7 +305,7 @@ impl ClientSession {
                                 let mut answer = Vec::new();
                                 channel
                                     .seal_key_rotate(&salt, &mut answer)
-                                    .map_err(|_| HandshakeError::Internal)?;
+                                    .map_err(SessionError::sealing)?;
                                 events.push(SessionEvent::Send(answer));
                             }
                         }
@@ -321,7 +344,7 @@ impl ClientSession {
         let mut confirmation = Vec::new();
         channel
             .seal_frame(&[], &mut confirmation)
-            .map_err(|_| HandshakeError::Internal)?;
+            .map_err(SessionError::sealing)?;
         events.push(SessionEvent::Send(confirmation));
         events.push(SessionEvent::Established {
             suite: suite.to_string(),
@@ -343,4 +366,40 @@ fn handshake_frame_len(buf: &[u8]) -> Result<Option<usize>, SessionError> {
     };
     let total = HEADER_LEN + FrameHeader::decode(*header)?.body_len;
     Ok((buf.len() >= total).then_some(total))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use latticeshield_crypto::handshake_v2::{server_respond, ServerConfig};
+    use latticeshield_crypto::keyfile::encode_verifying_key;
+    use latticeshield_crypto::sig;
+    use latticeshield_crypto::suite::SuiteId;
+    use rand_core::OsRng;
+
+    /// The public API cannot make the channel refuse to seal, because `seal` splits its
+    /// input at the channel's limit; here that limit is made wrong on purpose.
+    #[test]
+    fn failed_sealing_names_the_phase_and_cause_and_ends_the_session() {
+        let suite = SuiteId::P384MlKem1024;
+        let (key, pinned) = sig::generate(suite.params().signature, &mut OsRng);
+        let (mut session, hello) =
+            ClientSession::start(&encode_verifying_key(&pinned), 1024, &mut OsRng).unwrap();
+        let config = ServerConfig::new(vec![suite], key, None).unwrap();
+        let reply = server_respond(&config, &hello, &mut OsRng).unwrap();
+        session.push(&reply.server_hello, &mut OsRng);
+        session.max_frame_size = 1025;
+
+        let e = session.seal(&[0; 1025]).unwrap_err();
+        assert_eq!(e.code(), "internal_error");
+        assert_eq!(
+            e.message(),
+            "sealing a record failed: invalid frame: payload of 1025 bytes exceeds the channel limit of 1024 bytes"
+        );
+        assert_eq!(session.seal(b"x").unwrap_err().code(), "session_dead");
+        assert_eq!(
+            session.push(b"x", &mut OsRng),
+            [SessionEvent::Error(SessionError::dead())]
+        );
+    }
 }

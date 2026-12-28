@@ -52,7 +52,7 @@ fn session_objects_and_errors_seen_from_javascript() {
     ] {
         let key = SigningKey::from_seed(suite.params().signature, &[7; 32]).unwrap();
         let pinned = key.verifying_key();
-        let started = WasmClientSession::start(&encode_verifying_key(&pinned), MAX as u32).unwrap();
+        let started = WasmClientSession::start(&encode_verifying_key(&pinned), MAX as f64).unwrap();
         let session = get(&started, "session");
         let message = thrown(call(&session, "seal", b"early"));
         assert!(message.starts_with("not_established: "), "{message}");
@@ -105,6 +105,35 @@ fn session_objects_and_errors_seen_from_javascript() {
         let message = thrown(call(&session, "seal", b"x"));
         assert!(message.starts_with("session_dead: "), "{message}");
     }
-    let message = thrown(WasmClientSession::start(b"LSK2", MAX as u32));
+    let message = thrown(WasmClientSession::start(b"LSK2", MAX as f64));
     assert!(message.starts_with("invalid_pinned_key: "), "{message}");
+}
+
+#[wasm_bindgen_test]
+fn start_refuses_a_size_that_is_not_an_integer_in_range() {
+    let key = SigningKey::from_seed(SuiteId::X25519MlKem768.params().signature, &[7; 32]).unwrap();
+    let pinned = encode_verifying_key(&key.verifying_key());
+    let started = WasmClientSession::start(&pinned, MAX as f64).unwrap();
+    // Through the JavaScript class, so the number crosses the generated glue.
+    let class = get(&get(&started, "session"), "constructor");
+    let method: Function = get(&class, "start").dyn_into().unwrap();
+    let start = |size: f64| method.call2(&class, &Uint8Array::from(&pinned[..]), &size.into());
+
+    for (size, shown) in [
+        (4294968320.0, "4294968320"),
+        (1024.5, "1024.5"),
+        (-1.0, "-1"),
+        (f64::NAN, "NaN"),
+        (f64::INFINITY, "inf"),
+        (0.0, "0"),
+    ] {
+        assert_eq!(
+            thrown(start(size)),
+            format!("invalid_max_frame_size: max frame size must be an integer between 1024 and 16777216 bytes, got {shown}")
+        );
+    }
+    for size in [1024.0, 16777216.0] {
+        let started = start(size).unwrap();
+        assert!(!bytes(&started, "client_hello").is_empty(), "{size}");
+    }
 }

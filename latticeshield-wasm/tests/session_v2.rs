@@ -262,7 +262,7 @@ fn defective_pinned_key_file_is_named() {
 }
 
 #[test]
-fn max_frame_size_has_the_limits_of_the_native_client() {
+fn max_frame_size_outside_1024_bytes_to_16_mib_is_refused() {
     let start = |max| ClientSession::start(&pinned(S1), max, &mut rng(1));
     for max in [1024, 16 * 1024 * 1024] {
         assert!(start(max).is_ok(), "{max}");
@@ -271,7 +271,7 @@ fn max_frame_size_has_the_limits_of_the_native_client() {
         let e = start(max).err().unwrap();
         assert_eq!(
             e.to_string(),
-            format!("invalid_max_frame_size: max frame size must be between 1024 and 16777216 bytes, got {max}")
+            format!("invalid_max_frame_size: max frame size must be an integer between 1024 and 16777216 bytes, got {max}")
         );
         assert_eq!(e.code(), "invalid_max_frame_size");
     }
@@ -370,6 +370,17 @@ fn fragmentation_sweep(every_offset: bool) {
 }
 
 #[test]
+fn record_waits_for_its_last_byte() {
+    for suite in [S1, S2] {
+        let (mut s, mut bridge) = established(suite);
+        let wire = record(&mut bridge, b"whole");
+        let (head, last) = wire.split_at(wire.len() - 1);
+        assert_eq!(push(&mut s, head), []);
+        assert_eq!(push(&mut s, last), [data(b"whole")]);
+    }
+}
+
+#[test]
 fn seal_splits_large_input_in_order() {
     for suite in [S1, S2] {
         let (mut s, mut bridge) = established(suite);
@@ -438,6 +449,44 @@ fn each_bridge_rotation_is_answered_exactly_once() {
     }
 }
 
+#[test]
+fn rotations_in_a_row_are_each_answered_once() {
+    for suite in [S1, S2] {
+        let (mut s, mut bridge) = established(suite);
+        let wire = [1, 2, 3].map(|salt| rotate(&mut bridge, salt)).concat();
+        let events = push(&mut s, &wire);
+        assert_eq!(events.len(), 3, "{events:?}");
+        for event in &events {
+            let SessionEvent::Send(answer) = event else {
+                panic!("{events:?}");
+            };
+            assert!(matches!(
+                bridge.open_frame(answer).unwrap(),
+                FrameResult::KeyRotate(_)
+            ));
+        }
+        assert!(!bridge.send_epoch_behind());
+        let down = record(&mut bridge, b"down");
+        assert_eq!(push(&mut s, &down), [data(b"down")]);
+        let up = s.seal(b"up").unwrap();
+        assert_eq!(open(&mut bridge, &up), [b"up".to_vec()]);
+    }
+}
+
+#[test]
+fn replayed_rotation_is_refused_after_its_first_answer() {
+    for suite in [S1, S2] {
+        let rotation = rotate(&mut established(suite).1, 1);
+        // In a later call, then in the same one.
+        let mut s = established(suite).0;
+        let answer = push(&mut s, &rotation);
+        assert!(matches!(&answer[..], [SessionEvent::Send(_)]));
+        assert_fails(&mut s, &rotation, "protocol_violation");
+        let mut s = established(suite).0;
+        assert_fails_after(&mut s, &rotation.repeat(2), &answer, "protocol_violation");
+    }
+}
+
 // ── Failures ─────────────────────────────────────────────────────────────────
 
 #[test]
@@ -446,6 +495,19 @@ fn server_hello_signed_with_another_key_is_refused() {
         let (mut s, m1) = begin(suite);
         let (m2, _) = respond(suite, 8, &m1);
         assert_fails(&mut s, &m2, "server_auth_failed");
+    }
+}
+
+#[test]
+fn genuine_server_hello_of_another_session_is_refused() {
+    for (suite, other) in [(S1, S2), (S2, S1)] {
+        // Same bridge key and suite, answering another ClientHello.
+        let (_, m1) = ClientSession::start(&pinned(suite), MAX, &mut rng(9)).unwrap();
+        let (m2, _) = respond(suite, 7, &m1);
+        assert_fails(&mut begin(suite).0, &m2, "server_auth_failed");
+        // A suite this build knows but this session did not offer.
+        let (m2, _) = respond(other, 7, &begin(other).1);
+        assert_fails(&mut begin(suite).0, &m2, "protocol_violation");
     }
 }
 
@@ -600,6 +662,15 @@ fn bridge_error_frame_gives_the_code_of_its_reason() {
             let first = record(&mut bridge, b"x");
             assert_eq!(push(&mut s, &first), [data(b"x")]);
             assert_fails(&mut s, &frame, "protocol_violation");
+            // Also when that record gave no event, or was a rotation.
+            let (mut s, mut bridge) = established(suite);
+            let empty = record(&mut bridge, b"");
+            assert_eq!(push(&mut s, &empty), []);
+            assert_fails(&mut s, &frame, "protocol_violation");
+            let (mut s, mut bridge) = established(suite);
+            let rotation = rotate(&mut bridge, 1);
+            assert_eq!(push(&mut s, &rotation).len(), 1);
+            assert_fails(&mut s, &frame, "protocol_violation");
         }
     }
 }
@@ -607,13 +678,16 @@ fn bridge_error_frame_gives_the_code_of_its_reason() {
 #[test]
 fn bridge_that_requires_a_client_key_is_refused() {
     for suite in [S1, S2] {
-        let (mut s, m1) = begin(suite);
-        let accepted = Some(vec![key(suite, 20).verifying_key()]);
-        let config = ServerConfig::new(vec![suite], key(suite, 7), accepted).unwrap();
-        let m2 = server_respond(&config, &m1, &mut rng(2))
-            .unwrap()
-            .server_hello;
-        assert_fails(&mut s, &m2, "client_key_required");
+        // The demand counts only from the bridge that holds the pinned key.
+        for (tag, code) in [(7, "client_key_required"), (8, "server_auth_failed")] {
+            let (mut s, m1) = begin(suite);
+            let accepted = Some(vec![key(suite, 20).verifying_key()]);
+            let config = ServerConfig::new(vec![suite], key(suite, tag), accepted).unwrap();
+            let m2 = server_respond(&config, &m1, &mut rng(2))
+                .unwrap()
+                .server_hello;
+            assert_fails(&mut s, &m2, code);
+        }
     }
 }
 

@@ -15,7 +15,7 @@ This is the browser-ready version of the LatticeShield security math. Browsers c
 
 `WasmClientSession` is the whole browser side of protocol v2 in one object. It is built on `latticeshield-crypto`, the same code the bridge and the desktop client run, so nothing about the protocol is written twice. The page never sees a key: it only moves bytes between the socket and the object. The older `wasm_*` functions belong to protocol v1 and stay until the SDK no longer uses them.
 
-- `WasmClientSession.start(pinned_key, max_frame_size)` returns `{ session, client_hello }`. `pinned_key` is the bridge's verifying-key file (`LSK2`), and its algorithm decides the suite that is offered. `max_frame_size` is the bridge's setting of that name (1024 to 16777216). Send `client_hello` first.
+- `WasmClientSession.start(pinned_key, max_frame_size)` returns `{ session, client_hello }`. `pinned_key` is the bridge's verifying-key file (`LSK2`), and its algorithm decides the suite that is offered. `max_frame_size` is the bridge's setting of that name (an integer from 1024 to 16777216; any other number is refused, never rounded or wrapped). Send `client_hello` first.
 - `session.push(bytes)` takes whatever arrived from the socket, cut in any way, and returns a list of plain objects in order: `{ type: "send", bytes }` (send these bytes), `{ type: "established", suite, fingerprint }` (the bridge proved its identity), `{ type: "data", bytes }` (decrypted application data) and `{ type: "error", code, message }` (the session failed). Key confirmation and the answer to a key rotation come out as `send` events.
 - `session.seal(data)` returns the encrypted bytes to send. Large input is split into several records. Called before `established`, it throws `not_established` and the session goes on.
 
@@ -28,7 +28,7 @@ Send every returned byte, in the order it was returned: a missing record makes t
 | Code | Meaning |
 |---|---|
 | `invalid_pinned_key` | The pinned key is not a usable `LSK2` verifying-key file; the message names the defect |
-| `invalid_max_frame_size` | The maximum frame size is out of range |
+| `invalid_max_frame_size` | The maximum frame size is not an integer in range |
 | `server_auth_failed` | The bridge does not hold the pinned key, or the handshake was changed on the way |
 | `client_key_required` | The bridge requires a client key; a browser session has none |
 | `bridge_no_acceptable_suite`, `bridge_unsupported_version`, `bridge_malformed_message`, `bridge_authentication_failed`, `bridge_client_auth_required`, `bridge_unknown_error` | The bridge refused and said why. This message is not authenticated |
