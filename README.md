@@ -8,13 +8,13 @@
   <img src="https://img.shields.io/badge/rust-1.75%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.75+">
   <img src="https://img.shields.io/badge/tests-631_passing-brightgreen?style=for-the-badge" alt="631 tests passing">
   <img src="https://img.shields.io/badge/no_FFI-pure_Rust-blue?style=for-the-badge" alt="No FFI — pure Rust">
-  <img src="https://img.shields.io/badge/PQC-ML--KEM--768_%2B_ML--DSA--65-blueviolet?style=for-the-badge" alt="PQC: ML-KEM-768 + ML-DSA-65">
+  <img src="https://img.shields.io/badge/PQC-ML--KEM--1024_%2B_ML--DSA--87-blueviolet?style=for-the-badge" alt="PQC: ML-KEM-1024 + ML-DSA-87">
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=for-the-badge" alt="Apache-2.0">
 </p>
 
 > A quantum-safe reverse proxy written in **pure Rust** — no FFI, no OpenSSL, no `oqs-rs`.
 
-Add post-quantum encryption to any TCP service **without changing your application code**. LatticeShield runs as a sidecar: your clients connect to the bridge, traffic is encrypted in transit with a hybrid **X25519 + ML-KEM-768 + AES-256-GCM** channel, decrypted at the bridge, and forwarded to your backend over localhost. The bridge also authenticates itself to clients with **ML-DSA-65** signatures so clients can cryptographically verify they are talking to the real server.
+Add post-quantum encryption to any TCP service **without changing your application code**. LatticeShield runs as a sidecar: your clients connect to the bridge, traffic is encrypted in transit with a hybrid **P-384 + ML-KEM-1024 + AES-256-GCM** channel (default suite; **X25519 + ML-KEM-768** is available as a second suite), decrypted at the bridge, and forwarded to your backend over localhost. The bridge also authenticates itself to clients with **ML-DSA-87** signatures (ML-DSA-65 for the second suite) so clients can cryptographically verify they are talking to the real server. The default suite implements the CNSA 2.0 parameter sets.
 
 **[→ Get running in 10 minutes](QUICKSTART.md)**
 
@@ -62,7 +62,7 @@ WireGuard uses Curve25519, which is broken by Shor's algorithm on a quantum comp
 
 **Why not TLS 1.3 with post-quantum extensions?**
 
-You can — Cloudflare, Chrome, and some servers already negotiate X25519Kyber768 in TLS 1.3. But that only protects the key exchange, not the server identity (still ECDSA or RSA). LatticeShield replaces both: key exchange (X25519 + ML-KEM-768) and server authentication (ML-DSA-65). It also works for raw TCP, not just HTTPS.
+You can — Cloudflare, Chrome, and some servers already negotiate X25519MLKEM768 in TLS 1.3. But that only protects the key exchange, not the server identity (still ECDSA or RSA). LatticeShield replaces both: key exchange (P-384 + ML-KEM-1024 by default, or X25519 + ML-KEM-768) and server authentication (ML-DSA-87, or ML-DSA-65). It also works for raw TCP, not just HTTPS.
 
 **Why not Cloudflare or a CDN that already does PQC?**
 
@@ -72,8 +72,8 @@ Because your traffic goes through their infrastructure and their keys. LatticeSh
 
 | | LatticeShield | WireGuard | Cloudflare WARP | Nginx + BoringSSL PQ TLS | Raw TLS 1.3 |
 |---|---|---|---|---|---|
-| **Key exchange** | X25519 + ML-KEM-768 (hybrid PQC) | Curve25519 | X25519 | X25519 + Kyber (draft) | X25519 / ECDH |
-| **Server auth** | ML-DSA-65 (PQC signature) | Static public keys | ECDSA | ECDSA / RSA | ECDSA / RSA |
+| **Key exchange** | P-384 + ML-KEM-1024 or X25519 + ML-KEM-768 (hybrid PQC) | Curve25519 | X25519 | X25519MLKEM768 | X25519 / ECDH |
+| **Server auth** | ML-DSA-87 or ML-DSA-65 (PQC signature) | Static public keys | ECDSA | ECDSA / RSA | ECDSA / RSA |
 | **Transport** | Any TCP service | IP-layer VPN | HTTPS proxy | HTTPS only | HTTPS only |
 | **Root required** | No | Yes (kernel / TUN) | No (client app) | No | No |
 | **PQC-safe today** | Yes — both KEM + sig | No | Partial — KEM only | Partial — KEM only | No |
@@ -82,7 +82,7 @@ Because your traffic goes through their infrastructure and their keys. LatticeSh
 
 **Is this production-ready?**
 
-The cryptographic primitives use audited upstream crates (`libcrux-ml-dsa`, `ml-kem`, `x25519-dalek`). The protocol design and integration code are self-reviewed — no third-party audit has been performed. Treat it as production-capable but deploy with that in mind: run it behind a firewall, monitor `/metrics`, and keep `server.sk` off the internet.
+The cryptographic primitives come from upstream crates (`libcrux-ml-dsa`, `ml-kem`, `p384`, `x25519-dalek`). The protocol design and integration code are self-reviewed — the project holds no validation or certification and has had no third-party audit. Treat it as production-capable but deploy with that in mind: run it behind a firewall, monitor `/metrics`, and keep `server.sk` off the internet.
 
 ---
 
@@ -90,7 +90,7 @@ The cryptographic primitives use audited upstream crates (`libcrux-ml-dsa`, `ml-
 
 NIST finalized three post-quantum cryptography standards in 2024 (FIPS 203 ML-KEM, FIPS 204 ML-DSA, FIPS 205 SLH-DSA). Classical ECDH and RSA are broken by Shor's algorithm on a sufficiently large quantum computer. "Harvest now, decrypt later" attacks are already happening: adversaries collect encrypted traffic today intending to decrypt it once quantum hardware matures.
 
-LatticeShield uses a **hybrid model** (X25519 + ML-KEM-768) so sessions are protected by both classical and post-quantum algorithms simultaneously. Breaking the session requires breaking both — classical cryptography keeps you safe today; post-quantum keeps your historical traffic safe when quantum hardware arrives.
+LatticeShield uses a **hybrid model** (P-384 + ML-KEM-1024 by default, or X25519 + ML-KEM-768) so sessions are protected by both classical and post-quantum algorithms simultaneously. Breaking the session requires breaking both — classical cryptography keeps you safe today; post-quantum keeps your historical traffic safe when quantum hardware arrives.
 
 ---
 
@@ -107,7 +107,7 @@ LatticeShield uses a **hybrid model** (X25519 + ML-KEM-768) so sessions are prot
 | What the bridge guarantees | What it does NOT change |
 |---|---|
 | Traffic between client and bridge is quantum-safe encrypted | Your **backend** receives plain TCP — zero backend code changes |
-| The server is cryptographically authenticated (ML-DSA-65) | Your existing HTTP, gRPC, or custom protocol passes through unchanged |
+| The server is cryptographically authenticated (ML-DSA-87 or ML-DSA-65) | Your existing HTTP, gRPC, or custom protocol passes through unchanged |
 | Clients can optionally prove their identity too (mutual auth) | The bridge is transparent — it relays bytes, not HTTP |
 | Every session uses fresh ephemeral keys (perfect forward secrecy) | No kernel modules, no eBPF, no sidecars that need root |
 
@@ -153,7 +153,11 @@ An attestation proves where a binary was built, not that the code is trustworthy
 latticeshield-bridge keygen ./keys
 ```
 
-This creates two files: `server.sk` (private, mode 0600) and `server.vk` (public, 1952 bytes). The bridge uses `server.sk` to sign a hello message at the start of every session. Clients use `server.vk` to verify that signature — this is the only thing that stops an impostor from pretending to be your bridge. Treat `server.sk` like a password: never commit it, never copy it over HTTP.
+This creates two files: `server.sk` (private, mode 0600) and `server.vk` (public). Both are v2 key files (`LSK2` header) holding an ML-DSA-87 key; pass `--algorithm ml-dsa-65` for the `x25519-mlkem768` suite. The bridge uses `server.sk` to sign its hello message in every session. Clients use `server.vk` to verify that signature — this is the only thing that stops an impostor from pretending to be your bridge. Treat `server.sk` like a password: never commit it, never copy it over HTTP.
+
+> **Upgrading from 0.4.0 or earlier**: key files from those versions are refused. Generate new key pairs (server, client and admin) and give every client the new `server.vk`. A new ML-DSA-65 key works only with `allowed_suites = ["x25519-mlkem768"]` on the bridge and `suites = ["x25519-mlkem768"]` on the client.
+
+The server, client and admin keys must all use the same algorithm: generate them with the same `--algorithm` value.
 
 ### 3. Write a config
 
@@ -165,8 +169,13 @@ backend_addr     = "127.0.0.1:8080"  # your app is already here
 
 [crypto]
 signing_key_path = "./keys/server.sk"
+
+[auth]
+require_client_auth = false          # local testing only: any client is accepted
 EOF
 ```
+
+> **For real use, require client authentication**: generate a client key pair (`latticeshield keygen client <dir>`), set `[auth].client_vk_path` to its `client.vk` on the bridge and `[client].client_sk_path` to its `client.sk` on the client, and remove `require_client_auth = false`.
 
 `backend_addr` is wherever your app is listening right now. The bridge decrypts client traffic and forwards raw bytes to your app — no code changes, no new dependencies on the backend side.
 
@@ -192,7 +201,7 @@ COPY keys/server.vk /etc/latticeshield/server.vk
 
 Every client needs `server.vk` before it can connect. Ship it out-of-band — SSH, config management, Docker image, whatever fits your deployment. Never fetch it over the same connection it protects; that would defeat the authentication entirely. A client that has the wrong VK (or no VK) will reject the handshake.
 
-> **Mutual client authentication** is off by default — the config above has no `[auth]` section so the bridge accepts any client. A `WARN` is logged at startup to remind you. For production deployments with mutual auth enabled see **[QUICKSTART.md](QUICKSTART.md)**.
+> **Mutual client authentication** is required by default: without `[auth].client_vk_path` the bridge refuses to start unless `require_client_auth = false` is set (local testing only), as in the config above. Then it accepts any client. For real use, follow the note in [step 3](#3-write-a-config); the settings are described in [`[auth]`](#auth).
 
 ---
 
@@ -205,7 +214,7 @@ Every client needs `server.vk` before it can connect. Ship it out-of-band — SS
 | QUIC (UDP) | `0.0.0.0:8441` | `[quic]` | `quic.enabled = true` |
 | WebSocket (WSS) | `0.0.0.0:8446` | `[websocket]` | `websocket.enabled = true` |
 | Prometheus metrics | `0.0.0.0:8444` | `[metrics]` | Always on (plain HTTP) |
-| Admin PQC | `0.0.0.0:8445` | `[admin]` | `admin.enabled = true` |
+| Admin PQC | `127.0.0.1:8445` | `[admin]` | `admin.enabled = true` |
 
 All ports must be distinct. The bridge validates for collisions at startup and refuses to start if any two listeners share a port.
 
@@ -225,9 +234,10 @@ max_connections_per_ip  = 50
 
 [crypto]
 signing_key_path        = "./keys/server.sk"
+allowed_suites          = ["p384-mlkem1024"]   # and/or "x25519-mlkem768"
 
 [auth]
-client_vk_path          = "./keys/client.vk"   # omit to disable mutual auth
+client_vk_path          = "./keys/client.vk"   # required while require_client_auth = true
 # require_client_auth   = false                 # default: true
 
 [tls]
@@ -264,6 +274,7 @@ endpoint                 = "https://cp.example.com"
 agent_name               = ""           # defaults to $HOSTNAME
 heartbeat_interval_secs  = 30
 install_token            = ""           # or set $INSTALL_TOKEN env var
+cloud_vk_path            = "./keys/cloud.vk"   # required when enabled = true
 
 [key_rotation]
 enabled              = false
@@ -285,24 +296,25 @@ listen_addr             = "0.0.0.0:8444"
 | `backend_addr` | `"127.0.0.1:8080"` | valid socket addr | Destination backend — receives plain TCP |
 | `max_frame_size` | `65536` | 1024–16 777 216 | Maximum AES-256-GCM frame size in bytes |
 | `handshake_timeout_secs` | `10` | ≥ 1 | Seconds allowed to complete the PQC handshake. Applies only to the handshake phase — relay has no timeout |
-| `max_connections_per_ip` | `50` | ≥ 1 | Per-source-IP connection cap. Excess connections are dropped immediately to prevent CPU exhaustion from ML-DSA-65 signature generation under flood |
+| `max_connections_per_ip` | `50` | ≥ 1 | Per-source-IP connection cap. Excess connections are dropped immediately to prevent CPU exhaustion from ML-DSA signature generation under flood |
 
 ### [crypto]
 
 | Field | Default | Required | Description |
 |---|---|---|---|
-| `signing_key_path` | `"./keys/server.sk"` | yes | Path to the ML-DSA-65 signing key (binary, 4032 bytes). Generated by `keygen`. The file must have mode `0600` — the bridge refuses to load a key with looser permissions |
+| `signing_key_path` | `"./keys/server.sk"` | yes | Path to the signing key (v2 key file, ML-DSA-87 or ML-DSA-65). Generated by `keygen`. The bridge refuses to load a key that group or others can access (use mode `0600`) |
+| `allowed_suites` | `["p384-mlkem1024"]` | — | Suites the bridge accepts: `p384-mlkem1024` (needs an ML-DSA-87 key) and `x25519-mlkem768` (needs an ML-DSA-65 key). The bridge refuses to start when its key cannot serve any listed suite |
 
-The verifying key (`server.vk`) is loaded automatically from the same directory as `signing_key_path`. It is distributed to clients out-of-band — it is never transmitted over the wire. See [VK-share](#vk-share) for how to distribute the verifying key to browser clients automatically.
+The verifying key (`server.vk`) is loaded automatically from next to `signing_key_path` (same name, `.vk` extension). It is distributed to clients out-of-band — it is never transmitted over the wire. See [VK-share](#vk-share) for how to distribute the verifying key to browser clients automatically.
 
 ### [auth]
 
 | Field | Default | Required | Description |
 |---|---|---|---|
-| `client_vk_path` | — | no | Path to the client's ML-DSA-65 verifying key (1952 bytes). When present, the bridge requires every client to prove its identity during the PQC handshake |
-| `require_client_auth` | `true` | — | When `client_vk_path` is omitted, set this to `false` explicitly to suppress the startup warning. Omitting this field while also omitting `client_vk_path` logs a `WARN` at startup |
+| `client_vk_path` | — | when `require_client_auth = true` | Path to the client's verifying key (`client.vk`, v2 key file). The bridge requires every client to prove its identity during the PQC handshake |
+| `require_client_auth` | `true` | — | When `true` and `client_vk_path` is missing, the bridge refuses to start. Set it to `false` to accept clients without authentication (`client_vk_path` is then ignored) |
 
-Omitting the `[auth]` section entirely disables mutual authentication. A `WARN` is emitted at startup to remind operators that client identity is not being verified.
+Omitting the `[auth]` section keeps `require_client_auth = true`, so the bridge refuses to start until `client_vk_path` is set or authentication is turned off. With authentication off, the bridge accepts any client and does not verify its identity.
 
 ### [tls]
 
@@ -313,7 +325,7 @@ Omitting the `[auth]` section entirely disables mutual authentication. A `WARN` 
 | `cert_path` | `"./keys/tls.crt"` | when enabled | PEM certificate |
 | `key_path` | `"./keys/tls.key"` | when enabled | PEM private key |
 
-Generate a self-signed cert for development: `latticeshield-bridge tls-keygen ./keys`
+Generate a self-signed cert for development: `latticeshield keygen tls ./keys`
 
 ### [quic]
 
@@ -342,17 +354,17 @@ Origins are normalized per RFC 6454 (`scheme://host:port`). The comparison is ex
 
 ### [admin]
 
-The admin channel accepts a single PQC-authenticated TCP connection, reads one JSON command, responds, and closes. Mutual ML-DSA-65 authentication is mandatory.
+The admin channel accepts a single PQC-authenticated TCP connection, reads one JSON command, responds, and closes. The connecting peer must authenticate with the key in `control_plane_vk_path`; the bridge authenticates with its server key.
 
 | Field | Default | Required | Description |
 |---|---|---|---|
 | `enabled` | `false` | — | Activate the admin listener |
 | `listen_addr` | `"127.0.0.1:8445"` | — | TCP address. Default is loopback — change only if the control plane runs on a separate host, and firewall accordingly |
-| `control_plane_vk_path` | — | when enabled | ML-DSA-65 verifying key of the control plane |
+| `control_plane_vk_path` | — | when enabled | Verifying key of the control plane (`admin.vk`); the bridge refuses to start without it when the admin listener is enabled |
 | `rate_limit_per_second` | `5` | — | Max admin commands per second |
 | `handshake_timeout_secs` | `10` | — | PQC handshake timeout |
 
-Generate an admin keypair: `latticeshield-bridge admin-keygen ./keys`  
+Generate an admin keypair: `latticeshield-bridge admin-keygen ./keys` (ML-DSA-87 by default, `--algorithm ml-dsa-65` for `x25519-mlkem768`)  
 Place `admin.vk` in `control_plane_vk_path` on the bridge; keep `admin.sk` on the control plane.
 
 ### [control_plane]
@@ -364,6 +376,7 @@ Place `admin.vk` in `control_plane_vk_path` on the bridge; keep `admin.sk` on th
 | `agent_name` | `""` | Bridge identifier. Defaults to `$HOSTNAME` if empty |
 | `heartbeat_interval_secs` | `30` | Seconds between heartbeats (floor: 5) |
 | `install_token` | `""` | Registration token. Also readable from `$INSTALL_TOKEN` |
+| `cloud_vk_path` | — | Cloud verifying key (v2 key file). Required when `enabled = true`: the bridge refuses to start without it and executes only cloud commands whose signature verifies under this key |
 
 Heartbeat failures are non-fatal — the bridge continues serving traffic if the control plane is unreachable.
 
@@ -375,7 +388,7 @@ Heartbeat failures are non-fatal — the bridge continues serving traffic if the
 | `max_bytes_per_key` | `10737418240` | ≥ 1 MiB | Bytes encrypted before rotating (10 GiB default) |
 | `max_seconds_per_key` | `86400` | ≥ 60 | Seconds before forcing rotation (24 h default) |
 
-Each direction (client → bridge, bridge → client) has its own AES-256-GCM key, derived from the session key with HKDF-SHA256 (`latticeshield-v1-traffic-c2s` / `latticeshield-v1-traffic-s2c`). Key rotation uses HKDF-SHA256 ratcheting, separately for each direction: each new key is derived from that direction's current key + a random 32-byte nonce. The old keys are zeroized immediately. Rotation can also be triggered manually via the admin channel (`Rotate` command).
+Each direction (client → bridge, bridge → client) has its own AES-256-GCM key from the handshake key schedule (HKDF-SHA384 for `p384-mlkem1024`, HKDF-SHA256 for `x25519-mlkem768`). Rotation is per direction: a side rotates its own sending key by sending a KEY_ROTATE frame with a random 32-byte salt, and both sides ratchet that direction's key with the suite's HKDF (`latticeshield-v2 key rotation c2s` / `s2c`). The old keys are zeroized. Rotation can also be triggered manually via the admin channel (`Rotate` command).
 
 ### [logging]
 
@@ -411,18 +424,19 @@ The endpoint responds on `GET /metrics` with Prometheus text format. It returns 
 # Start the bridge
 latticeshield-bridge run [--config <path>]          # default: ./config.toml
 
-# Generate ML-DSA-65 server keypair
-latticeshield-bridge keygen <dir>
+# Generate server keypair (ML-DSA-87 by default)
+latticeshield-bridge keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65]
 # → <dir>/server.sk  (permissions 0600)
 # → <dir>/server.vk  (permissions 0644)
 
 # Generate self-signed TLS certificate (development)
+# Needs a bridge built with `--features tls-keygen`; `latticeshield keygen tls <dir>` always works
 latticeshield-bridge tls-keygen <dir>
 # → <dir>/tls.crt
 # → <dir>/tls.key
 
-# Generate admin channel ML-DSA-65 keypair
-latticeshield-bridge admin-keygen <dir>
+# Generate admin channel keypair (ML-DSA-87 by default)
+latticeshield-bridge admin-keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65]
 # → <dir>/admin.sk  (permissions 0600)
 # → <dir>/admin.vk  (permissions 0644)
 ```
@@ -430,14 +444,14 @@ latticeshield-bridge admin-keygen <dir>
 ### `latticeshield` — unified key management CLI
 
 ```sh
-# Generate keypairs
+# Generate keypairs (<dir> defaults to ./keys; --algorithm ml-dsa-87|ml-dsa-65, default ml-dsa-87)
 latticeshield keygen server <dir>   # server.sk (0600) + server.vk (0644)
 latticeshield keygen client <dir>   # client.sk (0600) + client.vk (0644)
 latticeshield keygen tls <dir>      # tls.crt + tls.key (self-signed, dev only)
 
 # Inspect a verifying key
 latticeshield vk-info ./keys/server.vk
-# → File, Size (1952 bytes), SHA-256 fingerprint
+# → File, Algorithm, Size (raw verifying key), SHA-384 fingerprint
 
 # Request a one-time VK download URL via the PQC admin channel
 latticeshield vk-share \
@@ -454,6 +468,8 @@ latticeshield-client --config ./latticeshield-client.toml
 ```
 
 Accepts local TCP connections and forwards them to the bridge using the full PQC handshake — for server-to-server scenarios where you can't modify the originating service.
+
+`[client].suites` lists the suites offered to the bridge (default `["p384-mlkem1024"]`; it must share a suite with the bridge's `[crypto].allowed_suites`), and `[client].client_sk_path` points to `client.sk` (with `client.vk` next to it) when the bridge requires client authentication. A pinned `server.vk` that cannot match any listed suite stops the client at startup. The client key and the admin key must use the same algorithm as the server key; a mismatch is refused.
 
 **Auto-reconnect** (opt-in): when the bridge drops a session, the client silently reconnects with exponential backoff. Every reconnect performs a fresh full PQC handshake — no session resumption, no key reuse.
 
@@ -484,6 +500,8 @@ while let Some(event) = rx.recv().await {
 ---
 
 ## Browser SDK (`@latticeshield/js`)
+
+> **Protocol note**: `@latticeshield/js` 0.4.0 speaks the previous protocol and cannot connect to a bridge built from `main`, which speaks protocol v2 only.
 
 Browsers can connect to LatticeShield directly — no plugin, no native agent. The bridge WebSocket listener (`:8446`) speaks the same hybrid PQC handshake as the Rust client. All crypto runs inside a Web Worker backed by a WASM module so session keys never touch the main thread.
 
@@ -529,13 +547,13 @@ The `serverVkBytes` must be pinned at build time — never fetched at runtime. S
 
 ## VK-share
 
-Browser clients need the server verifying key (`server.vk`) before they can open a session. Hardcoding the 1952-byte key at build time is the most secure option, but LatticeShield also provides a **VK-share** mechanism for dynamic distribution: the bridge generates a short-lived one-time URL that a client can use to retrieve the key over HTTPS.
+Browser clients need the server verifying key (`server.vk`) before they can open a session. Hardcoding the key at build time is the most secure option, but LatticeShield also provides a **VK-share** mechanism for dynamic distribution: the bridge generates a short-lived one-time URL that a client can use to retrieve the key over HTTPS.
 
 ### How it works
 
 1. A control-plane operator sends a `GetVkToken` command to the admin channel (`:8445`). The bridge returns a random token.
-2. The client fetches `GET https://bridge.example.com:8440/vk/<token>` — the TLS listener serves the raw verifying key bytes.
-3. The token is single-use and expires after 10 minutes. If the token is unknown or expired the bridge returns `404`. The token store is capped at 1000 entries; new requests return `429` when the cap is reached.
+2. The client fetches `GET https://bridge.example.com:8440/vk/<token>` — the TLS listener answers with JSON: `server_vk` (the hex-encoded `server.vk` key file), `algorithm` and `fingerprint` (SHA-384).
+3. The token is single-use and expires after 10 minutes. An unknown token returns `404`; an expired or already used token returns `410`. The token store is capped at 1000 entries; when the cap is reached the admin channel answers new requests with an error.
 
 ### When to use VK-share
 
@@ -559,7 +577,7 @@ latticeshield vk-share \
 
 # Client fetches the verifying key
 curl https://bridge.example.com:8440/vk/a3f8...
-# → raw 1952-byte binary (application/octet-stream)
+# → {"server_vk":"<hex>","algorithm":"ML-DSA-87","fingerprint":"<sha-384 hex>"} (application/json)
 ```
 
 ---
@@ -570,51 +588,60 @@ curl https://bridge.example.com:8440/vk/a3f8...
 
 | Role | Algorithm | Standard |
 |---|---|---|
-| Key encapsulation | ML-KEM-768 | NIST FIPS 203 |
-| Classical key exchange | X25519 | RFC 7748 |
-| Key derivation | HKDF-SHA256 | RFC 5869 |
+| Key encapsulation | ML-KEM-1024 (default suite) / ML-KEM-768 | NIST FIPS 203 |
+| Classical key exchange | P-384 (default suite) / X25519 | NIST SP 800-56A / RFC 7748 |
+| Key derivation | HKDF-SHA384 (default suite) / HKDF-SHA256 | RFC 5869 |
 | Symmetric encryption | AES-256-GCM | NIST SP 800-38D |
-| Server/client signatures | ML-DSA-65 | NIST FIPS 204 |
-| Signing domain separator | `"latticeshield-v1"` | FIPS 204 §5.2 |
+| Server/client signatures | ML-DSA-87 (default suite) / ML-DSA-65 | NIST FIPS 204 |
+| Signing context strings | `"latticeshield-v2-server-hello"`, `"latticeshield-v2-client-auth"`, … | FIPS 204 §5.2 |
 
-All primitives are pure Rust — no C FFI, no OpenSSL, no `oqs-rs`. Crypto crates: [`libcrux-ml-dsa`](https://crates.io/crates/libcrux-ml-dsa) (=0.0.12, ML-DSA-65), [`ml-kem`](https://crates.io/crates/ml-kem) (ML-KEM-768), [`x25519-dalek`](https://crates.io/crates/x25519-dalek), [`aes-gcm`](https://crates.io/crates/aes-gcm), [`hkdf`](https://crates.io/crates/hkdf).
+Suites: `p384-mlkem1024` (0x0002, default; implements the CNSA 2.0 parameter sets) and `x25519-mlkem768` (0x0001). All primitives are pure Rust — no C FFI, no OpenSSL, no `oqs-rs`. Crypto crates: [`libcrux-ml-dsa`](https://crates.io/crates/libcrux-ml-dsa) (=0.0.12, ML-DSA-65 and ML-DSA-87), [`ml-kem`](https://crates.io/crates/ml-kem) (ML-KEM-768 and ML-KEM-1024), [`p384`](https://crates.io/crates/p384), [`x25519-dalek`](https://crates.io/crates/x25519-dalek), [`aes-gcm`](https://crates.io/crates/aes-gcm), [`hkdf`](https://crates.io/crates/hkdf).
 
-> ⚠️ **No third-party security audit has been performed.** The cryptographic primitives use audited upstream crates; the protocol design and integration code are self-reviewed only.
+> ⚠️ **No third-party security audit has been performed.** The project holds no validation or certification; the protocol design and integration code are self-reviewed only.
 
-### Handshake flow (server-auth, no mutual auth)
+### Handshake flow (protocol v2, default suite)
 
 ```
-Server                                     Client
-  │                                           │
-  │  server_hello_signed (4557 B)             │
-  │  = X25519_pub(32) + ML-KEM_EK(1184)       │
-  │    + nonce(32) + ML-DSA-65_sig(3309)      │
+Client                                     Bridge
+  │  M1 ClientHello (1708 B, one suite)       │
+  │  = version + offered suites + nonce(32)   │
+  │    + per suite: ECDH pub + ML-KEM EK      │
   │ ─────────────────────────────────────────▶│
-  │                                           │  parse + verify ML-DSA-65 sig
-  │                                           │  encapsulate ML-KEM-768
-  │                                           │  X25519 DH
-  │                                           │  HKDF(x25519_secret || kem_secret, nonce)
-  │  client_response (1120 B)                 │
-  │  = X25519_pub(32) + ML-KEM_CT(1088)       │
-  │◀─────────────────────────────────────────│
-  │  decapsulate ML-KEM                       │
-  │  X25519 DH                                │
-  │  HKDF → same SessionKey ──────────────────┤
-  │                                           │
+  │                                           │  choose a suite in allowed_suites
+  │                                           │  ECDH + ML-KEM encapsulation
+  │                                           │  HKDF key schedule over both secrets
+  │  M2 ServerHello (6381 B)                  │
+  │  = version + suite + nonce(32) + ECDH pub │
+  │    + ML-KEM CT + client-auth flag         │
+  │    + ML-DSA-87 signature + MAC            │
+  │◀───────────────────────────────────────── │
+  │  verify signature with pinned server.vk   │
+  │  M3 ClientAuth (4696 B, encrypted; only   │
+  │  when the bridge requires client auth)    │
+  │ ─────────────────────────────────────────▶│
+  │  empty encrypted record (key confirmation)│
+  │ ─────────────────────────────────────────▶│
   │◀════ AES-256-GCM encrypted relay ════════▶│
-  │      (one HKDF-SHA256 key per direction)  │
+  │      (one key per direction)              │
 ```
+
+The client speaks first. The signature covers the transcript, including the protocol version and the chosen suite, so a downgrade is detected. A handshake failure is reported to the peer with a reason. The bridge relays nothing until the client's empty record authenticates.
 
 ### Wire format constants
 
-| Constant | Bytes | Description |
+Every handshake message is a frame `type u8 | length u32 BE | body` (5-byte header). Body sizes in bytes:
+
+| | `x25519-mlkem768` (0x0001) | `p384-mlkem1024` (0x0002, default) |
 |---|---|---|
-| `SERVER_HELLO_SIGNED_LEN` | 4557 | Signed server hello (VK **not** on wire — pre-shared) |
-| `CLIENT_RESPONSE_LEN` | 1120 | Client key-exchange response |
-| `VERIFYING_KEY_LEN` | 1952 | ML-DSA-65 public key |
-| `SIGNING_KEY_LEN` | 4032 | ML-DSA-65 private key |
-| `SIGNATURE_LEN` | 3309 | ML-DSA-65 signature |
-| `KEY_ROTATE_FRAME_LEN` | 61 | Key rotation frame: tag(1)+nonce(12)+enc\_nonce(32)+tag(16) |
+| ECDH public key | 32 | 97 |
+| ML-KEM encapsulation key / ciphertext | 1184 / 1088 | 1568 / 1568 |
+| Signature | 3309 (ML-DSA-65) | 4627 (ML-DSA-87) |
+| Verifying key (raw; **not** on wire — pre-shared) | 1952 | 2592 |
+| M1 ClientHello body (one suite offered) | 1254 | 1703 |
+| M2 ServerHello body | 4497 | 6376 |
+| M3 ClientAuth body | 3373 | 4691 |
+
+A client offers at most 8 suites. Key files have a 6-byte header (`LSK2`, kind, algorithm); a signing-key file holds the 32-byte ML-DSA seed. `KEY_ROTATE_FRAME_LEN` is 61 bytes: type(1)+nonce(12)+sealed salt(32)+tag(16).
 
 ### DATA frame (v3)
 
@@ -622,7 +649,7 @@ Server                                     Client
 [0x01][4B len][8B seq u64-BE][12B AES-GCM nonce][ciphertext][16B GCM tag]
 ```
 
-The nonce is `seq` (8 bytes, big-endian) followed by the key epoch (4 bytes, big-endian); the receiver recomputes it and rejects a frame whose nonce differs. Each direction encrypts with its own key. The AES-GCM AAD is the frame type byte followed by `seq`, so the frame type is authenticated and tampering with the sequence number is detected as an authentication failure. Out-of-order or replayed frames are rejected immediately (`FrameError::Replay`).
+The nonce is `seq` (8 bytes, big-endian) followed by the key epoch (4 bytes, big-endian); the receiver recomputes it and rejects a frame whose nonce differs. Each direction encrypts with its own key. The AES-GCM AAD is the frame type byte followed by `seq`, so the frame type is authenticated and tampering with the sequence number is detected as an authentication failure. Replayed frames are rejected immediately (`FrameError::Replay`), and a frame that skips a sequence number fails with `FrameError::SequenceGap`.
 
 ### Security constraints
 
@@ -631,9 +658,9 @@ The nonce is `seq` (8 bytes, big-endian) followed by the key epoch (4 bytes, big
 | Pure Rust, no FFI | Eliminates entire classes of memory unsafety in the crypto path |
 | VK pre-shared, not on wire | Prevents MITM substituting the verifying key on first connect |
 | `wss://` required for browser | Plain `ws://` would expose the PQC handshake to a network attacker |
-| `SigningKey` memory-locked | `mlock(2)` prevents the private key from being swapped to disk |
-| Signing context `"latticeshield-v1"` | Domain-separates signatures across versions and implementations |
-| Per-IP connection cap | Limits CPU cost of ML-DSA-65 verification under connection floods |
+| Signing-key seed boxed and zeroized | Moves leave no copies of the seed; it is wiped on drop |
+| Per-role signing contexts (`"latticeshield-v2-…"`) | Domain-separates signatures across roles and protocol versions |
+| Per-IP connection cap | Limits CPU cost of ML-DSA signing under connection floods |
 | Handshake-only timeout | Relay has no timeout — streaming use-cases are not penalized |
 
 ---
@@ -648,7 +675,7 @@ Exposed at `http://<metrics_addr>/metrics` (plain HTTP, no auth).
 | `latticeshield_connections_active` | Gauge | Currently open sessions |
 | `latticeshield_handshake_duration_seconds` | Histogram | PQC handshake latency |
 | `latticeshield_bytes_transmitted_total` | Counter | Total encrypted bytes relayed |
-| `latticeshield_channel_errors_total` | Counter | AES-GCM / framing errors |
+| `latticeshield_channel_errors_total` | Counter | AES-GCM / framing errors, including handshake failures |
 | `latticeshield_key_rotations_total` | Counter | Session key rotation events |
 
 The `/metrics` endpoint returns `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Cache-Control: no-store`, and a strict `Content-Security-Policy`.
@@ -659,7 +686,7 @@ The `/metrics` endpoint returns `X-Content-Type-Options: nosniff`, `X-Frame-Opti
 
 ```
 latticeshield/
-├── latticeshield-crypto/             # ML-KEM-768, X25519, ML-DSA-65, AES-256-GCM, HKDF
+├── latticeshield-crypto/             # Protocol v2: ML-KEM, P-384/X25519, ML-DSA, AES-256-GCM, HKDF
 ├── latticeshield-bridge/             # Reverse proxy binary + all listeners + config
 ├── latticeshield-client/             # Server-side PQC client proxy (server-to-server)
 ├── latticeshield-cli/                # Unified key management CLI (`latticeshield` binary)
@@ -714,10 +741,7 @@ In-memory microbenchmarks (no network I/O — all byte passing via `Vec<u8>` / `
 cargo bench -p latticeshield-crypto
 ```
 
-Four groups are reported: `unsigned_handshake` (full X25519 + ML-KEM-768 round-trip),
-`signed_handshake` (same plus ML-DSA-65 mutual auth), `frame_throughput` (AES-256-GCM
-write + read at 1 KiB / 64 KiB / 1 MiB — reports MB/s), and `reconnect` (fresh PQC
-handshake cost, equivalent to `unsigned_handshake`).
+The benchmarks measure the protocol v2 handshake per suite and record sealing and opening. No timings are published here.
 
 ---
 

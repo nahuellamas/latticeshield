@@ -17,7 +17,6 @@
 #   docker run --rm \
 #     -v /path/to/config.toml:/etc/latticeshield/config.toml:ro \
 #     -v /path/to/keys:/keys:ro \
-#     -e SIGNING_KEY_PATH=/keys/server.sk \
 #     -p 8443:8443 \
 #     latticeshield-bridge run --config /etc/latticeshield/config.toml
 
@@ -59,8 +58,8 @@ EXPOSE 8441
 EXPOSE 8445
 # WebSocket listener (optional)
 EXPOSE 8446
-# Prometheus metrics
-EXPOSE 9091
+# Prometheus metrics (default 0.0.0.0:8444)
+EXPOSE 8444
 
 ENTRYPOINT ["/usr/local/bin/latticeshield-bridge"]
 CMD ["run"]

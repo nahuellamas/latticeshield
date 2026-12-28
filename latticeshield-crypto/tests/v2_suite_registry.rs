@@ -5,9 +5,12 @@ use latticeshield_crypto::kex::{server_key_share, ClientKeyShare};
 use latticeshield_crypto::suite::{
     HashAlgorithm, SignatureAlgorithm, SuiteError, SuiteId, DEFAULT_ALLOWED_SUITES,
 };
-use latticeshield_crypto::{SIGNATURE_LEN, VERIFYING_KEY_LEN};
 use rand_core::OsRng;
 
+/// FIPS 204 table 2: ML-DSA-65 public key and signature sizes (the real encoded
+/// sizes are checked against the registry in `v2_signatures.rs`).
+const FIPS204_MLDSA65_VK_LEN: usize = 1952;
+const FIPS204_MLDSA65_SIG_LEN: usize = 3309;
 /// FIPS 204 table 2: ML-DSA-87 public key and signature sizes. The ML-DSA-87
 /// backend arrives in T4.1b; until then the registry is pinned to the standard.
 const FIPS204_MLDSA87_VK_LEN: usize = 2592;
@@ -74,8 +77,8 @@ fn suite_0x0001_algorithms_and_signature_sizes() {
     assert_eq!(p.hash, HashAlgorithm::Sha256);
     assert_eq!(p.hash_output_len, 32);
     assert_eq!(p.signature, SignatureAlgorithm::MlDsa65);
-    assert_eq!(p.signature_len, SIGNATURE_LEN);
-    assert_eq!(p.verifying_key_len, VERIFYING_KEY_LEN);
+    assert_eq!(p.signature_len, FIPS204_MLDSA65_SIG_LEN);
+    assert_eq!(p.verifying_key_len, FIPS204_MLDSA65_VK_LEN);
 }
 
 #[test]

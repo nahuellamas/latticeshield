@@ -6,6 +6,7 @@ use latticeshield_crypto::sig::{
 };
 use latticeshield_crypto::suite::{SignatureAlgorithm, SuiteId};
 use rand_core::{CryptoRng, OsRng, RngCore};
+use sha2::{Digest, Sha256};
 
 const ALGS: [SignatureAlgorithm; 2] = [SignatureAlgorithm::MlDsa65, SignatureAlgorithm::MlDsa87];
 const MSG: &[u8] = b"latticeshield v2 transcript hash";
@@ -304,6 +305,62 @@ fn signing_is_hedged() {
         let a = sign(&sk, MSG, SERVER_HELLO_CONTEXT, &mut OsRng).unwrap();
         let b = sign(&sk, MSG, SERVER_HELLO_CONTEXT, &mut OsRng).unwrap();
         assert_ne!(a.as_bytes(), b.as_bytes());
+    }
+}
+
+/// The hedging randomness is exactly 32 bytes of the caller's RNG and the only
+/// non-deterministic input. The digests are self-captured regression values for
+/// these fixed inputs, not official vectors.
+#[test]
+fn signature_with_fixed_randomness_matches_the_pinned_digest() {
+    for (alg, pinned) in [
+        (
+            SignatureAlgorithm::MlDsa65,
+            "edbd09ed553c08fecd25fb85aa2e2a00175d838b989a970eaeb7be775b4e2afc",
+        ),
+        (
+            SignatureAlgorithm::MlDsa87,
+            "ea94b8acc8a64d5d395d6aeda04fcdf96765bade918b41e023b75a355c7c70c8",
+        ),
+    ] {
+        let sk = SigningKey::from_seed(alg, &[0x42; 32]).unwrap();
+        let sign_fixed = || {
+            // Panics if signing asks for more than these 32 bytes.
+            let mut rng = ScriptedRng::new(&[&[0x17; 32]]);
+            let sig = sign(&sk, MSG, SERVER_HELLO_CONTEXT, &mut rng).unwrap();
+            assert_eq!(rng.remaining(), 0, "{alg:?} must draw all 32 bytes");
+            sig
+        };
+        let sig = sign_fixed();
+        assert_eq!(sig.as_bytes(), sign_fixed().as_bytes(), "{alg:?}");
+        assert_eq!(
+            verify(&sk.verifying_key(), MSG, SERVER_HELLO_CONTEXT, &sig),
+            Ok(()),
+            "{alg:?}"
+        );
+        let digest: String = Sha256::digest(sig.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(digest, pinned, "{alg:?} signature bytes");
+    }
+}
+
+#[test]
+fn empty_message_signs_and_verifies_only_as_the_empty_message() {
+    for alg in ALGS {
+        let (sk, vk) = generate(alg, &mut OsRng);
+        let sig = sign(&sk, b"", SERVER_HELLO_CONTEXT, &mut OsRng).unwrap();
+        assert_eq!(
+            verify(&vk, b"", SERVER_HELLO_CONTEXT, &sig),
+            Ok(()),
+            "{alg:?}"
+        );
+        assert_eq!(
+            verify(&vk, MSG, SERVER_HELLO_CONTEXT, &sig),
+            Err(SigError::InvalidSignature),
+            "{alg:?}"
+        );
     }
 }
 

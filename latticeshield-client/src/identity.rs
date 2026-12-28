@@ -244,9 +244,9 @@ mod tests {
     fn raw_v1_pinned_key_refused_with_fetch_again() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server.vk");
-        let (_sk, v1) = latticeshield_crypto::generate_keypair(&mut OsRng);
-        assert_eq!(v1.to_bytes().len(), 1952);
-        write_raw(&path, v1.to_bytes(), 0o644);
+        // A headerless file of the v1 ML-DSA-65 verifying key size.
+        let v1: Vec<u8> = (0..1952u32).map(|i| (i * 7 + 3) as u8).collect();
+        write_raw(&path, &v1, 0o644);
         let err = err_of(load_verifying_key(&path));
         assert_eq!(
             err,
@@ -325,8 +325,9 @@ mod tests {
     fn raw_v1_client_key_refused_with_regenerate() {
         let dir = tempfile::tempdir().unwrap();
         let sk_path = dir.path().join("client.sk");
-        let (sk, _vk) = latticeshield_crypto::generate_keypair(&mut OsRng);
-        write_raw(&sk_path, sk.to_bytes(), 0o600);
+        // A headerless file of the v1 ML-DSA-65 signing key size.
+        let sk: Vec<u8> = (0..4032u32).map(|i| (i * 7 + 3) as u8).collect();
+        write_raw(&sk_path, &sk, 0o600);
         let err = err_of(ClientIdentity::load(&sk_path));
         assert_eq!(
             err,

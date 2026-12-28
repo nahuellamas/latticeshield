@@ -787,10 +787,11 @@ mod tests {
         assert_eq!(unsigned, signed);
     }
 
-    /// A cloud response signed with the v1 scheme (no context) or under another
-    /// v2 context is rejected: commands dropped.
+    /// A cloud response signed by the cloud key under any context other than the
+    /// cloud-command one (the empty context, the protocol v1 context, another v2
+    /// context) or by another key is rejected: commands dropped.
     #[tokio::test]
-    async fn cloud_response_signed_v1_or_other_context_is_rejected() {
+    async fn cloud_response_signed_under_another_context_is_rejected() {
         init_crypto();
         use latticeshield_crypto::sig;
         let mut rng = rand_core::OsRng;
@@ -800,10 +801,14 @@ mod tests {
             .unwrap()
             .as_secs() as i64;
         let signed_payload = format!(r#"{{"pending_commands":[{{"type":"Rotate"}}],"ts":{now}}}"#);
-        let v1_sk = latticeshield_crypto::v1_signing_key(&cloud_sk).unwrap();
-        let v1_sig =
-            latticeshield_crypto::signing::sign(&v1_sk, signed_payload.as_bytes(), &mut rng)
-                .unwrap();
+        let empty_ctx = sig::sign(&cloud_sk, signed_payload.as_bytes(), b"", &mut rng).unwrap();
+        let v1_ctx = sig::sign(
+            &cloud_sk,
+            signed_payload.as_bytes(),
+            b"latticeshield-v1",
+            &mut rng,
+        )
+        .unwrap();
         let other_ctx = sig::sign(
             &cloud_sk,
             signed_payload.as_bytes(),
@@ -828,7 +833,8 @@ mod tests {
         .unwrap();
         let escaped = signed_payload.replace('"', r#"\""#);
         for (sig_bytes, accepted) in [
-            (v1_sig.to_bytes().to_vec(), false),
+            (empty_ctx.as_bytes().to_vec(), false),
+            (v1_ctx.as_bytes().to_vec(), false),
             (other_ctx.as_bytes().to_vec(), false),
             (other_key.as_bytes().to_vec(), false),
             (good.as_bytes().to_vec(), true),
@@ -1706,9 +1712,10 @@ mod tests {
     }
 
     /// T4.3f: no unverified command is ever executed by the running task. An
-    /// unsigned command, one signed by another key, under another context or
-    /// with the v1 scheme are all dropped while the heartbeat loop keeps going
-    /// (the helper waits for two heartbeats); a correctly signed one runs.
+    /// unsigned command, one signed by another key or under another context (the
+    /// empty and protocol v1 ones included) are all dropped while the heartbeat
+    /// loop keeps going (the helper waits for two heartbeats); a correctly signed
+    /// one runs.
     #[tokio::test]
     async fn start_drops_every_unverified_command() {
         let mut rng = rand_core::OsRng;
@@ -1725,8 +1732,9 @@ mod tests {
             let b64 = STANDARD.encode(sig_bytes);
             format!(r#"{{"signed_payload":"{escaped}","response_signature":"{b64}"}}"#)
         };
-        let v1_sk = latticeshield_crypto::v1_signing_key(&cloud_sk).unwrap();
-        let v1 = latticeshield_crypto::signing::sign(&v1_sk, payload.as_bytes(), &mut rng).unwrap();
+        let empty_ctx = sig::sign(&cloud_sk, payload.as_bytes(), b"", &mut rng).unwrap();
+        let v1_ctx =
+            sig::sign(&cloud_sk, payload.as_bytes(), b"latticeshield-v1", &mut rng).unwrap();
         let other_key = sig::sign(
             &other_sk,
             payload.as_bytes(),
@@ -1755,7 +1763,8 @@ mod tests {
             ),
             ("other key", envelope(other_key.as_bytes())),
             ("other context", envelope(other_ctx.as_bytes())),
-            ("v1 scheme", envelope(v1.to_bytes().as_slice())),
+            ("empty context", envelope(empty_ctx.as_bytes())),
+            ("v1 context", envelope(v1_ctx.as_bytes())),
         ] {
             let cmds = commands_executed_by_start(Arc::clone(&cloud_vk), body).await;
             assert!(cmds.is_empty(), "{label}: executed {cmds:?}");

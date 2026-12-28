@@ -1,6 +1,6 @@
 [package]
 name        = "latticeshield-crypto"
-description = "Motor criptografico hibrido PQC: X25519 + ML-KEM-768 + HKDF-SHA256"
+description = "LatticeShield protocol v2: hybrid PQC handshake (X25519 + ML-KEM-768 or P-384 + ML-KEM-1024, ML-DSA-65 or ML-DSA-87) and AES-256-GCM record layer"
 version.workspace    = true
 edition.workspace    = true
 authors.workspace    = true
@@ -18,7 +18,7 @@ aes-gcm      = { workspace = true }
 rand_core    = { workspace = true }
 thiserror    = { workspace = true }
 zeroize        = { workspace = true }
-# ml-kem 0.3 takes rand_core 0.10 RNGs; handshake.rs adapts the rand_core 0.6 CSPRNG.
+# ml-kem 0.3 takes rand_core 0.10 RNGs; kex.rs adapts the rand_core 0.6 CSPRNG.
 rand_core_10   = { package = "rand_core", version = "0.10" }
 libcrux-ml-dsa = { workspace = true }
 libc           = "0.2"
@@ -26,7 +26,7 @@ tokio          = { version = "1", features = ["io-util"] }
 anyhow         = { workspace = true }
 
 [dev-dependencies]
-criterion = { version = "0.5", features = ["async_tokio"] }
+criterion = "0.5"
 rand_core = { version = "0.6", features = ["getrandom"] }
 tokio     = { version = "1", features = ["macros", "rt", "time"] }
 

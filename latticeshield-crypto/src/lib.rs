@@ -1,24 +1,24 @@
+//! LatticeShield cryptographic core: wire protocol v2.
+//!
+//! - [`suite`]: the suite registry (0x0001 X25519 + ML-KEM-768 + ML-DSA-65 +
+//!   HKDF-SHA256, 0x0002 P-384 + ML-KEM-1024 + ML-DSA-87 + HKDF-SHA384).
+//! - [`kex`]: per-suite ECDH and ML-KEM key exchange.
+//! - [`sig`]: ML-DSA-65 and ML-DSA-87 signatures with a context string.
+//! - [`keyfile`]: `LSK2` key files and SHA-384 fingerprints.
+//! - [`schedule`]: combiner and key schedule.
+//! - [`wire`]: handshake messages and the transcript hash.
+//! - [`handshake_v2`]: client and server handshake state machines.
+//! - [`transport`]: handshake drivers over an async stream.
+//! - [`channel`]: the AES-256-GCM record layer built from the v2 traffic keys.
+
 pub mod channel;
-pub mod handshake;
 pub mod handshake_v2;
 pub mod kex;
 pub mod keyfile;
 pub mod schedule;
 pub mod sig;
-pub mod signing;
 pub mod suite;
 pub mod transport;
 pub mod wire;
 
-pub use channel::{traffic_keys, ChannelRole, EncryptedChannel, FrameError, FrameResult};
-pub use handshake::{
-    client_respond, parse_server_hello, parse_server_hello_signed, serialize_client_response,
-    serialize_client_response_signed, ClientHello, ClientResponse, HandshakeError, ServerHandshake,
-    SessionKey, CLIENT_RESPONSE_LEN, CLIENT_RESPONSE_SIGNED_LEN, SERVER_HELLO_LEN,
-    SERVER_HELLO_SIGNED_LEN,
-};
-pub use signing::{
-    generate_keypair, sign, v1_signing_key, v1_verifying_key, verify, Signature, SigningError,
-    SigningKey, V1KeyError, VerifyingKey, SIGNATURE_LEN, SIGNING_KEY_LEN, VERIFYING_KEY_LEN,
-};
-// TODO(T4.3e): remove v1_signing_key, v1_verifying_key and V1KeyError with protocol v1.
+pub use channel::{ChannelRole, EncryptedChannel, FrameError, FrameResult};
