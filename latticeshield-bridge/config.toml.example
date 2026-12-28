@@ -26,7 +26,22 @@ allowed_suites = ["p384-mlkem1024"]
 # Generate the key pair with: latticeshield keygen client <dir>
 # The client key must use the same algorithm as the server key.
 client_vk_path = "./keys/client.vk"
-# require_client_auth = false   # local testing only: accepts any client (client_vk_path is then ignored)
+# require_client_auth = false   # local testing only: accepts any client (client_vk_path is then ignored, unless [websocket] requires it)
+
+[websocket]
+# WebSocket (WSS) listener for browser clients (default: false)
+# enabled = false
+# listen_addr = "0.0.0.0:8446"
+# TLS certificate and private key, required when enabled = true
+# cert_path = "./keys/tls.crt"
+# key_path = "./keys/tls.key"
+# Empty accepts every origin (development only)
+# allowed_origins = ["https://app.example.com"]
+
+# Client authentication of this listener only (default: follows [auth].require_client_auth).
+# Browsers present no client key: false accepts any client that completes the
+# handshake, browser or not. true needs [auth].client_vk_path.
+# require_client_auth = false
 
 [metrics]
 # HTTP address for the Prometheus /metrics endpoint

@@ -261,6 +261,7 @@ key_path                = "./keys/tls.key"
 allowed_origins         = ["https://app.example.com"]
 handshake_timeout_secs  = 10
 max_connections_per_ip  = 100
+# require_client_auth   = false                 # por defecto: sigue a [auth].require_client_auth
 
 [admin]
 enabled                        = false
@@ -312,10 +313,10 @@ La clave pública (`server.vk`) se carga automáticamente desde al lado de `sign
 
 | Campo | Por defecto | Requerido | Descripción |
 |---|---|---|---|
-| `client_vk_path` | — | cuando `require_client_auth = true` | Ruta a la clave pública del cliente (`client.vk`, archivo de clave v2). El bridge exige que cada cliente pruebe su identidad durante el handshake PQC |
-| `require_client_auth` | `true` | — | Si es `true` y falta `client_vk_path`, el bridge no arranca. Ponelo en `false` para aceptar clientes sin autenticación (en ese caso `client_vk_path` se ignora) |
+| `client_vk_path` | — | cuando `require_client_auth = true`, acá o en [`[websocket]`](#websocket) | Ruta a la clave pública del cliente (`client.vk`, archivo de clave v2). En los listeners que exigen autenticación del cliente, cada cliente tiene que probar su identidad durante el handshake PQC |
+| `require_client_auth` | `true` | — | Si es `true` y falta `client_vk_path`, el bridge no arranca. Ponelo en `false` para aceptar clientes sin autenticación (en ese caso `client_vk_path` se ignora, salvo que el listener WebSocket la exija). El listener WebSocket sigue esta opción salvo que configures `[websocket].require_client_auth` |
 
-Omitir la sección `[auth]` deja `require_client_auth = true`, así que el bridge no arranca hasta que configures `client_vk_path` o desactives la autenticación. Con la autenticación desactivada, el bridge acepta cualquier cliente y no verifica su identidad. Registra un `WARN` al arrancar: `client_auth_enabled=false: mutual authentication is disabled; any client can connect without a verifying key`.
+Omitir la sección `[auth]` deja `require_client_auth = true`, así que el bridge no arranca hasta que configures `client_vk_path` o desactives la autenticación. Con la autenticación desactivada, el bridge acepta cualquier cliente y no verifica su identidad. Registra un `WARN` al arrancar: `client_auth_enabled=false: mutual authentication is disabled; any client can connect without a verifying key`. Si el listener WebSocket está activado con `[websocket].require_client_auth = true`, ese listener sigue exigiendo la clave de cliente y el `WARN` es en cambio: `auth.require_client_auth=false: native (TCP) clients are accepted without a client key; the WebSocket listener still requires one (websocket.require_client_auth=true)`.
 
 ### [tls]
 
@@ -350,6 +351,7 @@ Cada stream QUIC bidireccional se mapea a una conexión TCP fresca al backend.
 | `allowed_origins` | `[]` | — | Array de orígenes permitidos ej. `["https://app.example.com", "http://localhost:3000"]`. Array vacío acepta todos los orígenes y emite un log `WARN` — solo para desarrollo |
 | `handshake_timeout_secs` | `10` | — | Timeout del handshake PQC para conexiones WebSocket |
 | `max_connections_per_ip` | `100` | — | Límite de conexiones WebSocket por IP |
+| `require_client_auth` | sigue a `[auth].require_client_auth` | — | Autenticación del cliente solo en este listener. `true` exige la clave de `[auth].client_vk_path`; sin ella el bridge no arranca. `false` acepta clientes sin clave de cliente y registra un `WARN` al arrancar; los browsers lo necesitan, ver [SDK para browsers](#sdk-para-browsers-latticeshieldjs) |
 
 Los orígenes se normalizan según RFC 6454 (`scheme://host:port`). La comparación es exacta post-normalización — se rechazan paths, query strings y fragmentos.
 
@@ -396,6 +398,8 @@ Cada sentido (cliente → bridge, bridge → cliente) tiene su propia clave AES-
 | Campo | Por defecto | Descripción |
 |---|---|---|
 | `level` | `"info"` | Nivel de log: `trace`, `debug`, `info`, `warn`, `error`. La variable `$RUST_LOG` tiene precedencia |
+
+Las líneas de log de sesiones establecidas, handshakes fallidos y timeouts de handshake terminan con el listener que recibió la conexión: `listener=tcp` (PQC TCP) o `listener=ws` (WebSocket).
 
 ### [metrics]
 
@@ -507,6 +511,8 @@ while let Some(event) = rx.recv().await {
 > **Nota de protocolo**: `@latticeshield/js` 0.4.0 habla el protocolo anterior y no puede conectarse a un bridge compilado desde `main`, que solo habla el protocolo v2.
 
 Los browsers pueden conectarse a LatticeShield directamente — sin plugin, sin agente nativo. El listener WebSocket del bridge (`:8446`) habla el mismo handshake PQC híbrido que el cliente Rust. Toda la criptografía corre dentro de un Web Worker respaldado por un módulo WASM para que las claves de sesión nunca toquen el hilo principal.
+
+> **Autenticación del cliente**: un browser no presenta ninguna clave de cliente, y el listener WebSocket exige una por defecto. Para aceptar clientes de browser, poné `[websocket].require_client_auth = false` a propósito. Ese listener pasa a aceptar cualquier cliente que complete el handshake, sea un browser o no: el cliente sigue autenticando al bridge con la clave del bridge que tiene fijada, pero el bridge no autentica al cliente. Un `allowed_origins` no vacío deja afuera a las páginas web de otros orígenes, no a los programas, que pueden mandar cualquier header `Origin`.
 
 ```sh
 npm install @latticeshield/js
@@ -692,7 +698,7 @@ El [FAQ](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__
 - **No es un protocolo estándar.** El handshake es un diseño propio de LatticeShield. La NSA dice que [no se usen soluciones resistentes a la computación cuántica no estandarizadas en sistemas de misión NSS](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF), salvo las que recomienda específicamente. No exige híbridos y, cuando se usa uno, solo considera conforme a CNSA 2.0 la construcción híbrida que ella misma identificó. La combinación P-384 + ML-KEM-1024 de LatticeShield es una construcción propia, no una de esas, y P-384 por sí solo no es resistente a la computación cuántica.
 - **No son todas las suites.** La suite opcional `x25519-mlkem768` (X25519, ML-KEM-768, ML-DSA-65, SHA-256) no usa los conjuntos de parámetros de CNSA 2.0.
 - **No son los listeners TLS y QUIC.** Los dos vienen deshabilitados por defecto. Terminan TLS 1.3 y reenvían al backend sin el handshake de LatticeShield: no hay ML-KEM-1024, y al servidor lo autentica tu certificado TLS, no la clave ML-DSA del bridge. Con la configuración por defecto de `rustls` que usan, el intercambio de clave es X25519 + ML-KEM-768 o puramente clásico, y el cifrado puede ser AES-128-GCM o ChaCha20-Poly1305, según el cliente.
-- **No es VK-share.** Se sirve en el listener TLS. Una clave pública obtenida por VK-share es tan auténtica como esa conexión TLS, no más. El chequeo independiente es el fingerprint que imprime `latticeshield vk-info`, recibido por otro canal (`expectedFingerprint` en el [`fetchVK`](latticeshield-js/README.md) del SDK).
+- **No es VK-share.** Se sirve en el listener TLS. Una clave pública obtenida por VK-share es tan auténtica como esa conexión TLS, no más. El chequeo independiente es el fingerprint que imprime `latticeshield vk-info`, recibido por otro canal (`expectedFingerprint` en el [`fetchVK`](latticeshield-js/README.md) del SDK en `main`; la 0.4.0 publicada no lo tiene).
 - **No es la conexión al backend.** El bridge reenvía TCP plano a tu backend.
 - **No es la conexión al control plane.** Viene deshabilitada por defecto; los comandos y los heartbeats van firmados con ML-DSA (el registro inicial no), pero el transporte HTTP(S) no es el handshake de LatticeShield.
 - **No hay protección de claves por hardware ni RNG validado.** La clave de firma es una semilla de 32 bytes en un archivo sin cifrar (modo 0600), y la aleatoriedad viene del sistema operativo.
