@@ -125,7 +125,8 @@ export class PQCSession {
     } = options;
 
     this.bridgeUrl = options.bridgeUrl;
-    this.serverVkFile = options.serverVkFile.slice(); // the caller may change or detach its own
+    // A copy: the caller may change or detach its own. Not slice(): a Buffer returns a view.
+    this.serverVkFile = new Uint8Array(options.serverVkFile);
     this.expectedFingerprint = options.expectedFingerprint;
     this.maxFrameSize = checkInteger('maxFrameSize', maxFrameSize, MIN_FRAME_SIZE, MAX_FRAME_SIZE);
     this.connectTimeoutMs = checkInteger('connectTimeoutMs', connectTimeoutMs, 1, MAX_TIMEOUT_MS);
@@ -192,8 +193,9 @@ export class PQCSession {
     return new Promise((resolve, reject) => {
       const id = `op-${this.opIdCounter++}`;
       conn.sends.set(id, { resolve, reject });
-      // A copy: transferring the caller's buffer would detach it.
-      const copy = data.slice();
+      // A copy: transferring the caller's buffer would detach it. Not slice(): a Buffer
+      // returns a view on the caller's memory.
+      const copy = new Uint8Array(data);
       this.postToWorker(conn, { type: 'SEAL', id, data: copy }, [copy.buffer]);
     });
   }

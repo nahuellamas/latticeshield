@@ -183,6 +183,19 @@ describe('options', () => {
     expect(FakeWebSocket.all[0]!.binaryType).toBe('arraybuffer');
   });
 
+  it('keeps the pinned key when the caller overwrites the Buffer it came in', async () => {
+    // slice() of a Buffer is a view on the same memory, not a copy.
+    const callerFile = Buffer.from(KEY_FILE);
+    const session = makeSession({ serverVkFile: callerFile });
+    callerFile.fill(0);
+    session.connect().catch(() => {});
+    await until(() => FakeWebSocket.all.length === 1);
+
+    const start = FakeWorker.all[0]!.received[0] as { type: string; pinnedKey: Uint8Array };
+    expect(start.type).toBe('START');
+    expect([...start.pinnedKey]).toEqual([...KEY_FILE]);
+  });
+
   it('hands maxFrameSize to the wasm session', async () => {
     const { wasm: session } = await dial({ maxFrameSize: 4096 });
     expect(session.maxFrameSize).toBe(4096);
@@ -433,6 +446,29 @@ describe('send', () => {
     expect(run.wasm.sealed).toEqual([[1, 2]]);
     expect(run.ws.sent).toEqual([record(1, 1, 2)]);
     expect([...buffer]).toEqual([9, 1, 2, 9]);
+  });
+
+  it.each([
+    ['a plain Uint8Array', () => Uint8Array.of(1, 2, 3, 4, 5)],
+    ['a Uint8Array.subarray', () => Uint8Array.of(9, 1, 2, 3, 4, 5, 9, 9).subarray(1, 6)],
+    ['a Buffer on a larger ArrayBuffer', () =>
+      Buffer.from(Uint8Array.of(9, 1, 2, 3, 4, 5, 9, 9).buffer, 1, 5)],
+    ['a small pooled Buffer', () => Buffer.from([1, 2, 3, 4, 5])],
+  ])('posts the bytes of %s and leaves its memory untouched', async (_kind, make) => {
+    const run = await establish();
+    const view = make();
+    const memory = view.buffer;
+    const all = new Uint8Array(memory); // another view, which the caller did not pass
+    const before = all.slice();
+
+    await run.session.send(view);
+
+    const seal = run.worker.received.at(-1) as { type: string; data: Uint8Array };
+    expect(seal.type).toBe('SEAL');
+    expect([...seal.data]).toEqual([1, 2, 3, 4, 5]);
+    expect([...view]).toEqual([1, 2, 3, 4, 5]);
+    expect(memory.byteLength).toBe(before.length);
+    expect(all).toEqual(before);
   });
 
   it('writes nothing for empty data', async () => {
