@@ -215,7 +215,7 @@ fn rejected(suite: SuiteId) -> Vec<(String, Vec<u8>, String)> {
         with_last_byte_flipped(&n.data),
         format!("{:?}", FrameError::AeadFailure),
     ));
-    for t in [0x00u8, 0x03, 0x04, 0xff] {
+    for t in [0x00u8, 0x05, 0x04, 0xff] {
         let mut frame = n.data.clone();
         frame[0] = t;
         out.push((
@@ -615,6 +615,7 @@ mod against_async {
             match got.unwrap() {
                 FrameResult::Data(d) => Ok(d),
                 FrameResult::KeyRotate(s) => Err(s),
+                FrameResult::End => panic!("unexpected END"),
             }
         }
     }

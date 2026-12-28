@@ -295,6 +295,11 @@ async fn run_relay(
                         }
                     }
                 }
+                Ok(FrameResult::End) => {
+                    let e = anyhow::anyhow!("invalid frame: unexpected END record");
+                    warn!(peer = %peer, "protocol error from bridge: {e}");
+                    return RelayOutcome::Protocol(e);
+                }
                 Err(e) => {
                     warn!(peer = %peer, "protocol error from bridge: {e}");
                     return RelayOutcome::Protocol(e.into());
@@ -802,5 +807,56 @@ mod tests {
             "bridge should only be connected once (no retry on auth failure), got: {count}"
         );
         mock.abort();
+    }
+
+    /// An END from the bridge ends the session as an unknown frame type does: what came
+    /// before it reaches the user, then EOF, and there is no reconnection.
+    #[tokio::test]
+    async fn end_record_closes_the_session_like_an_unknown_frame_type() {
+        for end in [true, false] {
+            let (hs, sk) = pinned();
+            let server = ServerConfig::new(vec![SuiteId::P384MlKem1024], sk, None).unwrap();
+            let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bridge_addr = bridge_listener.local_addr().unwrap();
+            let mock = tokio::spawn(async move {
+                let (mut stream, _) = bridge_listener.accept().await.unwrap();
+                let mut channel =
+                    transport::server_handshake(&mut stream, &server, &mut OsRng, 65536)
+                        .await
+                        .unwrap()
+                        .channel;
+                channel.write_frame(&mut stream, b"before").await.unwrap();
+                if end {
+                    channel.send_end(&mut stream).await.unwrap();
+                } else {
+                    stream.write_all(&[0x05]).await.unwrap();
+                }
+                // The bridge stays open: it is the client that closes, sending nothing.
+                let mut rest = Vec::new();
+                let _ = stream.read_to_end(&mut rest).await;
+                assert!(rest.is_empty());
+                bridge_listener
+            });
+
+            let (user_server_side, mut user_client_side) = user_pair().await;
+            let mut config = make_config(bridge_addr);
+            config.reconnect = ReconnectConfig {
+                max_retries: 3,
+                base_delay_ms: 10,
+                max_delay_ms: 50,
+            };
+            let pool = make_pool(bridge_addr);
+            let peer: SocketAddr = "127.0.0.1:55555".parse().unwrap();
+            let session = handle(user_server_side, peer, config, hs, pool, None);
+            let result = tokio::time::timeout(LIMIT, session).await.unwrap();
+            assert!(result.is_ok(), "end={end}: {result:?}");
+
+            let mut got = Vec::new();
+            user_client_side.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, b"before", "end={end}");
+            let listener = tokio::time::timeout(LIMIT, mock).await.unwrap().unwrap();
+            let again = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+            assert!(again.is_err(), "end={end}: the client reconnected");
+        }
     }
 }

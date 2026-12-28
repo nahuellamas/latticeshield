@@ -155,6 +155,7 @@ fn kind(e: &FrameError) -> Kind {
         FrameError::Invalid(_) => Kind::InvalidOther,
         FrameError::Io(_) => Kind::Io,
         FrameError::SequenceGap { .. } => Kind::Gap,
+        FrameError::SendFinished | FrameError::RecvFinished => panic!("no END sent: {e:?}"),
     }
 }
 async fn rejects(rx: &mut EncryptedChannel, w: &[u8]) -> Kind {
@@ -412,7 +413,7 @@ async fn replayed_reordered_and_flipped_records_are_rejected_without_state_chang
             let mut big = vec![0x01];
             big.extend_from_slice(&((MAX + 17) as u32).to_be_bytes());
             a("len above max", big, Kind::InvalidOther);
-            a("unknown frame type", vec![0x03], Kind::InvalidOther);
+            a("unknown frame type", vec![0x05], Kind::InvalidOther);
             a("epoch-0 KEY_ROTATE replayed", t.old_kr.clone(), Kind::Nonce);
             a(
                 "KEY_ROTATE nonce bit flipped",

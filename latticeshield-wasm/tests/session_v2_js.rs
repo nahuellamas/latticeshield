@@ -67,6 +67,7 @@ fn session_objects_and_errors_seen_from_javascript() {
         let mut opened = |wire: &[u8]| match bridge.open_frame(wire).unwrap() {
             FrameResult::Data(d) => d,
             FrameResult::KeyRotate(_) => panic!("unexpected KEY_ROTATE"),
+            FrameResult::End => panic!("unexpected END"),
         };
 
         let list = events(&session, &reply.server_hello);

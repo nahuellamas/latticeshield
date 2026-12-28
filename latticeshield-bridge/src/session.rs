@@ -355,6 +355,11 @@ where
                         bytes_this_epoch = 0;
                     }
                 }
+                Ok(FrameResult::End) => {
+                    warn!(%peer, "error leyendo frame del cliente: invalid frame: unexpected END record");
+                    count_channel_error(&ctx.metrics_state);
+                    break 'relay;
+                }
                 Err(e) => {
                     warn!(%peer, "error leyendo frame del cliente: {e}");
                     count_channel_error(&ctx.metrics_state);

@@ -190,6 +190,7 @@ fn data_of(r: FrameResult) -> Vec<u8> {
     match r {
         FrameResult::Data(d) => d,
         FrameResult::KeyRotate(_) => panic!("inesperado KEY_ROTATE"),
+        FrameResult::End => panic!("inesperado END"),
     }
 }
 
@@ -740,6 +741,7 @@ async fn full_relay_survives_key_rotation() {
     match read_with_deadline(&mut est, &mut client).await.unwrap() {
         FrameResult::KeyRotate(_) => {}
         FrameResult::Data(_) => panic!("esperado KEY_ROTATE, recibido Data"),
+        FrameResult::End => panic!("inesperado END"),
     }
     // Regla de reciprocidad: el cliente rota su direccion una vez.
     assert!(est.channel.send_epoch_behind());
@@ -758,6 +760,7 @@ async fn full_relay_survives_key_rotation() {
     let received = loop {
         match read_with_deadline(&mut est, &mut client).await.unwrap() {
             FrameResult::Data(data) => break data,
+            FrameResult::End => panic!("inesperado END"),
             FrameResult::KeyRotate(_) => {
                 if est.channel.send_epoch_behind() {
                     OsRng.fill_bytes(&mut salt);
@@ -803,6 +806,7 @@ async fn client_started_rotation_is_accepted_and_reciprocated() {
         match read_with_deadline(&mut est, &mut client).await.unwrap() {
             FrameResult::KeyRotate(_) => {}
             FrameResult::Data(_) => panic!("el bridge debe rotar su direccion primero"),
+            FrameResult::End => panic!("inesperado END"),
         }
         assert!(!est.channel.send_epoch_behind(), "epochs iguales");
         let echoed = data_of(read_with_deadline(&mut est, &mut client).await.unwrap());
@@ -880,6 +884,7 @@ async fn byte_threshold_triggers_rotation() {
             FrameResult::Data(_) => {
                 // Seguir leyendo hasta el KEY_ROTATE
             }
+            FrameResult::End => panic!("inesperado END"),
         }
     }
 
@@ -1352,6 +1357,44 @@ async fn dropped_or_reordered_record_closes_the_session() {
     }
 }
 
+/// Un END del cliente termina la sesion como error de protocolo y cuenta un error de
+/// canal, igual que un tipo de frame desconocido.
+#[tokio::test]
+async fn end_record_closes_the_session_like_an_unknown_frame_type() {
+    for end in [true, false] {
+        let identity = test_identity();
+        let backend_addr = spawn_echo_backend().await;
+        let cfg = test_config(backend_addr);
+        let ctx = ctx_for(&identity, None, &cfg);
+        let ms = Arc::clone(&ctx.metrics_state);
+        let (bridge_addr, task) = spawn_bridge_session(ctx, cfg).await;
+
+        let mut client = TcpStream::connect(bridge_addr).await.unwrap();
+        let mut est = v2_connect(&mut client, &identity.verifying_key, None).await;
+        est.channel.write_frame(&mut client, b"one").await.unwrap();
+        let echoed = data_of(read_with_deadline(&mut est, &mut client).await.unwrap());
+        assert_eq!(echoed, b"one");
+        if end {
+            est.channel.send_end(&mut client).await.unwrap();
+        } else {
+            client.write_all(&[0x05]).await.unwrap();
+        }
+        join_with_deadline(task).await.unwrap();
+        let mut rest = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut rest))
+            .await
+            .unwrap()
+            .unwrap_or(0);
+        assert_eq!(n, 0, "end={end}: nada mas llega al cliente");
+        assert_eq!(
+            ms.channel_errors_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "end={end}"
+        );
+    }
+}
+
 // ── Tests de canal admin PQC (Mes 13) ─────────────────────────────────────────
 
 use crate::admin::{AdminCommand, AdminResponse, CommandFrame};
@@ -1698,6 +1741,7 @@ async fn decode_records(
             .unwrap()
         {
             FrameResult::Data(d) => received.extend_from_slice(&d),
+            FrameResult::End => panic!("inesperado END"),
             FrameResult::KeyRotate(_) => {
                 *rotations += 1;
                 if est.channel.send_epoch_behind() {

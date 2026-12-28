@@ -312,6 +312,12 @@ async fn run_admin_command(
                         .context("answering key rotation")?;
                 }
             }
+            FrameResult::End => {
+                return Err(unexplained(
+                    "reading response frame",
+                    "invalid frame: unexpected END record",
+                ));
+            }
         }
         frame = channel
             .read_frame(&mut stream)
@@ -472,5 +478,58 @@ fn main() -> anyhow::Result<()> {
             .enable_all()
             .build()?
             .block_on(cmd_vk_share(&admin_addr, &bridge_vk, &admin_sk)),
+    }
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use latticeshield_crypto::handshake_v2::ServerConfig;
+    use latticeshield_crypto::sig;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    /// An END instead of the answer fails the command as an unknown frame type does.
+    #[tokio::test]
+    async fn end_record_fails_the_command_like_an_unknown_frame_type() {
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+        let alg = SignatureAlgorithm::MlDsa87;
+        for (end, cause) in [
+            (true, "invalid frame: unexpected END record"),
+            (false, "invalid frame: unknown frame type: 0x05"),
+        ] {
+            let (bridge_sk, bridge_vk) = sig::generate(alg, &mut OsRng);
+            let (admin_sk, admin_vk) = sig::generate(alg, &mut OsRng);
+            let suites = suites_for_algorithm(alg);
+            let server =
+                ServerConfig::new(suites.clone(), bridge_sk, Some(vec![admin_vk])).unwrap();
+            let config = ClientConfig::new(suites, bridge_vk, Some(admin_sk)).unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let mock = tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut channel =
+                    transport::server_handshake(&mut s, &server, &mut OsRng, ADMIN_MAX_FRAME)
+                        .await
+                        .unwrap()
+                        .channel;
+                channel.read_frame(&mut s).await.unwrap();
+                if end {
+                    channel.send_end(&mut s).await.unwrap();
+                } else {
+                    s.write_all(&[0x05]).await.unwrap();
+                }
+                // Open until the command drops its connection.
+                let _ = s.read(&mut [0u8; 1]).await;
+            });
+            let run = run_admin_command(&addr, &config, alg);
+            let e = tokio::time::timeout(LIMIT, run).await.unwrap().unwrap_err();
+            let want = unexplained("reading response frame", cause);
+            assert_eq!(e.to_string(), want.to_string());
+            tokio::time::timeout(LIMIT, mock).await.unwrap().unwrap();
+        }
     }
 }

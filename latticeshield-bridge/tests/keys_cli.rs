@@ -960,6 +960,7 @@ impl ClientSession {
             match self.read(label).await {
                 FrameResult::Data(d) => echoed.extend_from_slice(&d),
                 FrameResult::KeyRotate(_) => panic!("{label}: unexpected rotation"),
+                FrameResult::End => panic!("{label}: unexpected END"),
             }
         }
         assert_eq!(echoed, payload, "{label}");

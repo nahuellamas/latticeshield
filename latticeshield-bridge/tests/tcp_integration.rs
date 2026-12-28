@@ -288,6 +288,7 @@ async fn tcp_traffic_flows_both_ways() {
             {
                 FrameResult::Data(d) => echoed.extend_from_slice(&d),
                 FrameResult::KeyRotate(_) => panic!("no rotation configured"),
+                FrameResult::End => panic!("unexpected END"),
             }
         }
         assert_eq!(echoed, payload, "round {round}");
