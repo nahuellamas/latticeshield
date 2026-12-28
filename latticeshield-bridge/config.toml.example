@@ -23,6 +23,8 @@ allowed_suites = ["p384-mlkem1024"]
 [auth]
 # Client authentication is required by default (require_client_auth = true):
 # without client_vk_path the bridge refuses to start.
+# Generate the key pair with: latticeshield keygen client <dir>
+# The client key must use the same algorithm as the server key.
 client_vk_path = "./keys/client.vk"
 # require_client_auth = false   # local testing only: accepts any client (client_vk_path is then ignored)
 

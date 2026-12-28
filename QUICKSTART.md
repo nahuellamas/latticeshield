@@ -38,7 +38,7 @@ This creates:
 
 Both are v2 key files with an ML-DSA-87 key, for the default suite `p384-mlkem1024`. Pass `--algorithm ml-dsa-65` for the `x25519-mlkem768` suite.
 
-> **Upgrading from 0.4.0 or earlier**: key files from those versions are refused; generate new ones and copy the new `server.vk` to every client. A new ML-DSA-65 key works only with `allowed_suites = ["x25519-mlkem768"]` on the bridge and `suites = ["x25519-mlkem768"]` on the client.
+> **Upgrading from 0.4.0 or earlier**: key files from those versions are refused; generate new ones (add `--force` if the directory already has keys) and copy the new `server.vk` to every client. A new ML-DSA-65 key works only with `allowed_suites = ["x25519-mlkem768"]` on the bridge and `suites = ["x25519-mlkem768"]` on the client.
 
 ---
 
@@ -73,6 +73,8 @@ You should see a log line containing:
 ```
 LatticeShield escuchando addr=0.0.0.0:8443
 ```
+
+With `require_client_auth = false`, the bridge also logs a `WARN` at startup: `client_auth_enabled=false: mutual authentication is disabled; any client can connect without a verifying key`.
 
 ---
 
