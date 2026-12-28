@@ -1,193 +1,246 @@
 /**
  * session.ts — PQCSession class (main thread).
  *
- * Manages the WebSocket connection and Worker lifecycle.
- * ALL crypto runs inside the Worker — this class only coordinates I/O.
+ * Owns the WebSocket and the Worker lifecycle. ALL crypto runs inside the Worker:
+ * this class only moves bytes between the two.
  *
- * Security invariant: the session CryptoKey and WASM memory NEVER exist in
- * this context. The main thread only sees plaintext data.
+ * Security invariant: no key material ever exists in this context. The main thread
+ * sees ciphertext, plaintext application data, the suite name and the bridge key
+ * fingerprint.
+ *
+ * Ordering invariant: every byte is written to the socket from the Worker's message
+ * handler, in the order the Worker produced it. The bridge refuses a session whose
+ * records arrive out of order.
  */
 
 import type {
+  PQCConnectionInfo,
+  PQCSessionErrorCode,
   PQCSessionOptions,
+  SessionState,
   WorkerInMessage,
   WorkerOutMessage,
-  SessionState,
 } from './types.js';
-import {
-  SERVER_HELLO_SIGNED_LEN,
-  CLIENT_RESPONSE_LEN,
-  FRAME_KEY_ROTATE,
-  SessionClosedError,
-} from './types.js';
+import { PQCSessionError, SessionClosedError } from './types.js';
+import { isFingerprint, normalizeFingerprint, verifyingKeyInfo } from './vk.js';
 
-type EventMap = {
+/** The default of the bridge's `[server].max_frame_size`. */
+const DEFAULT_MAX_FRAME_SIZE = 65536;
+/** The limits the wasm module enforces. */
+const MIN_FRAME_SIZE = 1024;
+const MAX_FRAME_SIZE = 16 * 1024 * 1024;
+
+const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
+/** A longer delay does not fit the browser's timer, which then fires at once. */
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+
+export type EventMap = {
   message: (data: Uint8Array) => void;
-  error: (err: Error) => void;
+  error: (err: PQCSessionError) => void;
   close: () => void;
-  keyrotate: () => void;
 };
 
-type PendingOp = {
-  resolve: (value: Uint8Array) => void;
-  reject: (reason: unknown) => void;
+type PendingSend = {
+  resolve: () => void;
+  reject: (reason: Error) => void;
 };
 
-interface ResolvedOptions {
-  bridgeUrl: string;
-  serverVkBytes: Uint8Array;
-  strict: boolean;
-  workerUrl: string | undefined;
+/**
+ * One connection attempt and the session that follows. It is current while
+ * `PQCSession.conn` points to it; whatever its socket or Worker report afterwards
+ * is ignored.
+ */
+interface Connection {
+  worker: Worker | null;
+  ws: WebSocket | null;
+  /** Connect timer until the socket opens, then handshake timer until established. */
+  timer: ReturnType<typeof setTimeout> | undefined;
+  /** Fingerprint of the pinned key file, computed here. */
+  fingerprint: string;
+  /** The Worker answered START: it is not loading the module any more. */
+  started: boolean;
+  /** How the socket ended, once it did. */
+  socketEnd: string | null;
+  /** The Worker was told to release the session. */
+  released: boolean;
+  /** Sends waiting for their record, by correlation ID. */
+  sends: Map<string, PendingSend>;
+  /** Settle connect(). */
+  resolve: (info: PQCConnectionInfo) => void;
+  reject: (reason: Error) => void;
+}
+
+const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+/** `value` may be anything: untyped callers are not held to the signature. */
+function checkInteger(name: string, value: unknown, min: number, max: number): number {
+  if (!Number.isInteger(value) || (value as number) < min || (value as number) > max) {
+    throw new PQCSessionError(
+      'invalid_option',
+      `${name} must be an integer from ${min} to ${max}, got ${String(value)}`,
+    );
+  }
+  return value as number;
 }
 
 export class PQCSession {
-  private readonly options: ResolvedOptions;
+  private readonly bridgeUrl: string;
+  private readonly serverVkFile: Uint8Array;
+  private readonly expectedFingerprint: string | undefined;
+  private readonly maxFrameSize: number;
+  private readonly connectTimeoutMs: number;
+  private readonly handshakeTimeoutMs: number;
+  private readonly workerUrl: string | undefined;
 
-  // Private copy of the VK — never transferred; each handshake sends a fresh slice
-  // (ADR-2: constructor stores _vkCopy; performHandshake sends _vkCopy.slice())
-  private _vkCopy: Uint8Array;
-
-  // Set to true synchronously inside close() BEFORE calling ws?.close(),
-  // so the resulting 'close' WS event does not re-trigger the unexpected-close path (ADR-4)
-  private _intentionalClose = false;
-
-  // Stable bound references for WS event listeners — required so removeEventListener works (ADR-3)
-  private readonly _onWsClose = this.handleWsClose.bind(this);
-  private readonly _onWsError = this.handleWsError.bind(this);
-  private readonly _boundOnFrameMessage = this.onFrameMessage.bind(this);
-
-  private worker: Worker | null = null;
-  private ws: WebSocket | null = null;
   private state: SessionState = 'idle';
-
-  // Pending ops keyed by correlation ID
-  private pendingEncrypt = new Map<string, PendingOp>();
-  private pendingDecrypt = new Map<string, PendingOp>();
-
-  // Send queue — drained during key rotation
-  private sendQueue: Array<() => void> = [];
-  private rotating = false;
-
-  // Correlation ID counter
+  private conn: Connection | null = null;
+  /** Why the session failed; meaningful in state 'error'. */
+  private failure: PQCSessionError | null = null;
   private opIdCounter = 0;
 
-  // Event listeners
   private listeners: { [K in keyof EventMap]?: Array<EventMap[K]> } = {};
 
   constructor(options: PQCSessionOptions) {
     // EC-14: enforce wss:// at construction time
-    if (!options.bridgeUrl.startsWith('wss://')) {
-      throw new Error(
+    if (typeof options.bridgeUrl !== 'string' || !options.bridgeUrl.startsWith('wss://')) {
+      throw new PQCSessionError(
+        'invalid_option',
         `latticeshield-js requires wss:// — got: ${options.bridgeUrl}`,
       );
     }
+    if (!(options.serverVkFile instanceof Uint8Array)) {
+      throw new PQCSessionError('invalid_option', 'serverVkFile must be a Uint8Array');
+    }
+    if (options.expectedFingerprint !== undefined && !isFingerprint(options.expectedFingerprint)) {
+      throw new PQCSessionError(
+        'invalid_option',
+        'expectedFingerprint must be 96 hex digits with an optional SHA-384: prefix',
+      );
+    }
+    const {
+      maxFrameSize = DEFAULT_MAX_FRAME_SIZE,
+      connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
+      handshakeTimeoutMs = DEFAULT_HANDSHAKE_TIMEOUT_MS,
+    } = options;
 
-    this.options = {
-      bridgeUrl: options.bridgeUrl,
-      serverVkBytes: options.serverVkBytes,
-      strict: options.strict ?? false,
-      workerUrl: options.workerUrl,
-    };
-
-    // ADR-2: defensive copy so the original Uint8Array can never be detached by a caller
-    this._vkCopy = options.serverVkBytes.slice();
+    this.bridgeUrl = options.bridgeUrl;
+    this.serverVkFile = options.serverVkFile.slice(); // the caller may change or detach its own
+    this.expectedFingerprint = options.expectedFingerprint;
+    this.maxFrameSize = checkInteger('maxFrameSize', maxFrameSize, MIN_FRAME_SIZE, MAX_FRAME_SIZE);
+    this.connectTimeoutMs = checkInteger('connectTimeoutMs', connectTimeoutMs, 1, MAX_TIMEOUT_MS);
+    this.handshakeTimeoutMs = checkInteger(
+      'handshakeTimeoutMs', handshakeTimeoutMs, 1, MAX_TIMEOUT_MS,
+    );
+    this.workerUrl = options.workerUrl;
   }
 
   // ── Public API ─────────────────────────────────────────────────────────────
 
   /**
-   * Opens the WebSocket, performs the PQC handshake, and resolves when the
-   * session is ready to send/receive encrypted frames.
+   * Opens the WebSocket, performs the PQC handshake, and resolves when the session is
+   * ready to send and receive. Rejects with a `PQCSessionError` when it fails (the
+   * 'error' event reports the same error) and with a `SessionClosedError` when close()
+   * is called meanwhile.
    *
    * May be called from state 'idle' or 'closed' (reconnect scenario).
    */
-  async connect(): Promise<void> {
-    // ADR: reset flag FIRST so any previous intentional close doesn't bleed into this connect
-    this._intentionalClose = false;
-
+  async connect(): Promise<PQCConnectionInfo> {
     if (this.state !== 'idle' && this.state !== 'closed') {
       throw new Error(`connect() called in state "${this.state}"`);
     }
-
     this.state = 'connecting';
 
-    try {
-      this.worker = this.spawnWorker();
-      await this.performHandshake();
-      this.state = 'ready';
-    } catch (err) {
-      this.state = 'error';
-      this.emit('error', err instanceof Error ? err : new Error(String(err)));
-      if (this.options.strict) {
-        throw err;
-      }
-    }
-  }
-
-  /**
-   * Sends plaintext data through the encrypted channel.
-   * Enqueues if a key rotation is in progress.
-   */
-  async send(data: Uint8Array): Promise<void> {
-    if (this.state !== 'ready') {
-      throw new Error(`send() called in state "${this.state}"`);
-    }
-
-    // If rotating, queue this send until rotation is complete
-    if (this.rotating) {
-      await new Promise<void>((resolve) => {
-        this.sendQueue.push(resolve);
-      });
-    }
-
-    return this.encryptAndSend(data);
-  }
-
-  /**
-   * Returns the next decrypted message from the bridge.
-   * This is an alternative to the 'message' event for sequential reads.
-   */
-  recv(): Promise<Uint8Array> {
     return new Promise((resolve, reject) => {
-      const handler = (data: Uint8Array): void => {
-        this.off('message', handler);
-        resolve(data);
+      const conn: Connection = {
+        worker: null,
+        ws: null,
+        timer: undefined,
+        fingerprint: '',
+        started: false,
+        socketEnd: null,
+        released: false,
+        sends: new Map(),
+        resolve,
+        reject,
       };
-      const errHandler = (err: Error): void => {
-        this.off('message', handler);
-        reject(err);
-      };
-      this.on('message', handler);
-      this.once('error', errHandler);
+      this.conn = conn;
+      this.arm(
+        conn, 'connect_timeout', this.connectTimeoutMs,
+        `the connection was not open within ${this.connectTimeoutMs} ms`,
+      );
+      void this.start(conn);
     });
   }
 
   /**
-   * Closes the WebSocket and terminates the Worker.
-   * Idempotent — calling close() on an already-closed session is a no-op.
-   * Path C from design (ADR-4).
+   * Encrypts `data` and writes it to the socket. Overlapping calls reach the bridge in
+   * the order they were made. Resolves once the bytes are handed to the socket.
+   *
+   * Rejects with code 'not_established' before connect() resolved (the session goes
+   * on), with the failure after the session failed, and with a `SessionClosedError`
+   * after it was closed.
+   */
+  async send(data: Uint8Array): Promise<void> {
+    const conn = this.conn;
+    if (this.state === 'error') throw this.failure;
+    if (this.state === 'closed' || conn?.socketEnd != null) throw new SessionClosedError();
+    if (this.state !== 'ready' || conn === null) {
+      throw new PQCSessionError('not_established', 'the session is not established yet');
+    }
+
+    return new Promise((resolve, reject) => {
+      const id = `op-${this.opIdCounter++}`;
+      conn.sends.set(id, { resolve, reject });
+      // A copy: transferring the caller's buffer would detach it.
+      const copy = data.slice();
+      this.postToWorker(conn, { type: 'SEAL', id, data: copy }, [copy.buffer]);
+    });
+  }
+
+  /**
+   * Returns the next decrypted message from the bridge. Rejects when the session fails
+   * or closes. This is an alternative to the 'message' event for sequential reads.
+   */
+  async recv(): Promise<Uint8Array> {
+    if (this.state === 'error') throw this.failure;
+    if (this.state === 'closed') throw new SessionClosedError();
+
+    return new Promise((resolve, reject) => {
+      const stop = (): void => {
+        this.off('message', onMessage);
+        this.off('error', onError);
+        this.off('close', onClose);
+      };
+      const onMessage = (data: Uint8Array): void => {
+        stop();
+        resolve(data);
+      };
+      const onError = (err: Error): void => {
+        stop();
+        reject(err);
+      };
+      const onClose = (): void => onError(new SessionClosedError());
+      this.on('message', onMessage);
+      this.on('error', onError);
+      this.on('close', onClose);
+    });
+  }
+
+  /**
+   * Closes the WebSocket and releases the session in the Worker, which is then
+   * terminated. Idempotent. Emits 'close' unless the session had already failed.
    */
   close(): void {
-    if (this.state === 'closed') return; // idempotent
-
-    // Set flag synchronously BEFORE ws?.close() so the resulting 'close' WS event
-    // is recognised as intentional by handleWsClose (ADR-4)
-    this._intentionalClose = true;
+    if (this.state === 'closed') return;
+    const failed = this.state === 'error';
     this.state = 'closed';
-
-    this.drainPending(new SessionClosedError());
-
-    this.ws?.close(1000, 'client requested');
-    this.worker?.terminate();
-
-    this.ws?.removeEventListener('close', this._onWsClose);
-    this.ws?.removeEventListener('error', this._onWsError);
-    this.ws?.removeEventListener('message', this._boundOnFrameMessage);
-
-    this.ws = null;
-    this.worker = null;
-
-    this.emit('close');
+    const conn = this.conn;
+    if (conn) {
+      this.detach(conn, new SessionClosedError());
+      conn.ws?.close(1000, 'client requested');
+    }
+    if (!failed) this.emit('close');
   }
 
   // ── Event emitter helpers ──────────────────────────────────────────────────
@@ -225,290 +278,239 @@ export class PQCSession {
     }
   }
 
-  // ── Internal: Worker lifecycle ─────────────────────────────────────────────
+  // ── Internal: connection start ─────────────────────────────────────────────
 
-  private spawnWorker(): Worker {
+  /** Starts the timer of the next phase in place of the current one. */
+  private arm(conn: Connection, code: PQCSessionErrorCode, ms: number, message: string): void {
+    clearTimeout(conn.timer);
+    conn.timer = setTimeout(() => this.fail(conn, new PQCSessionError(code, message)), ms);
+  }
+
+  /**
+   * Checks the pinned key and starts the wasm session. The socket is opened only when
+   * the ClientHello is ready (`STARTED`), so a bad key opens no connection and the
+   * module's loading time does not count against the bridge's handshake limit.
+   */
+  private async start(conn: Connection): Promise<void> {
+    try {
+      conn.fingerprint = (await verifyingKeyInfo(this.serverVkFile)).fingerprint;
+    } catch (e) {
+      this.fail(conn, new PQCSessionError('invalid_pinned_key', messageOf(e)));
+      return;
+    }
+    if (
+      this.expectedFingerprint !== undefined &&
+      conn.fingerprint !== normalizeFingerprint(this.expectedFingerprint)
+    ) {
+      this.fail(conn, new PQCSessionError(
+        'fingerprint_mismatch',
+        `the pinned bridge key has fingerprint ${conn.fingerprint}, not the expected one`,
+      ));
+      return;
+    }
+    if (conn !== this.conn) return; // closed or timed out meanwhile
+
+    try {
+      conn.worker = this.spawnWorker(conn);
+    } catch (e) {
+      this.fail(conn, new PQCSessionError('worker_error', `crypto worker: ${messageOf(e)}`));
+      return;
+    }
+    this.postToWorker(conn, {
+      type: 'START',
+      pinnedKey: this.serverVkFile,
+      maxFrameSize: this.maxFrameSize,
+    });
+  }
+
+  private spawnWorker(conn: Connection): Worker {
     const workerUrl =
-      this.options.workerUrl ??
+      this.workerUrl ??
       new URL('./worker/crypto.worker.js', import.meta.url).href;
 
     const worker = new Worker(workerUrl, { type: 'module' });
 
     worker.addEventListener('message', (e: MessageEvent<WorkerOutMessage>) => {
-      this.onWorkerMessage(e.data);
+      this.onWorkerMessage(conn, e.data);
     });
 
     worker.addEventListener('error', (e: ErrorEvent) => {
-      this.emit('error', new Error(`Worker error: ${e.message}`));
+      // It may never answer CLOSE, so do not ask: terminating discards its memory.
+      worker.terminate();
+      conn.released = true;
+      this.fail(conn, new PQCSessionError('worker_error', `crypto worker: ${e.message}`));
     });
 
     return worker;
   }
 
-  private onWorkerMessage(msg: WorkerOutMessage): void {
-    switch (msg.type) {
-      case 'ENCRYPTED': {
-        const op = this.pendingEncrypt.get(msg.id);
-        if (op) {
-          this.pendingEncrypt.delete(msg.id);
-          op.resolve(msg.frame);
-        }
-        break;
-      }
+  private openSocket(conn: Connection, clientHello: Uint8Array): void {
+    const ws = new WebSocket(this.bridgeUrl);
+    ws.binaryType = 'arraybuffer';
+    conn.ws = ws;
 
-      case 'DECRYPTED': {
-        const op = this.pendingDecrypt.get(msg.id);
-        if (op) {
-          this.pendingDecrypt.delete(msg.id);
-          op.resolve(msg.plaintext);
-        }
-        this.emit('message', msg.plaintext);
-        break;
-      }
+    ws.addEventListener('open', () => {
+      if (conn !== this.conn) return;
+      this.arm(
+        conn, 'handshake_timeout', this.handshakeTimeoutMs,
+        `the handshake did not finish within ${this.handshakeTimeoutMs} ms`,
+      );
+      ws.send(clientHello);
+    });
 
-      case 'CRYPTO_ERR': {
-        const encOp = this.pendingEncrypt.get(msg.id);
-        const decOp = this.pendingDecrypt.get(msg.id);
-        const err = new Error(msg.error);
-        if (encOp) {
-          this.pendingEncrypt.delete(msg.id);
-          encOp.reject(err);
-        } else if (decOp) {
-          this.pendingDecrypt.delete(msg.id);
-          decOp.reject(err);
-        }
-        this.emit('error', err);
-        break;
-      }
-
-      case 'KEY_ROTATED': {
-        this.rotating = false;
-        // Drain the send queue
-        const queue = this.sendQueue.splice(0);
-        for (const resume of queue) resume();
-        this.emit('keyrotate');
-        break;
-      }
-
-      case 'KEY_ROTATE_ERR': {
-        this.rotating = false;
-        const err = new Error(`KEY_ROTATE failed: ${msg.error}`);
-        this.emit('error', err);
-        // Drain queue with rejection is not practical here — just resume
-        // (caller will get errors on subsequent encrypts if key is corrupt)
-        const queue = this.sendQueue.splice(0);
-        for (const resume of queue) resume();
-        break;
-      }
-
-      // INIT_OK / INIT_ERR handled inline in performHandshake()
-      default:
-        break;
-    }
-  }
-
-  // ── Internal: Handshake ────────────────────────────────────────────────────
-
-  private performHandshake(): Promise<void> {
-    return new Promise((resolve, reject) => {
-      if (!this.worker) {
-        reject(new Error('Worker not spawned'));
+    // A message is a chunk of one byte stream, not a frame: the wasm session reassembles.
+    ws.addEventListener('message', (e: MessageEvent<unknown>) => {
+      if (conn !== this.conn) return;
+      if (!(e.data instanceof ArrayBuffer)) {
+        this.fail(conn, new PQCSessionError(
+          'protocol_violation',
+          typeof e.data === 'string'
+            ? 'the bridge sent a text WebSocket message'
+            : 'a WebSocket message did not arrive as an ArrayBuffer',
+        ));
         return;
       }
+      this.postToWorker(conn, { type: 'PUSH', bytes: new Uint8Array(e.data) }, [e.data]);
+    });
 
-      const ws = new WebSocket(this.options.bridgeUrl);
-      ws.binaryType = 'arraybuffer';
-      this.ws = ws;
+    ws.addEventListener('error', () => {
+      this.onSocketEnd(conn, 'the WebSocket failed before the session was established');
+    });
 
-      const timeout = setTimeout(() => {
-        ws.close();
-        reject(new Error('handshake timeout'));
-      }, 30_000);
+    // After an 'error' a browser always fires 'close', which knows more: it replaces the text.
+    ws.addEventListener('close', (e: CloseEvent) => {
+      const why = e.reason ? `code ${e.code}: ${e.reason}` : `code ${e.code}`;
+      this.onSocketEnd(conn, `the WebSocket closed before the session was established (${why})`);
+    });
+  }
 
-      const onOpen = (): void => {
-        // WebSocket opened — wait for server_hello_signed (4557B)
-      };
+  // ── Internal: Worker messages ──────────────────────────────────────────────
 
-      const onMessage = (e: MessageEvent): void => {
-        const data = new Uint8Array(e.data as ArrayBuffer);
+  private postToWorker(
+    conn: Connection,
+    msg: WorkerInMessage,
+    transfer: Transferable[] = [],
+  ): void {
+    conn.worker?.postMessage(msg, transfer);
+  }
 
-        if (data.length === SERVER_HELLO_SIGNED_LEN) {
-          // Got server_hello_signed — send to Worker for WASM processing
-          // ADR-2: send _vkCopy.slice() — fresh copy each time, _vkCopy stays intact
-          const initMsg: WorkerInMessage = {
-            type: 'INIT',
-            serverHelloSigned: data,
-            serverVkBytes: this._vkCopy.slice(),
-          };
-          this.worker!.postMessage(initMsg, [
-            data.buffer,
-            initMsg.serverVkBytes.buffer,
-          ]);
+  private onWorkerMessage(conn: Connection, msg: WorkerOutMessage): void {
+    if (msg.type === 'CLOSED') conn.worker?.terminate();
+    if (conn !== this.conn) return;
 
-          // One-shot listener for Worker INIT response
-          const workerHandler = (we: MessageEvent<WorkerOutMessage>): void => {
-            const wMsg = we.data;
-            if (wMsg.type === 'INIT_OK') {
-              this.worker!.removeEventListener('message', workerHandler);
-              clearTimeout(timeout);
-
-              // Send ClientResponse (1120B) to bridge
-              if (wMsg.clientResponse.length !== CLIENT_RESPONSE_LEN) {
-                ws.close();
-                reject(
-                  new Error(
-                    `unexpected clientResponse length: ${wMsg.clientResponse.length}`,
-                  ),
-                );
-                return;
-              }
-              ws.send(wMsg.clientResponse);
-
-              // Handshake complete — remove handshake-scoped message/error/close listeners
-              ws.removeEventListener('message', onMessage);
-              ws.removeEventListener('error', onError);
-              ws.removeEventListener('close', onClose);
-              ws.removeEventListener('open', onOpen);
-
-              // Install permanent post-handshake listeners (ADR-3: stable bound refs)
-              ws.addEventListener('message', this._boundOnFrameMessage);
-              ws.addEventListener('close', this._onWsClose);
-              ws.addEventListener('error', this._onWsError);
-
-              resolve();
-            } else if (wMsg.type === 'INIT_ERR') {
-              this.worker!.removeEventListener('message', workerHandler);
-              clearTimeout(timeout);
-              ws.close();
-              reject(new Error(wMsg.error));
-            }
-          };
-
-          this.worker!.addEventListener('message', workerHandler);
-        } else {
-          clearTimeout(timeout);
-          ws.close();
-          reject(
-            new Error(
-              `unexpected message during handshake: expected ${SERVER_HELLO_SIGNED_LEN} bytes, got ${data.length}`,
-            ),
-          );
+    switch (msg.type) {
+      case 'STARTED':
+        conn.started = true;
+        try {
+          this.openSocket(conn, msg.clientHello);
+        } catch (e) {
+          this.fail(conn, new PQCSessionError('socket_closed', messageOf(e)));
         }
-      };
+        break;
 
-      const onError = (): void => {
-        clearTimeout(timeout);
-        reject(new Error('WebSocket error during handshake'));
-      };
+      case 'SEND':
+        if (conn.socketEnd === null) conn.ws?.send(msg.bytes);
+        break;
 
-      const onClose = (): void => {
-        clearTimeout(timeout);
-        reject(new Error('WebSocket closed during handshake'));
-      };
+      case 'ESTABLISHED': {
+        const fingerprint = normalizeFingerprint(msg.fingerprint);
+        if (fingerprint !== conn.fingerprint) {
+          this.fail(conn, new PQCSessionError(
+            'pinned_key_mismatch',
+            `the wasm module verified the bridge against key ${fingerprint}, ` +
+              `not the pinned ${conn.fingerprint}`,
+          ));
+          break;
+        }
+        clearTimeout(conn.timer);
+        this.state = 'ready';
+        conn.resolve({ suite: msg.suite, fingerprint });
+        break;
+      }
 
-      ws.addEventListener('open', onOpen);
-      ws.addEventListener('message', onMessage);
-      ws.addEventListener('error', onError);
-      ws.addEventListener('close', onClose);
-    });
-  }
+      case 'DATA':
+        this.emit('message', msg.bytes);
+        break;
 
-  // ── Internal: Unexpected close handler (Path B, ADR-4) ────────────────────
+      case 'SEALED': {
+        // Without a socket the send stays pending; the end of the session rejects it.
+        if (conn.socketEnd !== null) break;
+        // Written here, not in a continuation of send(): order is the Worker's order.
+        if (msg.record.length > 0) conn.ws?.send(msg.record);
+        conn.sends.get(msg.id)?.resolve();
+        conn.sends.delete(msg.id);
+        break;
+      }
 
-  /**
-   * Handles an unexpected WebSocket 'close' event (network drop, bridge crash).
-   * Strict order per ADR-4: state → drain → terminate → cleanup → null → emit.
-   */
-  private handleWsClose(_ev: CloseEvent): void {
-    if (this.state === 'closed') return;    // guard #1: already closed (idempotence)
-    if (this._intentionalClose) return;    // guard #2: close() is in flight; it owns cleanup
+      case 'SEAL_ERR':
+        conn.sends.get(msg.id)?.reject(new PQCSessionError(msg.code, msg.message));
+        conn.sends.delete(msg.id);
+        break;
 
-    this.state = 'closed';                               // (1) block new public ops
-    this.drainPending(new SessionClosedError());         // (2) reject in-flight promises
+      case 'FAILED':
+        this.fail(conn, new PQCSessionError(msg.code, msg.message));
+        break;
 
-    this.worker?.terminate();                            // (3) destroy key material
-
-    const ws = this.ws;
-    if (ws) {
-      ws.removeEventListener('close', this._onWsClose);
-      ws.removeEventListener('error', this._onWsError);
-      ws.removeEventListener('message', this._boundOnFrameMessage);
-    }
-
-    this.ws = null;                                      // (4) nullify refs
-    this.worker = null;
-
-    this.emit('close');                                  // (5) last — triggers hook reconnect
-  }
-
-  /**
-   * Handles a WebSocket 'error' event post-handshake.
-   * Only forwards to the session's error bus — cleanup is handled by the
-   * following 'close' event which always fires after 'error'.
-   */
-  private handleWsError(_ev: Event): void {
-    // Do not emit if already closed — avoid spurious errors after intentional close
-    if (this.state !== 'closed') {
-      this.emit('error', new Error('WebSocket error'));
+      case 'CLOSED':
+        this.onDrained(conn);
+        break;
     }
   }
 
-  // ── Internal: Drain helper (ADR-4) ────────────────────────────────────────
+  // ── Internal: end of the session ───────────────────────────────────────────
 
   /**
-   * Rejects all pending encrypt and decrypt operations with the given error,
-   * clears both Maps, and resumes any sendQueue waiters (which will then fail
-   * the subsequent state guard in send()/encryptAndSend()).
+   * The socket is gone, but the Worker may still hold bytes that arrived before: data
+   * to deliver, or the bridge's reason for refusing. Releasing the session goes through
+   * the same queue, so its answer (`CLOSED`) comes after all of that.
    */
-  private drainPending(err: Error): void {
-    for (const op of this.pendingEncrypt.values()) op.reject(err);
-    for (const op of this.pendingDecrypt.values()) op.reject(err);
-    this.pendingEncrypt.clear();
-    this.pendingDecrypt.clear();
-    // sendQueue contains resume() continuations from send() waiting on key rotation.
-    // Resuming them with state='closed' causes send()/encryptAndSend() to throw early.
-    const queue = this.sendQueue.splice(0);
-    for (const resume of queue) resume();
+  private onSocketEnd(conn: Connection, reason: string): void {
+    if (conn !== this.conn) return;
+    conn.socketEnd = reason;
+    this.release(conn);
   }
 
-  // ── Internal: Frame routing ────────────────────────────────────────────────
-
-  private onFrameMessage(e: MessageEvent): void {
-    const data = new Uint8Array(e.data as ArrayBuffer);
-
-    if (data.length === 0) return;
-
-    const tag = data[0];
-
-    if (tag === FRAME_KEY_ROTATE) {
-      // KEY_ROTATE: pause sends, dispatch to Worker
-      this.rotating = true;
-      const rotMsg: WorkerInMessage = { type: 'KEY_ROTATE', frame: data };
-      this.worker?.postMessage(rotMsg, [data.buffer]);
-    } else {
-      // DATA frame: dispatch to Worker for decryption
-      const id = this.nextOpId();
-      return void new Promise<Uint8Array>((resolve, reject) => {
-        this.pendingDecrypt.set(id, { resolve, reject });
-        const decMsg: WorkerInMessage = { type: 'DECRYPT', id, ciphertext: data };
-        this.worker?.postMessage(decMsg, [data.buffer]);
-      });
+  private onDrained(conn: Connection): void {
+    if (this.state !== 'ready') {
+      this.fail(conn, new PQCSessionError('socket_closed', conn.socketEnd ?? 'socket closed'));
+      return;
     }
+    this.state = 'closed';
+    this.detach(conn, new SessionClosedError());
+    this.emit('close');
   }
 
-  private async encryptAndSend(data: Uint8Array): Promise<void> {
-    const id = this.nextOpId();
-
-    const frame = await new Promise<Uint8Array>((resolve, reject) => {
-      this.pendingEncrypt.set(id, { resolve, reject });
-      const encMsg: WorkerInMessage = { type: 'ENCRYPT', id, plaintext: data };
-      this.worker?.postMessage(encMsg, [data.buffer]);
-    });
-
-    this.ws?.send(frame);
+  private fail(conn: Connection, err: PQCSessionError): void {
+    if (conn !== this.conn) return;
+    this.state = 'error';
+    this.failure = err;
+    this.detach(conn, err);
+    conn.ws?.close();
+    this.emit('error', err);
   }
 
-  private nextOpId(): string {
-    return `op-${this.opIdCounter++}`;
+  /** Makes `conn` no longer current and settles whatever waits for it. */
+  private detach(conn: Connection, err: Error): void {
+    this.conn = null;
+    clearTimeout(conn.timer);
+    conn.reject(err); // no effect once connect() resolved
+    for (const send of conn.sends.values()) send.reject(err);
+    conn.sends.clear();
+    this.release(conn);
+  }
+
+  /**
+   * Has the Worker free the wasm session; the Worker is terminated when it confirms.
+   * While it still loads the module there is no session to free, and the load may never
+   * end, so it is terminated at once.
+   */
+  private release(conn: Connection): void {
+    if (conn.released) return;
+    conn.released = true;
+    if (!conn.started) {
+      conn.worker?.terminate();
+      return;
+    }
+    this.postToWorker(conn, { type: 'CLOSE' });
   }
 }

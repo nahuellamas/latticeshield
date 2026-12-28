@@ -1,35 +1,58 @@
 /**
- * wasm.d.ts — Type declarations for the latticeshield-wasm package.
+ * wasm.d.ts — Type declarations for the latticeshield-wasm module, protocol v2.
  *
- * The actual wasm-bindgen generated types live in
- * `../latticeshield-wasm/pkg/latticeshield_wasm.d.ts`.
- * This stub declaration satisfies the TypeScript compiler when the package
- * is not yet installed as a node_modules dependency (build-time resolution).
+ * The wasm-bindgen generated types live in
+ * `../latticeshield-wasm/pkg/latticeshield_wasm.d.ts`. This stub satisfies the
+ * TypeScript compiler, because the module is not distributed with this package.
  */
 
 declare module 'latticeshield-wasm' {
-  /** Async WASM initializer — call once before using any wasm_* functions. */
-  export default function init(
-    input?: RequestInfo | URL | Response | BufferSource | WebAssembly.Module,
-  ): Promise<unknown>;
-
   /**
-   * Generates the client response for the PQC handshake.
-   *
-   * @param server_hello_signed  4557-byte signed ServerHello from bridge
-   * @param server_vk_bytes      1952-byte pre-shared ML-DSA-65 verifying key
-   * @returns Object with `client_response: Uint8Array(1120)` and `session_key: Uint8Array(32)`
+   * Async WASM initializer: call once before anything else. Only `--target web` builds
+   * export it.
    */
-  export function wasm_generate_client_response(
-    server_hello_signed: Uint8Array,
-    server_vk_bytes: Uint8Array,
-  ): { client_response: Uint8Array; session_key: Uint8Array };
+  const init:
+    | ((
+        input?: RequestInfo | URL | Response | BufferSource | WebAssembly.Module,
+      ) => Promise<unknown>)
+    | undefined;
+  export default init;
 
-  export function wasm_generate_keypair(): { sk: Uint8Array; vk: Uint8Array };
-  export function wasm_sign(sk_bytes: Uint8Array, msg: Uint8Array): Uint8Array;
-  export function wasm_verify(
-    vk_bytes: Uint8Array,
-    msg: Uint8Array,
-    sig_bytes: Uint8Array,
-  ): void;
+  /** One thing that happened in a `WasmClientSession.push`, in order. */
+  export type WasmSessionEvent =
+    | { type: 'send'; bytes: Uint8Array }
+    | { type: 'established'; suite: string; fingerprint: string }
+    | { type: 'data'; bytes: Uint8Array }
+    | { type: 'error'; code: string; message: string };
+
+  /** Protocol v2 client session. Holds every key of the connection. */
+  export class WasmClientSession {
+    private constructor();
+
+    /**
+     * @param pinned_key      the bridge's `LSK2` verifying-key file
+     * @param max_frame_size  the bridge's setting of that name (1024 to 16777216)
+     * @returns the session and the ClientHello, which must be sent first
+     * @throws `Error("code: message")`
+     */
+    static start(
+      pinned_key: Uint8Array,
+      max_frame_size: number,
+    ): { session: WasmClientSession; client_hello: Uint8Array };
+
+    /**
+     * Processes bytes from the socket, in any fragmentation. Does not throw when the
+     * session fails: an `error` event is then the last one and the session is dead.
+     */
+    push(bytes: Uint8Array): WasmSessionEvent[];
+
+    /**
+     * Encrypts application data into the bytes to send (none for empty data).
+     * @throws `Error("code: message")`; `not_established` leaves the session usable
+     */
+    seal(data: Uint8Array): Uint8Array;
+
+    /** Releases the session and wipes its keys. */
+    free(): void;
+  }
 }

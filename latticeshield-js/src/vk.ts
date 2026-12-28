@@ -33,11 +33,11 @@ const toHex = (bytes: Uint8Array): string =>
   Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 
 /** The `SHA-384:` prefix is optional and case is ignored. */
-const normalizeFingerprint = (fingerprint: string): string =>
+export const normalizeFingerprint = (fingerprint: string): string =>
   FINGERPRINT_PREFIX + fingerprint.toLowerCase().replace(/^sha-384:/, '');
 
 /** `fingerprint` may be anything: untyped callers are not held to the signature. */
-const isFingerprint = (fingerprint: unknown): boolean =>
+export const isFingerprint = (fingerprint: unknown): boolean =>
   typeof fingerprint === 'string' && /^(?:sha-384:)?[0-9a-f]{96}$/i.test(fingerprint);
 
 /**
@@ -102,9 +102,8 @@ export async function verifyingKeyInfo(file: Uint8Array): Promise<VerifyingKeyIn
  *                             Checked before the request, so a typo does not use up
  *                             the token. When omitted, any key the server sends is
  *                             accepted.
- * @returns                    The `LSK2` verifying-key file (6-byte header + key).
- *                             Do not pass it as `serverVkBytes` to the current
- *                             PQCSession, which takes a raw ML-DSA-65 key.
+ * @returns                    The `LSK2` verifying-key file (6-byte header + key),
+ *                             the `serverVkFile` option of PQCSession.
  */
 export async function fetchVK(
   baseUrl: string,

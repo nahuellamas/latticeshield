@@ -1,74 +1,94 @@
 /**
- * worker-queue.test.ts — a handler that rejects must not stall the crypto
- * worker's message queue: its error is reported to the main thread and the
- * next message still completes.
- *
- * The worker module runs in-process with `self` stubbed. The first two posts
- * for id "a" throw (as a failed structured clone would): the ENCRYPTED result
- * and the handler's own CRYPTO_ERR, so the ENCRYPT handler rejects.
+ * worker-queue.test.ts — the crypto worker alone, driven through its message handler:
+ * messages are handled one at a time in arrival order, and a handler that breaks ends
+ * the session, is reported and never stalls the queue.
  */
 
-import { describe, it, expect, vi, beforeAll } from 'vitest';
-import type { WorkerInMessage, WorkerOutMessage } from '../src/types.js';
-import { SERVER_HELLO_SIGNED_LEN, VERIFYING_KEY_LEN } from '../src/types.js';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import type { WorkerInMessage } from '../src/types.js';
+import {
+  CLIENT_HELLO, FakeWorker, KEY_FILE, data, install, record, serverHello, settle, wasm,
+} from './support/harness.js';
 
-vi.mock('latticeshield-wasm', () => ({
-  default: undefined,
-  wasm_generate_client_response: () => ({
-    client_response: new Uint8Array(1120),
-    session_key: new Uint8Array(32).fill(0x33),
-  }),
-}));
+vi.mock('latticeshield-wasm', async () => (await import('./support/harness.js')).wasmModule);
 
-let listener: ((ev: { data: WorkerInMessage }) => void) | null = null;
-const received: WorkerOutMessage[] = [];
-let failPostsForA = 0;
+beforeEach(install);
 
-function waitFor(pred: (m: WorkerOutMessage) => boolean): Promise<WorkerOutMessage> {
-  return vi.waitFor(() => {
-    const m = received.find(pred);
-    if (!m) throw new Error('not yet');
-    return m;
-  });
-}
-
-beforeAll(async () => {
-  (globalThis as unknown as { self: unknown }).self = {
-    addEventListener: (_t: string, fn: (ev: { data: WorkerInMessage }) => void) => {
-      listener = fn;
-    },
-    postMessage: (msg: WorkerOutMessage) => {
-      if ('id' in msg && msg.id === 'a' && failPostsForA > 0) {
-        failPostsForA -= 1;
-        throw new Error('DataCloneError: clone failed');
-      }
-      received.push(msg);
-    },
-  };
-  await import('../src/worker/crypto.worker.js');
-  listener!({
-    data: {
-      type: 'INIT',
-      serverHelloSigned: new Uint8Array(SERVER_HELLO_SIGNED_LEN),
-      serverVkBytes: new Uint8Array(VERIFYING_KEY_LEN),
-    },
-  });
-  expect((await waitFor((m) => m.type.startsWith('INIT'))).type).toBe('INIT_OK');
+const START: WorkerInMessage = { type: 'START', pinnedKey: KEY_FILE, maxFrameSize: 2048 };
+const push = (...bytes: number[]): WorkerInMessage => ({
+  type: 'PUSH',
+  bytes: Uint8Array.from(bytes),
+});
+const seal = (id: string, ...bytes: number[]): WorkerInMessage => ({
+  type: 'SEAL',
+  id,
+  data: Uint8Array.from(bytes),
 });
 
-describe('worker message queue', () => {
-  it('reports a rejected handler and keeps draining', async () => {
-    failPostsForA = 2;
-    listener!({ data: { type: 'ENCRYPT', id: 'a', plaintext: new Uint8Array([1]) } });
-    listener!({ data: { type: 'ENCRYPT', id: 'b', plaintext: new Uint8Array([2]) } });
+async function run(...messages: WorkerInMessage[]): Promise<FakeWorker> {
+  const worker = new FakeWorker('test');
+  for (const msg of messages) worker.postMessage(msg);
+  await vi.waitFor(() => expect(worker.posted.length).toBeGreaterThan(0));
+  await settle();
+  return worker;
+}
 
-    const ok = await waitFor((m) => m.type === 'ENCRYPTED' && m.id === 'b');
-    expect(ok.type).toBe('ENCRYPTED');
-    expect(received).toContainEqual({
-      type: 'CRYPTO_ERR',
-      id: 'a',
-      error: 'DataCloneError: clone failed',
-    });
-    expect(received.filter((m) => 'id' in m && m.id === 'a')).toHaveLength(1);
+const established = [
+  { type: 'STARTED', clientHello: Uint8Array.from(CLIENT_HELLO) },
+  { type: 'SEND', bytes: Uint8Array.of(0xcf, 0) },
+  expect.objectContaining({ type: 'ESTABLISHED' }),
+];
+
+describe('worker message queue', () => {
+  it('handles messages that arrive while the module loads, in order', async () => {
+    const worker = await run(
+      START, push(...serverHello), seal('a', 1), push(...data(9)), seal('b', 2), { type: 'CLOSE' },
+    );
+    expect(worker.posted).toEqual([
+      ...established,
+      { type: 'SEALED', id: 'a', record: Uint8Array.from(record(1, 1)) },
+      { type: 'DATA', bytes: Uint8Array.of(9) },
+      { type: 'SEALED', id: 'b', record: Uint8Array.from(record(2, 2)) },
+      { type: 'CLOSED' },
+    ]);
+    expect(wasm.sessions[0]!.freed).toBe(1);
+  });
+
+  it('refuses to seal before the session is established and goes on', async () => {
+    const worker = await run(START, seal('a', 1), push(...serverHello), seal('b', 2));
+    expect(worker.posted).toEqual([
+      established[0],
+      { type: 'SEAL_ERR', id: 'a', code: 'not_established', message: 'too early' },
+      ...established.slice(1),
+      { type: 'SEALED', id: 'b', record: Uint8Array.from(record(1, 2)) },
+    ]);
+    expect(wasm.sessions[0]!.freed).toBe(0);
+  });
+
+  it('ends the session when a sealed record cannot be posted, and keeps draining', async () => {
+    // A record that never reaches the bridge leaves a gap it refuses.
+    FakeWorker.failPostOf = 'SEALED';
+    const worker = await run(
+      START, push(...serverHello), seal('a', 1), seal('b', 2), { type: 'CLOSE' },
+    );
+    expect(worker.posted).toEqual([
+      ...established,
+      { type: 'FAILED', code: 'internal_error', message: 'DataCloneError: clone failed' },
+      { type: 'CLOSED' },
+    ]);
+    expect(wasm.sessions[0]!.freed).toBe(1);
+    expect(wasm.sessions[0]!.sealed).toEqual([[1]]);
+  });
+
+  it('ends the session when the wasm module traps', async () => {
+    wasm.pushThrows = true;
+    const worker = await run(START, push(...serverHello), push(1), { type: 'CLOSE' });
+    expect(worker.posted).toEqual([
+      established[0],
+      { type: 'FAILED', code: 'internal_error', message: 'unreachable' },
+      { type: 'CLOSED' },
+    ]);
+    expect(wasm.sessions[0]!.freed).toBe(1);
+    expect(wasm.sessions[0]!.pushed).toEqual([serverHello]);
   });
 });
