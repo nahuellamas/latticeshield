@@ -1,6 +1,6 @@
-//! Record layer built from protocol v2 traffic keys (T4.2c, L21): same record
-//! format, nonce check, frame-type AAD and rotation trigger as v1, keys from the
-//! v2 key schedule, rotation with the suite hash and v2 labels.
+//! Record layer built from protocol v2 traffic keys (T4.2c, L21): record format,
+//! nonce check, frame-type AAD and rotation trigger, keys from the v2 key
+//! schedule, rotation with the suite hash and v2 labels.
 //!
 //! `tests/vectors/v2_record_layer.json` is shared with the JS SDK; its expected
 //! values come from `tests/vectors/gen_v2_record_layer.py` (independent of this
@@ -94,9 +94,6 @@ fn ch(suite: SuiteId, role: ChannelRole) -> EncryptedChannel {
     let (c2s, s2c) = schedule(suite).into_traffic_keys();
     EncryptedChannel::new_v2(suite, role, c2s, s2c, MAX).unwrap()
 }
-fn v1(role: ChannelRole) -> EncryptedChannel {
-    EncryptedChannel::new(&[0x5A; 32], role, MAX)
-}
 fn other(role: ChannelRole) -> ChannelRole {
     if role == Client {
         Server
@@ -178,7 +175,7 @@ async fn client_and_server_interoperate_in_both_directions_for_both_suites() {
 }
 
 #[tokio::test]
-async fn same_role_suite_mixup_and_v1_never_interoperate() {
+async fn same_role_and_suite_mixup_never_interoperate() {
     // Pairs that must never read each other's DATA or KEY_ROTATE frames, before
     // and after one rotation with the same nonce.
     for suite in SuiteId::ALL {
@@ -187,23 +184,18 @@ async fn same_role_suite_mixup_and_v1_never_interoperate() {
             let pairs = [
                 ("same role", ch(suite, role), ch(suite, role)),
                 ("other suite", ch(suite, role), ch(o, other(role))),
-                ("v2 to v1", ch(suite, role), v1(other(role))),
-                ("v1 to v2", v1(role), ch(suite, other(role))),
             ];
             for (what, mut a, mut b) in pairs {
                 let tag = format!("{suite:?} {role:?} {what}");
                 for _ in 0..2 {
                     // Refused by the AEAD, or by the nonce check once the epochs
-                    // differ (a v2 KEY_ROTATE re-keys the sender's direction; a v1
-                    // KEY_ROTATE carries a random nonce).
+                    // differ (a KEY_ROTATE re-keys the sender's direction).
                     let w = wf(&mut a, b"mixup").await;
                     let k1 = rejects(&mut b, &w).await;
                     assert!(matches!(k1, Kind::Aead | Kind::Nonce), "{tag} DATA {k1:?}");
                     let k = kr(&mut a, &R1).await;
                     let k2 = rejects(&mut b, &k).await;
                     assert!(matches!(k2, Kind::Aead | Kind::Nonce), "{tag} KR {k2:?}");
-                    a.rotate_key(&R1);
-                    b.rotate_key(&R1);
                 }
             }
         }
@@ -647,23 +639,6 @@ async fn v2_rejects_a_sequence_gap_and_everything_after_it() {
         assert_eq!(data(&mut s, &w1).await, b"b");
         assert_eq!(rejects(&mut s, &w0).await, Kind::Replay);
     }
-}
-
-/// v1 keeps accepting a gap (unchanged behaviour until v1 is removed).
-#[tokio::test]
-async fn v1_still_accepts_a_gap_and_rejects_the_late_record() {
-    let (mut c, mut s) = (v1(Client), v1(Server));
-    let w: Vec<Vec<u8>> = [
-        wf(&mut c, b"r0").await,
-        wf(&mut c, b"r1").await,
-        wf(&mut c, b"r2").await,
-    ]
-    .into();
-    assert_eq!(data(&mut s, &w[0]).await, b"r0");
-    assert_eq!(data(&mut s, &w[2]).await, b"r2");
-    assert_eq!(rejects(&mut s, &w[1]).await, Kind::Replay);
-    let w3 = wf(&mut c, b"r3").await;
-    assert_eq!(data(&mut s, &w3).await, b"r3");
 }
 
 #[test]

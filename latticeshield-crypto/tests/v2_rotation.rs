@@ -117,9 +117,7 @@ async fn tail_of_the_other_direction_cannot_be_dropped_across_a_rotation() {
         let _p1 = wf(&mut c, b"p1").await;
         assert_eq!(data(&mut s, &p0).await, b"p0");
         let k = kr(&mut s, &[1; 32]).await;
-        s.rotate_key(&[1; 32]);
-        let n = rot(&mut c, &k).await;
-        c.rotate_key(&n);
+        rot(&mut c, &k).await;
         let e0 = wf(&mut c, b"e0").await;
         assert_eq!(
             seq_epoch(&e0),
@@ -143,7 +141,6 @@ async fn a_record_in_flight_during_the_peer_rotation_is_accepted() {
     for suite in SuiteId::ALL {
         let (mut c, mut s) = pair(suite);
         let k = kr(&mut s, &[2; 32]).await;
-        s.rotate_key(&[2; 32]);
         let inflight = wf(&mut c, b"in flight").await;
         assert_eq!(data(&mut s, &inflight).await, b"in flight", "{suite:?}");
         assert_eq!(rot(&mut c, &k).await, [2; 32]);
@@ -315,23 +312,5 @@ async fn no_nonce_repeats_over_ten_epochs_per_direction() {
             }
         }
         assert_eq!((ce, se), (10, 10));
-    }
-}
-
-/// `rotate_key` on a v2 channel is a documented no-op: nothing changes.
-#[tokio::test]
-async fn rotate_key_on_a_v2_channel_changes_nothing() {
-    for suite in SuiteId::ALL {
-        let (mut c, mut s) = pair(suite);
-        let (mut c2, _) = pair(suite);
-        c.rotate_key(&[9; 32]);
-        s.rotate_key(&[9; 32]);
-        assert!(!c.send_epoch_behind() && !s.send_epoch_behind());
-        let w = wf(&mut c, b"same").await;
-        assert_eq!(w, wf(&mut c2, b"same").await, "{suite:?}");
-        assert_eq!(data(&mut s, &w).await, b"same");
-        let w = wf(&mut s, b"back").await;
-        assert_eq!(seq_epoch(&w), (0, 0));
-        assert_eq!(data(&mut c, &w).await, b"back");
     }
 }
