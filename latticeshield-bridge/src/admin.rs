@@ -166,6 +166,10 @@ async fn handle_admin_connection(
                     channel.send_key_rotate(&mut stream, &salt).await?;
                 }
             }
+            Ok(FrameResult::End) => {
+                warn!(%peer, "admin: error leyendo frame: invalid frame: unexpected END record");
+                return Ok(());
+            }
             Err(e) => {
                 warn!(%peer, "admin: error leyendo frame: {e}");
                 return Ok(());
@@ -388,5 +392,74 @@ mod tests {
             !is_seq_valid(3, 5),
             "seq older than last_seen should be rejected"
         );
+    }
+
+    /// Un END en lugar del comando cierra la conexion sin respuesta, igual que un tipo
+    /// de frame desconocido.
+    #[tokio::test]
+    async fn end_record_closes_the_connection_like_an_unknown_frame_type() {
+        use latticeshield_crypto::handshake_v2::ClientConfig;
+        use latticeshield_crypto::sig::{self, SigningKey};
+        use latticeshield_crypto::suite::{SignatureAlgorithm, SuiteId};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const LIMIT: Duration = Duration::from_secs(10);
+        let suites = vec![SuiteId::P384MlKem1024];
+        for end in [true, false] {
+            let sk = || SigningKey::from_seed(SignatureAlgorithm::MlDsa87, &[7; 32]).unwrap();
+            let vk = sk().verifying_key();
+            let (cp_sk, cp_vk) = sig::generate(SignatureAlgorithm::MlDsa87, &mut OsRng);
+            let server = ServerConfig::new(suites.clone(), sk(), Some(vec![cp_vk]));
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let services = AdminServices {
+                identity: Arc::new(ServerIdentity {
+                    signing_key: sk(),
+                    verifying_key: vk.clone(),
+                }),
+                handshake: Arc::new(server.unwrap()),
+                vk_store: crate::vk_share::new_store(),
+                metrics_state: MetricsState::new(),
+                rotate_tx: Arc::new(watch::channel(0u64).0),
+                prometheus_handle: recorder.handle(),
+                tls_base_url: String::new(),
+                cmd_seq: Arc::new(AtomicU64::new(0)),
+                vk_share_max_tokens: 1,
+            };
+            let metrics_state = Arc::clone(&services.metrics_state);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                let (stream, peer) = listener.accept().await.unwrap();
+                handle_admin_connection(stream, peer, services, 10).await
+            });
+
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let config = ClientConfig::new(suites.clone(), vk, Some(cp_sk)).unwrap();
+            let mut channel = tokio::time::timeout(
+                LIMIT,
+                transport::client_handshake(&mut client, &config, &mut OsRng, ADMIN_MAX_FRAME),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .channel;
+            if end {
+                channel.send_end(&mut client).await.unwrap();
+            } else {
+                client.write_all(&[0x05]).await.unwrap();
+            }
+            let result = tokio::time::timeout(LIMIT, task).await.unwrap().unwrap();
+            assert!(result.is_ok(), "end={end}: {result:?}");
+            let mut answer = Vec::new();
+            tokio::time::timeout(LIMIT, client.read_to_end(&mut answer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(answer.is_empty(), "end={end}: {answer:?}");
+            assert_eq!(
+                metrics_state.channel_errors_total.load(Ordering::Relaxed),
+                0
+            );
+        }
     }
 }

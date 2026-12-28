@@ -309,6 +309,11 @@ impl ClientSession {
                                 events.push(SessionEvent::Send(answer));
                             }
                         }
+                        FrameResult::End => {
+                            return Err(SessionError::violation(
+                                "invalid frame: unexpected END record",
+                            ))
+                        }
                     }
                     *got_record = true;
                     n

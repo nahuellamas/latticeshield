@@ -105,6 +105,7 @@ fn open(ch: &mut EncryptedChannel, mut wire: &[u8]) -> Vec<Vec<u8>> {
         match ch.open_frame(&wire[..n]).unwrap() {
             FrameResult::Data(d) => out.push(d),
             FrameResult::KeyRotate(_) => panic!("unexpected KEY_ROTATE"),
+            FrameResult::End => panic!("unexpected END"),
         }
         wire = &wire[n..];
     }
@@ -576,7 +577,7 @@ fn bad_third_records(mut bridge: impl FnMut() -> EncryptedChannel) -> Vec<(&'sta
             }
             "replay" => two.clone(),
             "oversized length" => [&[1][..], &(MAX as u32 + 17).to_be_bytes()].concat(),
-            _ => vec![3, 0, 0, 0, 0],
+            _ => vec![5, 0, 0, 0, 0],
         };
         let after = record(&mut ch, b"after");
         (kind, [one, two, bad, after].concat())
@@ -606,7 +607,7 @@ fn records_verified_before_a_bad_one_are_delivered() {
             let mut s = begin(suite).0;
             assert_fails_after(&mut s, &wire, &before, "protocol_violation");
         }
-        let wire = [&m2[..], &[3]].concat();
+        let wire = [&m2[..], &[5]].concat();
         let mut s = begin(suite).0;
         assert_fails_after(&mut s, &wire, &hello_events, "protocol_violation");
     }
@@ -620,7 +621,7 @@ fn rotation_answer_produced_before_a_bad_record_is_returned() {
         // Same session, same RNG: the answer of a push that does not fail.
         let answer = push(&mut established(suite).0, &rotation);
         assert!(matches!(&answer[..], [SessionEvent::Send(_)]));
-        let wire = [&rotation[..], &[3]].concat();
+        let wire = [&rotation[..], &[5]].concat();
         let mut s = established(suite).0;
         assert_fails_after(&mut s, &wire, &answer, "protocol_violation");
     }
@@ -700,7 +701,7 @@ fn unexpected_frame_type_is_a_protocol_violation() {
             assert_fails(&mut begin(suite).0, bytes, "protocol_violation");
         }
         // Unknown record types, and a second server hello.
-        for t in [0x00, 0x03, 0x99] {
+        for t in [0x00, 0x05, 0x99] {
             assert_fails(&mut established(suite).0, &[t], "protocol_violation");
         }
         let (mut s, m1) = begin(suite);
@@ -710,6 +711,30 @@ fn unexpected_frame_type_is_a_protocol_violation() {
             [SessionEvent::Send(_), SessionEvent::Established { .. }]
         ));
         assert_fails(&mut s, &m2, "protocol_violation");
+    }
+}
+
+/// The session gives END no meaning yet: it ends as an unknown record type does.
+#[test]
+fn end_record_is_a_protocol_violation() {
+    let end = |bridge: &mut EncryptedChannel| {
+        let mut out = Vec::new();
+        bridge.seal_end(&mut out).unwrap();
+        out
+    };
+    for suite in [S1, S2] {
+        // As the first record, whole and in two calls.
+        let (mut s, mut bridge) = established(suite);
+        let message = assert_fails(&mut s, &end(&mut bridge), "protocol_violation");
+        assert!(message.contains("unexpected END record"), "{message}");
+        let (mut s, mut bridge) = established(suite);
+        let wire = end(&mut bridge);
+        assert_eq!(push(&mut s, &wire[..28]), []);
+        assert_fails(&mut s, &wire[28..], "protocol_violation");
+        // After data, which is still delivered.
+        let (mut s, mut bridge) = established(suite);
+        let wire = [record(&mut bridge, b"one"), end(&mut bridge)].concat();
+        assert_fails_after(&mut s, &wire, &[data(b"one")], "protocol_violation");
     }
 }
 
@@ -769,7 +794,7 @@ fn replayed_reordered_and_flipped_records_are_refused_without_data() {
                 let (mut s, mut bridge) = established(suite);
                 let mut wire = sealed(&mut bridge);
                 wire[i] ^= 1;
-                // 0x02 becomes 0x03, 0x01 becomes 0x00: unknown types.
+                // 0x02 becomes 0x03 (an END whose tag is wrong), 0x01 becomes 0x00 (unknown).
                 assert_fails(&mut s, &wire, "protocol_violation");
             });
         }

@@ -100,6 +100,7 @@ async fn echo_records(est: &mut Established, stream: &mut TcpStream) {
                 }
             }
             Ok(FrameResult::KeyRotate(_)) => {}
+            Ok(FrameResult::End) => panic!("unexpected END"),
             Err(_) => return,
         }
     }
@@ -348,6 +349,7 @@ async fn key_rotate_survives_relay() {
                             Ok(FrameResult::KeyRotate(_)) => {
                                 seen_tx.send("client rotated").await.unwrap();
                             }
+                            Ok(FrameResult::End) => panic!("unexpected END"),
                             Err(_) => return,
                         }
                     };
@@ -656,6 +658,7 @@ async fn echo_rotating(est: &mut Established, stream: &mut TcpStream, rotate_eve
                 }
             }
             Ok(FrameResult::KeyRotate(_)) => {}
+            Ok(FrameResult::End) => panic!("unexpected END"),
             Err(_) => return,
         }
     }
@@ -696,6 +699,7 @@ async fn echo_decoupled(est: Established, stream: TcpStream) {
             match res {
                 Ok(FrameResult::Data(d)) => tx.send(d).unwrap(),
                 Ok(FrameResult::KeyRotate(_)) => {}
+                Ok(FrameResult::End) => panic!("unexpected END"),
                 Err(_) => break 'outer,
             }
         }
