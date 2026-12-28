@@ -61,6 +61,12 @@ All notable changes to LatticeShield will be documented in this file.
   The record layer gained a synchronous API over byte slices (`seal_frame`,
   `seal_key_rotate`, `open_frame`), and `ClientHandshake` no longer borrows its
   configuration.
+- `latticeshield-crypto` gained an authenticated END record (frame type `0x03`,
+  `EncryptedChannel::seal_end` / `send_end`, `FrameResult::End`): the last record
+  of one direction, so a reader can tell a peer that finished from a stream that
+  was cut. The other direction keeps working. The bridge, the client, the CLI
+  and the browser module do not send it yet, and treat a received one as a
+  protocol error that ends the session.
 - `[websocket].require_client_auth` sets client authentication for the
   WebSocket listener only; the TCP and admin listeners are not affected.
   Unset, it follows `[auth].require_client_auth`. `false` accepts clients
@@ -124,14 +130,17 @@ All notable changes to LatticeShield will be documented in this file.
   verifying-key file (6-byte header and key) instead of the raw key. It takes
   an optional `expectedFingerprint`, validated before the request, and rejects
   a response larger than 16384 bytes. New export `verifyingKeyInfo`, which
-  checks a key file and returns its algorithm and SHA-384 fingerprint.
+  checks a key file and returns its algorithm and SHA-384 fingerprint. Without
+  Web Crypto both reject with `insecure_context`, `fetchVK` before the request,
+  so the one-time token is not used.
 - Breaking for `@latticeshield/js`: sessions speak protocol v2 with both suites;
   the algorithm of the pinned key decides which one is offered. The option
   `serverVkFile` (the bridge's `LSK2` verifying-key file) replaces
   `serverVkBytes`. `connect()` resolves to `{ suite, fingerprint }` and always
   rejects on failure. The `strict` option and the `keyrotate` event are removed.
   The page must be a secure context (HTTPS or `localhost`), because the pinned
-  key file is checked with Web Crypto.
+  key file is checked with Web Crypto; without it `connect()` rejects with
+  `insecure_context`.
 - `EncryptedChannel::seal_frame` and `write_frame` refuse a payload over the
   channel's `max_frame_size` without consuming a sequence number, so the
   channel stays usable. `write_frame` used to send it, and a peer with the same
@@ -147,6 +156,12 @@ All notable changes to LatticeShield will be documented in this file.
 - The protocol v1 modules of `latticeshield-crypto` are gone: `handshake`,
   `signing` (with the `v1_signing_key` / `v1_verifying_key` adapter) and the v1
   record layer path (`EncryptedChannel::new`, `rotate_key`, `traffic_keys`).
+- The protocol v1 exports of `latticeshield-wasm` are gone:
+  `wasm_generate_keypair`, `wasm_sign`, `wasm_verify` and
+  `wasm_generate_client_response`. `WasmClientSession` is the only export.
+- Breaking for `@latticeshield/js`: the protocol v1 constants `FRAME_DATA`,
+  `FRAME_KEY_ROTATE`, `SERVER_HELLO_SIGNED_LEN`, `CLIENT_RESPONSE_LEN`,
+  `KEY_ROTATE_FRAME_LEN` and `VERIFYING_KEY_LEN` are no longer exported.
 
 ### Fixed
 
@@ -169,7 +184,8 @@ All notable changes to LatticeShield will be documented in this file.
 - `@latticeshield/js`: `send()` copies its input, so it no longer detaches the
   caller's memory or rejects with `DataCloneError` when given a `Buffer`. It
   refuses anything that is not a `Uint8Array` with `invalid_option`, and the
-  session goes on.
+  session goes on. A `Uint8Array` created in another realm (an iframe, for
+  example) is accepted, also as `serverVkFile` and by `verifyingKeyInfo`.
 - `@latticeshield/js`: data the module verified before the socket closed is
   delivered before the `close` event, and `recv()` rejects when the session
   ends, by a failure or a close.
