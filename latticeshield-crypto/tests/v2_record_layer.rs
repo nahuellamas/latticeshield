@@ -256,7 +256,7 @@ struct Sc {
     s2c_e1: Vec<Vec<u8>>,
 }
 
-/// Same scenario as tests/record_layer_adversarial.rs for a v2 channel: 3 frames
+/// Two channels taken through one rotation of each direction: 3 frames
 /// each way, the server rotates s2c and the client then rotates c2s (R1), 2
 /// frames each way. The epoch-0 frames never delivered come from twin channels
 /// in the same send state (frames are deterministic), since a real sender's
@@ -329,9 +329,9 @@ async fn assert_same_state(
     assert_eq!(data(v, &x).await, b"peer probe", "{tag}: recv key / epoch");
     assert_eq!(data(c, &y).await, b"peer probe", "{tag}");
     let k = kr(pv, &R3).await;
-    assert_eq!(rot(v, &k).await, R3, "{tag}: key_rotate_recv_seq");
+    assert_eq!(rot(v, &k).await, R3, "{tag}: peer rotation, recv_seq");
     let k = kr(v, &R3).await;
-    assert_eq!(rot(pv, &k).await, R3, "{tag}: key_rotate_send_seq");
+    assert_eq!(rot(pv, &k).await, R3, "{tag}: own rotation, send_seq");
     let k = kr(pc, &R3).await;
     assert_eq!(rot(c, &k).await, R3, "{tag}");
     let k = kr(c, &R3).await;

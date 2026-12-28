@@ -2,9 +2,12 @@
 //! known-answer tests from published vectors, per-suite round trips and the
 //! rejection of invalid peer inputs.
 
-use latticeshield_crypto::kex::{server_key_share, ClientKeyShare, KexError};
+use latticeshield_crypto::kex::{
+    server_key_share, ClientKeyShare, KexError, KexSecrets, ServerKeyShare,
+};
 use latticeshield_crypto::suite::SuiteId;
 use rand_core::{CryptoRng, OsRng, RngCore};
+use sha2::{Digest, Sha256};
 
 /// Test-only RNG that returns a fixed byte script and panics when exhausted.
 ///
@@ -389,8 +392,7 @@ fn p384_invalid_public_keys_are_rejected_on_both_sides() {
 
 // ── ML-KEM-768 (FIPS 203, NIST ACVP), suite 0x0001 ───────────────────────────
 //
-// Pins existing behaviour (T4.1a review follow-up); same vectors as
-// tests/mlkem_known_answer.rs.
+// Pins existing behaviour (T4.1a review follow-up).
 // Source: NIST ACVP-Server, commit 65370b861b96efd30dfe0daae607bde26a78a5c8
 // keyGen:     https://github.com/usnistgov/ACVP-Server/blob/65370b861b96efd30dfe0daae607bde26a78a5c8/gen-val/json-files/ML-KEM-keyGen-FIPS203/internalProjection.json
 //             (tgId 2, ML-KEM-768, tcId 26)
@@ -507,6 +509,121 @@ fn acvp_mlkem1024_encapsulation_vector() {
     assert_eq!(rng.remaining(), 0);
     assert_eq!(server.ciphertext(), hex(ACVP_ENCAP_C));
     assert_eq!(server_side.kem(), hex(ACVP_ENCAP_K));
+}
+
+// ── Self-captured ML-KEM regression values ───────────────────────────────────
+//
+// SHA-256 digests captured from this implementation for the fixed inputs below;
+// they are not official vectors (those are the ACVP tests above). A change means
+// the ML-KEM bytes or the order in which randomness is drawn changed.
+// The ML-KEM-768 encapsulation key and ciphertext digests equal the ones first
+// captured on ml-kem 0.2.3.
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Client key share of `suite` from a fixed ECDH secret, `FIXED_D` and `FIXED_Z`.
+fn fixed_client(suite: SuiteId) -> ClientKeyShare {
+    let ecdh = match suite {
+        SuiteId::X25519MlKem768 => hex(RFC7748_A),
+        SuiteId::P384MlKem1024 => hex(RFC5903_I),
+    };
+    let mut rng = ScriptedRng::new(&[&ecdh, &FIXED_D, &FIXED_Z]);
+    let client = ClientKeyShare::generate(suite, &mut rng);
+    assert_eq!(rng.remaining(), 0, "{suite:?} draws ECDH secret, d, z");
+    client
+}
+
+/// Server answer to `client` from a fixed ECDH secret and `FIXED_M`.
+fn fixed_server(suite: SuiteId, client: &ClientKeyShare) -> (ServerKeyShare, KexSecrets) {
+    let ecdh = match suite {
+        SuiteId::X25519MlKem768 => hex(RFC7748_B),
+        SuiteId::P384MlKem1024 => hex(RFC5903_R),
+    };
+    let mut rng = ScriptedRng::new(&[&ecdh, &FIXED_M]);
+    let out = server_key_share(
+        suite,
+        client.ecdh_public_key(),
+        client.encapsulation_key(),
+        &mut rng,
+    )
+    .expect("honest key share");
+    assert_eq!(rng.remaining(), 0, "{suite:?} draws ECDH secret, m");
+    out
+}
+
+#[test]
+fn mlkem_outputs_for_fixed_inputs_match_the_pinned_digests() {
+    for (suite, pinned) in [
+        (
+            SuiteId::X25519MlKem768,
+            [
+                "35818cf22b7ec19f99e196636a482c55a7b33aa58764d0fdf00d5b456876d23f",
+                "4c6ea68a8d8cbdc0994abf2718d3875a6ec9f35d3d537a834d04dc5f36fe3ba3",
+                "22e7807c4a4e8c3a96dda3e60c10941add99d161971a47137bbc66fb75fdcc0e",
+            ],
+        ),
+        (
+            SuiteId::P384MlKem1024,
+            [
+                "be1b3740975af6e6ec31bbe961cef908a998b2d3d60390bada18d214b3a11d3d",
+                "84ade75c0679b5d854b82b7f66b5d91727e490e5ecd4afc4b9d286387d625dce",
+                "1973ff994823017770ae3393dd6eece830e0decfd3558bcaa1d65d2628c00688",
+            ],
+        ),
+    ] {
+        let client = fixed_client(suite);
+        let (server, server_side) = fixed_server(suite, &client);
+        let digests = [
+            client.encapsulation_key(),
+            server.ciphertext(),
+            server_side.kem(),
+        ]
+        .map(sha256_hex);
+        assert_eq!(digests, pinned, "{suite:?} [key, ciphertext, secret]");
+        let client_side = client
+            .complete(server.ecdh_public_key(), server.ciphertext())
+            .unwrap();
+        assert_eq!(client_side.kem(), server_side.kem(), "{suite:?}");
+    }
+}
+
+/// Implicit rejection (FIPS 203) wherever the ciphertext is changed: 64 single-bit
+/// flips spread from the first to the last ciphertext byte.
+#[test]
+fn implicit_rejection_is_deterministic_across_the_whole_ciphertext() {
+    for (suite, pinned) in [
+        (
+            SuiteId::X25519MlKem768,
+            "3b5feb8179a10813ceb0875d5c9b653f382d5dd2e399c83528312a653f6f049b",
+        ),
+        (
+            SuiteId::P384MlKem1024,
+            "b8d72dd33807a7308b8d67a71544d5694b5ba3cf1423dddabdee87b044b3c644",
+        ),
+    ] {
+        let (server, honest) = fixed_server(suite, &fixed_client(suite));
+        let last = server.ciphertext().len() - 1;
+        let mut rejected = Vec::new();
+        for i in 0..64 {
+            let mut ct = server.ciphertext().to_vec();
+            ct[i * last / 63] ^= 1 << (i % 8);
+            let complete = || {
+                fixed_client(suite)
+                    .complete(server.ecdh_public_key(), &ct)
+                    .unwrap_or_else(|e| panic!("{suite:?} flip {i}: {e:?}"))
+            };
+            let (first, second) = (complete(), complete());
+            assert_ne!(first.kem(), honest.kem(), "{suite:?} flip {i}");
+            assert_eq!(first.kem(), second.kem(), "{suite:?} flip {i}");
+            rejected.extend_from_slice(first.kem());
+        }
+        assert_eq!(sha256_hex(&rejected), pinned, "{suite:?} rejected secrets");
+    }
 }
 
 // ── Invalid encapsulation keys and ciphertexts ───────────────────────────────
