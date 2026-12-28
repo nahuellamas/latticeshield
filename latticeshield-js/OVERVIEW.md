@@ -13,14 +13,25 @@ if the connection drops.
 - Connects your browser page to a LatticeShield bridge with post-quantum encryption
 - Keeps all encryption keys isolated in a background worker, away from your page's code
 - Sends and receives binary or text data through the secure tunnel with a simple API
-- Automatically reconnects if the server restarts or the network drops — with exponential backoff
+- Lets the React hook reconnect by itself when an established connection drops
+- Tells you which suite was negotiated and the fingerprint of the bridge key when it connects
+- Fails with a stable error code when something is wrong, and gives up on a bridge that does not
+  finish the handshake in time (10 seconds by default)
 - Provides a React hook (`usePQCSession`) for state-driven UI integration
 - Rejects any connection that tries to use plain WebSocket (no `wss://`, no tunnel)
 - Downloads the bridge's verifying-key file (`LSK2` format) with a one-time token when you ask
   for it (`fetchVK`). Pass `expectedFingerprint` to be protected against a wrong or hostile
   server; that fingerprint must come from the operator through another channel, for example the
-  output of `latticeshield vk-info`. The current session accepts only a raw ML-DSA-65 key, so
-  neither this file nor any ML-DSA-87 key works with it until the session moves to protocol v2
+  output of `latticeshield vk-info`. `PQCSession` takes that file as `serverVkFile`, with an
+  ML-DSA-65 or ML-DSA-87 key, and accepts the same `expectedFingerprint`
+
+## What It Needs
+
+- The WebAssembly module `latticeshield-wasm`, which is not distributed with the npm package. The
+  SDK cannot connect without it
+- A bridge whose WebSocket listener accepts clients without a key, because a browser presents
+  none: `[websocket].require_client_auth = false`
+- `maxFrameSize` set to the bridge's `max_frame_size` (both default to 65536). It must not exceed it
 
 ## How It Fits Together
 
@@ -28,21 +39,18 @@ if the connection drops.
 When a browser page wants to send data securely, it creates a session through this package.
 The session talks to the bridge (the Rust reverse proxy), which decrypts the traffic and
 forwards it to whatever backend service sits behind it — a REST API, a database proxy, an
-internal tool. The `latticeshield-wasm` package provides the low-level cryptographic
-operations; this package handles everything else: the connection lifecycle, key management,
-error handling, and the React integration layer.
+internal tool. The `latticeshield-wasm` module holds the whole protocol v2 session, keys
+included: handshake, encryption, and key rotation. This package runs it inside a background
+worker and handles everything else: the socket, the connection lifecycle, error handling,
+and the React integration layer.
 
 ## What Changed in This Release
 
-- Fixed a bug where the session did not detect unexpected WebSocket drops — reconnects
-  never fired because the `'close'` event was not emitted after a network drop or bridge restart
-- Fixed a bug where the server verification key (used to authenticate the bridge) was
-  silently erased after the first handshake, making every reconnect attempt fail with a
-  cryptographic error
-- Added `SessionClosedError` — a typed error class that callers can use to distinguish
-  session-closed errors from other failures
-- The `usePQCSession` React hook now actually reconnects automatically (the logic existed
-  before but could never trigger)
-
----
-*Last updated: 2026-05-14 — latticeshield-browser-autoreconnect*
+- The session speaks protocol v2 with both suites; the pinned key decides which one is offered
+- `serverVkFile` (the `LSK2` verifying-key file) replaces the raw-key option `serverVkBytes`
+- New options `expectedFingerprint`, `maxFrameSize` and `handshakeTimeoutMs`
+- `connect()` resolves to the suite and the bridge key fingerprint, and always rejects when the
+  connection fails; the `strict` option is gone
+- Failures are `PQCSessionError` objects with a stable `code`, and end the session
+- The `keyrotate` event is gone: rotation is handled inside the worker
+- Data that arrived just before the bridge closed the connection is delivered before `close`

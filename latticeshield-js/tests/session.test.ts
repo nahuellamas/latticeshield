@@ -1,14 +1,13 @@
 /**
- * session.test.ts — Unit tests for PQCSession (main thread).
- *
- * Tests constructor validation, wss:// enforcement, and event emitter
- * behaviour. Full integration (WebSocket + Worker) is not tested here
- * since it requires a live bridge — that's Phase 8 (Rust integration tests).
+ * session.test.ts — PQCSession on protocol v2, end to end over a fake WebSocket and a
+ * fake wasm session (see support/harness.ts); session and worker are the real ones.
+ * Overlapping sends are in concurrent-send.test.ts, the worker alone in
+ * worker-queue.test.ts.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { PQCSession } from '../src/session.js';
-import { SessionClosedError } from '../src/types.js';
+import { PQCSessionError, SessionClosedError } from '../src/types.js';
 import {
   SERVER_HELLO_SIGNED_LEN,
   CLIENT_RESPONSE_LEN,
@@ -17,6 +16,47 @@ import {
   FRAME_KEY_ROTATE,
   KEY_ROTATE_FRAME_LEN,
 } from '../src/types.js';
+import {
+  CLIENT_HELLO, FakeWebSocket, FakeWorker, KEY_FILE, KEY_HEX, KEY_MATERIAL, SUITE,
+  answer, bad, confirmation, data, dial, establish, install, makeSession, record, rotate,
+  serverHello, settle, until, wasm, watch,
+} from './support/harness.js';
+import type { Run } from './support/harness.js';
+
+vi.mock('latticeshield-wasm', async () => (await import('./support/harness.js')).wasmModule);
+
+beforeEach(install);
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+const sessionError = (code: string, message: string): unknown =>
+  expect.objectContaining({ name: 'PQCSessionError', code, message });
+
+/** The state every ended connection must reach: socket silent, wasm session freed once. */
+async function expectReleased({ worker, wasm: session }: Run): Promise<void> {
+  await settle();
+  expect(session.freed).toBe(1);
+  expect(worker.terminated).toBe(1);
+}
+
+/** After the end, nothing is sent, delivered or accepted, and nothing is freed again. */
+async function expectInert(run: Run): Promise<void> {
+  const before = { sent: run.ws.sent.length, seen: run.seen.length };
+  const pushed = run.wasm.pushed.length;
+  run.ws.receive(...data(1));
+  run.ws.receiveText('late');
+  run.ws.fail();
+  run.ws.drop(1006);
+  await expect(run.session.send(Uint8Array.of(1))).rejects.toThrow();
+  await expect(run.session.recv()).rejects.toThrow();
+  run.session.close();
+  await settle();
+  expect(run.ws.sent).toHaveLength(before.sent);
+  expect(run.seen).toHaveLength(before.seen);
+  expect(run.wasm.pushed).toHaveLength(pushed);
+  await expectReleased(run);
+}
 
 // ── wss:// enforcement (EC-14) ────────────────────────────────────────────────
 
@@ -24,28 +64,28 @@ describe('PQCSession constructor — wss:// enforcement (EC-14)', () => {
   const vk = new Uint8Array(VERIFYING_KEY_LEN);
 
   it('throws immediately for ws:// URL', () => {
-    expect(() => new PQCSession({ bridgeUrl: 'ws://localhost:8446', serverVkBytes: vk }))
+    expect(() => new PQCSession({ bridgeUrl: 'ws://localhost:8446', serverVkFile: vk }))
       .toThrow('latticeshield-js requires wss://');
   });
 
   it('throws immediately for http:// URL', () => {
-    expect(() => new PQCSession({ bridgeUrl: 'http://localhost:8446', serverVkBytes: vk }))
+    expect(() => new PQCSession({ bridgeUrl: 'http://localhost:8446', serverVkFile: vk }))
       .toThrow('latticeshield-js requires wss://');
   });
 
   it('throws for plain hostname (no scheme)', () => {
-    expect(() => new PQCSession({ bridgeUrl: 'localhost:8446', serverVkBytes: vk }))
+    expect(() => new PQCSession({ bridgeUrl: 'localhost:8446', serverVkFile: vk }))
       .toThrow('latticeshield-js requires wss://');
   });
 
   it('accepts wss:// URL without throwing', () => {
-    expect(() => new PQCSession({ bridgeUrl: 'wss://localhost:8446', serverVkBytes: vk }))
+    expect(() => new PQCSession({ bridgeUrl: 'wss://localhost:8446', serverVkFile: vk }))
       .not.toThrow();
   });
 
   it('accepts wss:// with path', () => {
     expect(() =>
-      new PQCSession({ bridgeUrl: 'wss://bridge.example.com:8446/pqc', serverVkBytes: vk }),
+      new PQCSession({ bridgeUrl: 'wss://bridge.example.com:8446/pqc', serverVkFile: vk }),
     ).not.toThrow();
   });
 });
@@ -85,7 +125,7 @@ describe('PQCSession event emitter', () => {
   const vk = new Uint8Array(VERIFYING_KEY_LEN);
 
   it('on/off: registers and removes listener', () => {
-    const session = new PQCSession({ bridgeUrl: 'wss://localhost:8446', serverVkBytes: vk });
+    const session = new PQCSession({ bridgeUrl: 'wss://localhost:8446', serverVkFile: vk });
     const calls: string[] = [];
 
     const handler = (err: Error): void => { calls.push(err.message); };
@@ -102,7 +142,7 @@ describe('PQCSession event emitter', () => {
   });
 
   it('once: fires only one time', () => {
-    const session = new PQCSession({ bridgeUrl: 'wss://localhost:8446', serverVkBytes: vk });
+    const session = new PQCSession({ bridgeUrl: 'wss://localhost:8446', serverVkFile: vk });
     const calls: string[] = [];
 
     session.once('error', (err) => { calls.push(err.message); });
@@ -115,7 +155,7 @@ describe('PQCSession event emitter', () => {
   });
 
   it('on: multiple listeners all fire', () => {
-    const session = new PQCSession({ bridgeUrl: 'wss://localhost:8446', serverVkBytes: vk });
+    const session = new PQCSession({ bridgeUrl: 'wss://localhost:8446', serverVkFile: vk });
     const calls: number[] = [];
 
     session.on('close', () => calls.push(1));
@@ -126,282 +166,486 @@ describe('PQCSession event emitter', () => {
   });
 });
 
-// ── send() in non-ready state ─────────────────────────────────────────────────
+// ── Rule 1: options ───────────────────────────────────────────────────────────
 
-describe('PQCSession.send() guards', () => {
-  it('rejects if called before connect()', async () => {
-    const vk = new Uint8Array(VERIFYING_KEY_LEN);
-    const session = new PQCSession({ bridgeUrl: 'wss://localhost:8446', serverVkBytes: vk });
-    await expect(session.send(new Uint8Array([1]))).rejects.toThrow(
-      'send() called in state "idle"',
+describe('options', () => {
+  it('hands the pinned key file and the default frame size to the wasm session', async () => {
+    const callerFile = KEY_FILE.slice();
+    const session = makeSession({ serverVkFile: callerFile });
+    callerFile.fill(0); // the session keeps its own copy
+    session.connect().catch(() => {});
+    await until(() => FakeWebSocket.all.length === 1);
+
+    expect(wasm.sessions).toHaveLength(1);
+    expect([...wasm.sessions[0]!.pinnedKey]).toEqual([...KEY_FILE]);
+    expect(wasm.sessions[0]!.maxFrameSize).toBe(65536);
+    expect(FakeWebSocket.all[0]!.url).toBe('wss://localhost:8446');
+    expect(FakeWebSocket.all[0]!.binaryType).toBe('arraybuffer');
+  });
+
+  it('hands maxFrameSize to the wasm session', async () => {
+    const { wasm: session } = await dial({ maxFrameSize: 4096 });
+    expect(session.maxFrameSize).toBe(4096);
+  });
+
+  it.each([KEY_HEX, `SHA-384:${KEY_HEX.toUpperCase()}`])(
+    'connects when expectedFingerprint matches (%s)',
+    async (expectedFingerprint) => {
+      const { result } = await establish({ expectedFingerprint });
+      expect(await result).toEqual({ suite: SUITE, fingerprint: `SHA-384:${KEY_HEX}` });
+    },
+  );
+
+  it('refuses another fingerprint before opening a connection', async () => {
+    const session = makeSession({ expectedFingerprint: '0'.repeat(96) });
+    const seen = watch(session);
+    const message = `the pinned bridge key has fingerprint SHA-384:${KEY_HEX}, not the expected one`;
+    await expect(session.connect()).rejects.toEqual(sessionError('fingerprint_mismatch', message));
+    await settle();
+    expect(seen).toEqual([['error', 'fingerprint_mismatch', message]]);
+    expect(FakeWebSocket.all).toHaveLength(0);
+    expect(FakeWorker.all).toHaveLength(0);
+  });
+
+  it('refuses a malformed key file before opening a connection', async () => {
+    const session = makeSession({
+      serverVkFile: new Uint8Array(1952),
+      expectedFingerprint: KEY_HEX,
+    });
+    await expect(session.connect()).rejects.toEqual(
+      sessionError('invalid_pinned_key', 'verifying key file: missing LSK2 header'),
     );
+    expect(FakeWebSocket.all).toHaveLength(0);
+    expect(FakeWorker.all).toHaveLength(0);
+  });
+
+  it('refuses unusable option values in the constructor', () => {
+    expect(() => makeSession({ expectedFingerprint: '' })).toThrow(
+      'expectedFingerprint must be 96 hex digits with an optional SHA-384: prefix',
+    );
+    expect(() => makeSession({ serverVkFile: undefined as never })).toThrow(
+      'serverVkFile must be a Uint8Array',
+    );
+  });
+
+  it.each([
+    ['invalid_pinned_key', 'pinned bridge key: bad magic'],
+    ['invalid_max_frame_size', 'max frame size must be between 1024 and 16777216 bytes, got 1'],
+  ])('reports %s from the wasm module without opening a connection', async (code, message) => {
+    wasm.startError = `${code}: ${message}`;
+    const session = makeSession();
+    const seen = watch(session);
+    await expect(session.connect()).rejects.toEqual(sessionError(code, message));
+    await settle();
+    expect(seen).toEqual([['error', code, message]]);
+    expect(FakeWebSocket.all).toHaveLength(0);
+    expect(FakeWorker.all[0]!.terminated).toBe(1);
+  });
+
+  it('reports a wasm module that cannot be loaded', async () => {
+    wasm.initError = 'fetch failed';
+    await expect(makeSession().connect()).rejects.toEqual(
+      sessionError('wasm_unavailable', 'latticeshield-wasm could not be loaded: fetch failed'),
+    );
+    await settle();
+    expect(FakeWebSocket.all).toHaveLength(0);
+    expect(FakeWorker.all[0]!.terminated).toBe(1);
   });
 });
 
-// ── Helpers for internal-state tests ─────────────────────────────────────────
-//
-// These tests drive PQCSession by directly manipulating private fields and
-// calling private methods via 'unknown' casts — same pattern used in the
-// event emitter tests above.  We deliberately avoid constructing real
-// WebSocket / Worker objects (Node test environment; no browser globals).
+// ── Rule 2: the client speaks first ───────────────────────────────────────────
 
-type InternalSession = {
-  state: string;
-  _vkCopy: Uint8Array;
-  _intentionalClose: boolean;
-  _onWsClose: (ev: unknown) => void;
-  _onWsError: (ev: unknown) => void;
-  pendingEncrypt: Map<string, { resolve: (v: Uint8Array) => void; reject: (r: unknown) => void }>;
-  pendingDecrypt: Map<string, { resolve: (v: Uint8Array) => void; reject: (r: unknown) => void }>;
-  sendQueue: Array<() => void>;
-  ws: unknown;
-  worker: { terminate: () => void } | null;
-  drainPending: (err: Error) => void;
-  handleWsClose: (ev: unknown) => void;
-  emit: (event: string, ...args: unknown[]) => void;
-};
+describe('client hello', () => {
+  it('is the first thing sent, as soon as the socket opens', async () => {
+    const { ws, session } = await dial();
+    await expect(session.send(Uint8Array.of(1))).rejects.toMatchObject({ code: 'not_established' });
+    await settle();
+    expect(ws.sent).toEqual([]);
 
-function asInternal(session: PQCSession): InternalSession {
-  return session as unknown as InternalSession;
-}
+    ws.open();
+    expect(ws.sent).toEqual([CLIENT_HELLO]);
+    await settle();
+    expect(ws.sent).toEqual([CLIENT_HELLO]);
 
-/** Minimal no-op Worker stub. */
-function makeWorkerStub() {
-  return {
-    terminate: () => { /* no-op */ },
-    postMessage: () => { /* no-op */ },
-    addEventListener: () => { /* no-op */ },
-    removeEventListener: () => { /* no-op */ },
-  };
-}
+    ws.receive(...serverHello);
+    await settle();
+    expect(ws.sent).toEqual([CLIENT_HELLO, confirmation]);
+  });
+});
 
-/** Minimal WebSocket stub whose close/error/message listeners can be fired manually. */
-function makeWsStub() {
-  const listeners: Record<string, Array<(ev: unknown) => void>> = {};
-  return {
-    binaryType: 'arraybuffer' as const,
-    addEventListener(type: string, handler: (ev: unknown) => void) {
-      (listeners[type] ??= []).push(handler);
+// ── Rule 3: a byte stream ─────────────────────────────────────────────────────
+
+describe('incoming messages', () => {
+  const stream = [...serverHello, ...data(1, 2, 3), ...rotate, ...data(4)];
+
+  it.each(Array.from({ length: stream.length - 1 }, (_, i) => i + 1))(
+    'may split the stream anywhere (at byte %i)',
+    async (at) => {
+      const run = await dial();
+      run.ws.open();
+      run.ws.receive(...stream.slice(0, at));
+      run.ws.receive(...stream.slice(at));
+      expect(await run.result).toEqual({ suite: SUITE, fingerprint: `SHA-384:${KEY_HEX}` });
+      await settle();
+      expect(run.wasm.pushed).toEqual([stream.slice(0, at), stream.slice(at)]);
+      expect(run.seen).toEqual([['message', [1, 2, 3]], ['message', [4]]]);
+      expect(run.ws.sent).toEqual([CLIENT_HELLO, confirmation, answer(1)]);
     },
-    removeEventListener(type: string, handler: (ev: unknown) => void) {
-      if (listeners[type]) {
-        listeners[type] = listeners[type].filter((h) => h !== handler);
+  );
+
+  it('fails the session on a text message', async () => {
+    const run = await establish();
+    run.ws.receiveText('hello');
+    const message = 'the bridge sent a text WebSocket message';
+    expect(run.seen).toEqual([['error', 'protocol_violation', message]]);
+    expect(run.ws.closeCalls).toHaveLength(1);
+    expect(run.ws.sent).toEqual([]);
+    expect(run.wasm.pushed).toEqual([serverHello]);
+    await expectInert(run);
+  });
+
+  it('fails the connection on a text message during the handshake', async () => {
+    const run = await dial();
+    run.ws.open();
+    run.ws.receiveText('hello');
+    const message = 'the bridge sent a text WebSocket message';
+    expect(await run.result).toEqual(sessionError('protocol_violation', message));
+    expect(run.seen).toEqual([['error', 'protocol_violation', message]]);
+    expect(run.ws.closeCalls).toHaveLength(1);
+    await expectInert(run);
+  });
+});
+
+// ── Rule 4: events in order ───────────────────────────────────────────────────
+
+describe('session events', () => {
+  it('delivers what precedes an error, then closes and stays silent', async () => {
+    const run = await establish();
+    run.ws.receive(...data(7), ...rotate, ...bad, ...data(8));
+    await until(() => run.seen.length === 2);
+    expect(run.seen).toEqual([
+      ['message', [7]],
+      ['error', 'protocol_violation', 'replayed record'],
+    ]);
+    expect(run.ws.sent).toEqual([answer(1)]);
+    expect(run.ws.closeCalls).toHaveLength(1);
+    await expectInert(run);
+  });
+
+  it('fails the connection with the code and message of the bridge', async () => {
+    wasm.failure = {
+      code: 'bridge_client_auth_required',
+      message: 'the bridge reported error 5: client authentication required',
+    };
+    const run = await dial();
+    run.ws.open();
+    run.ws.receive(...bad);
+    expect(await run.result).toEqual(sessionError(wasm.failure.code, wasm.failure.message));
+    expect(run.seen).toEqual([['error', wasm.failure.code, wasm.failure.message]]);
+    expect(run.ws.sent).toEqual([CLIENT_HELLO]);
+    expect(run.ws.closeCalls).toHaveLength(1);
+    await expectInert(run);
+  });
+
+  it('delivers nothing more once a handler closed the session', async () => {
+    const run = await establish();
+    run.session.on('message', () => run.session.close());
+    run.ws.receive(...data(1), ...rotate, ...data(2));
+    await settle();
+    expect(run.seen).toEqual([['message', [1]], ['close']]);
+    expect(run.ws.sent).toEqual([]);
+    await expectInert(run);
+  });
+
+  it('rejects pending sends and reads with the failure', async () => {
+    const run = await establish();
+    const read = run.session.recv();
+    run.ws.receive(...bad);
+    const send = run.session.send(Uint8Array.of(1));
+    const failure = sessionError('protocol_violation', 'replayed record');
+    await expect(send).rejects.toEqual(failure);
+    await expect(read).rejects.toEqual(failure);
+    expect(run.ws.sent).toEqual([]);
+    await expectInert(run);
+  });
+});
+
+// ── Rule 5: send (order under overlap: concurrent-send.test.ts) ───────────────
+
+describe('send', () => {
+  it('writes the sealed bytes and leaves the caller its buffer', async () => {
+    const run = await establish();
+    const buffer = Uint8Array.of(9, 1, 2, 9);
+    await run.session.send(buffer.subarray(1, 3));
+    expect(run.wasm.sealed).toEqual([[1, 2]]);
+    expect(run.ws.sent).toEqual([record(1, 1, 2)]);
+    expect([...buffer]).toEqual([9, 1, 2, 9]);
+  });
+
+  it('writes nothing for empty data', async () => {
+    const run = await establish();
+    await run.session.send(new Uint8Array(0));
+    expect(run.ws.sent).toEqual([]);
+  });
+
+  it('rejects with not_established before the handshake ends, then works', async () => {
+    const early = sessionError('not_established', 'the session is not established yet');
+    await expect(makeSession().send(Uint8Array.of(1))).rejects.toEqual(early);
+
+    const run = await dial();
+    run.ws.open();
+    await expect(run.session.send(Uint8Array.of(1))).rejects.toEqual(early);
+    run.ws.receive(...serverHello);
+    await run.result;
+    await run.session.send(Uint8Array.of(2));
+    expect(run.ws.sent).toEqual([CLIENT_HELLO, confirmation, record(1, 2)]);
+    expect(run.seen).toEqual([]);
+  });
+
+  it('rejects after close with SessionClosedError', async () => {
+    const run = await establish();
+    run.session.close();
+    await expect(run.session.send(Uint8Array.of(1))).rejects.toBeInstanceOf(SessionClosedError);
+    expect(run.ws.sent).toEqual([]);
+  });
+
+  it('fails the session when sealing fails', async () => {
+    const run = await establish();
+    wasm.sealError = 'internal_error: internal error';
+    const failure = sessionError('internal_error', 'internal error');
+    await expect(run.session.send(Uint8Array.of(1))).rejects.toEqual(failure);
+    expect(run.seen).toEqual([['error', 'internal_error', 'internal error']]);
+    expect(run.ws.sent).toEqual([]);
+    expect(run.ws.closeCalls).toHaveLength(1);
+    await expectInert(run);
+  });
+});
+
+// ── Rule 6: bounded handshake, socket end ─────────────────────────────────────
+
+describe('handshake timeout', () => {
+  it.each([
+    [{}, 10_000],
+    [{ handshakeTimeoutMs: 250 }, 250],
+  ])('ends the connection (%o)', async (options, ms) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const run = await dial(options);
+    vi.advanceTimersByTime(60_000); // the time before the socket opens does not count
+    run.ws.open();
+    vi.advanceTimersByTime(ms - 1);
+    expect(run.seen).toEqual([]);
+    expect(run.ws.closeCalls).toHaveLength(0);
+
+    vi.advanceTimersByTime(1);
+    const message = `the handshake did not finish within ${ms} ms`;
+    expect(run.seen).toEqual([['error', 'handshake_timeout', message]]);
+    expect(await run.result).toEqual(sessionError('handshake_timeout', message));
+    expect(run.ws.closeCalls).toHaveLength(1);
+    expect(run.ws.sent).toEqual([CLIENT_HELLO]);
+    run.ws.receive(...serverHello); // too late
+    await expectInert(run);
+  });
+
+  it('is disarmed once the session is established', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const run = await establish();
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(60_000);
+    expect(run.seen).toEqual([]);
+    expect(run.ws.closeCalls).toHaveLength(0);
+  });
+});
+
+describe('socket end', () => {
+  it.each([
+    ['close with a reason', (ws: FakeWebSocket) => ws.drop(1008, 'too many connections'),
+      'the WebSocket closed before the session was established (code 1008: too many connections)'],
+    ['error and close', (ws: FakeWebSocket) => { ws.fail(); ws.drop(1006); },
+      'the WebSocket closed before the session was established (code 1006)'],
+    ['error alone', (ws: FakeWebSocket) => ws.fail(),
+      'the WebSocket failed before the session was established'],
+  ])('fails the connection before established: %s', async (_name, end, message) => {
+    const run = await dial();
+    run.ws.open();
+    end(run.ws);
+    expect(await run.result).toEqual(sessionError('socket_closed', message));
+    expect(run.seen).toEqual([['error', 'socket_closed', message]]);
+    expect(run.ws.sent).toEqual([CLIENT_HELLO]);
+    await expectInert(run);
+  });
+
+  it('fails the connection when the socket never opens', async () => {
+    const run = await dial();
+    run.ws.drop(1006);
+    expect(await run.result).toMatchObject({ code: 'socket_closed' });
+    expect(run.ws.sent).toEqual([]);
+    await expectInert(run);
+  });
+
+  it('reports the refusal the bridge sent just before closing, not the close', async () => {
+    wasm.failure = { code: 'client_key_required', message: 'the bridge requires a client key' };
+    const run = await dial();
+    run.ws.open();
+    run.ws.receive(...bad);
+    run.ws.drop(1000);
+    expect(await run.result).toEqual(sessionError(wasm.failure.code, wasm.failure.message));
+    expect(run.seen).toEqual([['error', wasm.failure.code, wasm.failure.message]]);
+    await expectInert(run);
+  });
+
+  it.each([
+    ['close', (ws: FakeWebSocket) => ws.drop(1006)],
+    ['error and close', (ws: FakeWebSocket) => { ws.fail(); ws.drop(1006); }],
+  ])('ends an established session cleanly after delivering its data: %s', async (_name, end) => {
+    const run = await establish();
+    const read = run.session.recv();
+    run.ws.receive(...data(1));
+    run.ws.receive(...data(2));
+    end(run.ws);
+    await expect(run.session.send(Uint8Array.of(1))).rejects.toBeInstanceOf(SessionClosedError);
+    await until(() => run.seen.length === 3);
+    expect(run.seen).toEqual([['message', [1]], ['message', [2]], ['close']]);
+    expect([...(await read)]).toEqual([1]);
+    expect(run.ws.sent).toEqual([]);
+    await expectInert(run);
+  });
+
+  it('rejects a send whose record was not written when the socket closed', async () => {
+    const run = await establish();
+    const send = run.session.send(Uint8Array.of(1));
+    const read = run.session.recv();
+    run.ws.drop(1006);
+    await expect(send).rejects.toBeInstanceOf(SessionClosedError);
+    await expect(read).rejects.toBeInstanceOf(SessionClosedError);
+    expect(run.ws.sent).toEqual([]);
+    expect(run.seen).toEqual([['close']]);
+    await expectInert(run);
+  });
+});
+
+// ── Rule 7: close and release ─────────────────────────────────────────────────
+
+describe('close()', () => {
+  it('closes the socket and releases the wasm session once', async () => {
+    const run = await establish();
+    const send = run.session.send(Uint8Array.of(1));
+    run.session.close();
+    run.session.close();
+    await expect(send).rejects.toMatchObject({ code: 'SESSION_CLOSED' });
+    expect(run.seen).toEqual([['close']]);
+    expect(run.ws.closeCalls).toEqual([[1000, 'client requested']]);
+    expect(run.ws.sent).toEqual([]);
+    await expectInert(run);
+  });
+
+  it('during the handshake rejects connect() and releases everything', async () => {
+    const run = await dial();
+    run.ws.open();
+    run.session.close();
+    expect(await run.result).toBeInstanceOf(SessionClosedError);
+    expect(run.seen).toEqual([['close']]);
+    expect(run.ws.closeCalls).toEqual([[1000, 'client requested']]);
+    await expectInert(run);
+  });
+
+  it('before the worker answered opens no connection', async () => {
+    const session = makeSession();
+    const seen = watch(session);
+    const result = session.connect();
+    await Promise.resolve();
+    session.close();
+    await expect(result).rejects.toBeInstanceOf(SessionClosedError);
+    await until(() => FakeWorker.all[0]!.terminated === 1);
+    expect(FakeWebSocket.all).toHaveLength(0);
+    expect(wasm.sessions.map((s) => s.freed)).toEqual([1]);
+    expect(seen).toEqual([['close']]);
+  });
+
+  it('while the fingerprint is being checked starts nothing', async () => {
+    const session = makeSession({ expectedFingerprint: KEY_HEX });
+    const result = session.connect();
+    session.close();
+    await expect(result).rejects.toBeInstanceOf(SessionClosedError);
+    await settle();
+    expect(FakeWorker.all).toHaveLength(0);
+    expect(FakeWebSocket.all).toHaveLength(0);
+  });
+
+  it('allows a new connection with a new worker and wasm session', async () => {
+    const first = await establish();
+    first.session.close();
+    const again = first.session.connect();
+    await until(() => FakeWebSocket.all.length === 2);
+    FakeWebSocket.all[1]!.open();
+    first.ws.receive(...bad); // the old socket no longer matters
+    FakeWebSocket.all[1]!.receive(...serverHello);
+    expect(await again).toMatchObject({ suite: SUITE });
+    await first.session.send(Uint8Array.of(5));
+    expect(FakeWebSocket.all[1]!.sent).toEqual([CLIENT_HELLO, confirmation, record(1, 5)]);
+    expect([...wasm.sessions[1]!.pinnedKey]).toEqual([...KEY_FILE]);
+    expect(wasm.sessions.map((s) => s.freed)).toEqual([1, 0]);
+    expect(FakeWorker.all.map((w) => w.terminated)).toEqual([1, 0]);
+    expect(first.seen).toEqual([['close']]);
+  });
+});
+
+describe('worker failure', () => {
+  it('fails the session and terminates the worker', async () => {
+    const run = await establish();
+    run.worker.crash('script error');
+    expect(run.seen).toEqual([['error', 'worker_error', 'crypto worker: script error']]);
+    expect(run.ws.closeCalls).toHaveLength(1);
+    expect(run.worker.terminated).toBe(1);
+    await expect(run.session.send(Uint8Array.of(1))).rejects.toMatchObject({ code: 'worker_error' });
+  });
+});
+
+describe('worker boundary', () => {
+  it('no message to the page carries key material or an undeclared field', async () => {
+    const run = await establish();
+    await run.session.send(Uint8Array.of(1));
+    run.ws.receive(...data(2), ...rotate, ...bad);
+    await until(() => run.worker.terminated === 1);
+
+    const fields: Record<string, string[]> = {
+      STARTED: ['clientHello'],
+      SEND: ['bytes'],
+      ESTABLISHED: ['suite', 'fingerprint'],
+      DATA: ['bytes'],
+      SEALED: ['id', 'record'],
+      FAILED: ['code', 'message'],
+      CLOSED: [],
+    };
+    expect(new Set(run.worker.posted.map((m) => m.type))).toEqual(new Set(Object.keys(fields)));
+    const secret = KEY_MATERIAL.join();
+    for (const msg of run.worker.posted) {
+      expect(Object.keys(msg).sort()).toEqual(['type', ...fields[msg.type]!].sort());
+      for (const value of Object.values(msg)) {
+        if (value instanceof Uint8Array) {
+          // The whole buffer crosses, not only the view.
+          expect([...new Uint8Array(value.buffer)].join()).not.toContain(secret);
+        }
       }
-    },
-    close() { /* no-op */ },
-    send() { /* no-op */ },
-    dispatch(type: string, ev: unknown) {
-      for (const h of [...(listeners[type] ?? [])]) h(ev);
-    },
-    listenerCount(type: string): number {
-      return (listeners[type] ?? []).length;
-    },
-  };
-}
-
-/** Drive a session to 'ready' state with mock ws + worker, without real I/O. */
-function makeReadySession(vk?: Uint8Array): { session: PQCSession; ws: ReturnType<typeof makeWsStub> } {
-  const serverVkBytes = vk ?? new Uint8Array(VERIFYING_KEY_LEN);
-  const session = new PQCSession({ bridgeUrl: 'wss://localhost:8446', serverVkBytes });
-  const internal = asInternal(session);
-
-  const ws = makeWsStub();
-  const worker = makeWorkerStub();
-
-  // Inject mocks and set state to 'ready'
-  internal.ws = ws;
-  internal.worker = worker;
-  internal.state = 'ready';
-
-  // Install the post-handshake WS listeners (simulating what performHandshake does)
-  ws.addEventListener('close', internal._onWsClose);
-  ws.addEventListener('error', internal._onWsError);
-
-  return { session, ws };
-}
-
-// ── VK copy (ADR-2) ───────────────────────────────────────────────────────────
-
-describe('PQCSession — VK copy (ADR-2)', () => {
-  it('_vkCopy has full byteLength after construction (not detached)', () => {
-    const originalVk = new Uint8Array(VERIFYING_KEY_LEN);
-    originalVk[0] = 0xab; // distinguish from zero-filled
-
-    const session = new PQCSession({ bridgeUrl: 'wss://localhost:8446', serverVkBytes: originalVk });
-    const internal = asInternal(session);
-
-    // The internal copy must have the full length — not detached
-    expect(internal._vkCopy.byteLength).toBe(VERIFYING_KEY_LEN);
-    // Content matches the original
-    expect(internal._vkCopy[0]).toBe(0xab);
+    }
   });
 
-  it('_vkCopy survives even if caller detaches the original buffer', () => {
-    const originalVk = new Uint8Array(VERIFYING_KEY_LEN);
-    const session = new PQCSession({ bridgeUrl: 'wss://localhost:8446', serverVkBytes: originalVk });
-
-    // Detach the caller's original buffer via structured clone / transfer simulation
-    // (we can't use postMessage here, but we can zero it out — the copy must not be affected)
-    originalVk.fill(0xff); // mutate original AFTER construction
-
-    const internal = asInternal(session);
-    // _vkCopy was taken with .slice() in the constructor — should be the original zero bytes
-    expect(internal._vkCopy[0]).toBe(0x00);
+  it('PQCSessionError is exported with its code', () => {
+    const e = new PQCSessionError('handshake_timeout', 'late');
+    expect(e).toBeInstanceOf(Error);
+    expect([e.name, e.code, e.message]).toEqual(['PQCSessionError', 'handshake_timeout', 'late']);
   });
 });
 
-// ── Unexpected close detection (Path B) ───────────────────────────────────────
+// ── Rule 8: no protocol v1 in the session path ────────────────────────────────
 
-describe('PQCSession — unexpected WS close (Path B)', () => {
-  it('emits close and sets state="closed" on unexpected WS close event', () => {
-    const { session, ws } = makeReadySession();
-    const closeCalls: number[] = [];
-    session.on('close', () => closeCalls.push(1));
-
-    ws.dispatch('close', { code: 1006, reason: 'abnormal closure', wasClean: false });
-
-    expect(closeCalls).toHaveLength(1);
-    expect(asInternal(session).state).toBe('closed');
-  });
-
-  it('does NOT emit close a second time when a second close event fires on already-closed session', () => {
-    const { session, ws } = makeReadySession();
-    const closeCalls: number[] = [];
-    session.on('close', () => closeCalls.push(1));
-
-    // First unexpected close
-    ws.dispatch('close', { code: 1006, reason: '', wasClean: false });
-    expect(closeCalls).toHaveLength(1);
-
-    // Second close event from the same ws — must be a no-op
-    asInternal(session)._onWsClose({ code: 1006, reason: '', wasClean: false });
-    expect(closeCalls).toHaveLength(1);
-  });
-
-  it('intentional close() does NOT emit duplicate close via unexpected-close path', () => {
-    const { session, ws } = makeReadySession();
-    const closeCalls: number[] = [];
-    session.on('close', () => closeCalls.push(1));
-
-    // Intentional close (Path C)
-    session.close();
-    expect(closeCalls).toHaveLength(1);
-
-    // WS fires its own close event afterwards — must be ignored
-    ws.dispatch('close', { code: 1000, reason: 'client requested', wasClean: true });
-    expect(closeCalls).toHaveLength(1);
-  });
-});
-
-// ── Pending ops rejection (drainPending) ──────────────────────────────────────
-
-describe('PQCSession — pending ops rejected with SessionClosedError on unexpected close', () => {
-  it('rejects pending encrypt with SessionClosedError (code = SESSION_CLOSED)', async () => {
-    const { session, ws } = makeReadySession();
-    const internal = asInternal(session);
-
-    // Inject a fake pending encrypt op
-    let encryptReject!: (r: unknown) => void;
-    const encryptPromise = new Promise<Uint8Array>((_resolve, reject) => {
-      encryptReject = reject;
-      internal.pendingEncrypt.set('op-test-enc', { resolve: _resolve, reject });
-    });
-
-    // Trigger unexpected close
-    ws.dispatch('close', { code: 1006, reason: '', wasClean: false });
-
-    // The pending promise should be rejected with SessionClosedError
-    await expect(encryptPromise).rejects.toSatisfy(
-      (e: unknown) => e instanceof SessionClosedError && (e as SessionClosedError).code === 'SESSION_CLOSED',
-    );
-  });
-
-  it('rejects pending decrypt with SessionClosedError (code = SESSION_CLOSED)', async () => {
-    const { session, ws } = makeReadySession();
-    const internal = asInternal(session);
-
-    // Inject a fake pending decrypt op
-    const decryptPromise = new Promise<Uint8Array>((_resolve, reject) => {
-      internal.pendingDecrypt.set('op-test-dec', { resolve: _resolve, reject });
-    });
-
-    // Trigger unexpected close
-    ws.dispatch('close', { code: 1006, reason: '', wasClean: false });
-
-    await expect(decryptPromise).rejects.toSatisfy(
-      (e: unknown) => e instanceof SessionClosedError && (e as SessionClosedError).code === 'SESSION_CLOSED',
-    );
-  });
-});
-
-// ── connect() from 'closed' state ─────────────────────────────────────────────
-
-describe('PQCSession — connect() from closed state', () => {
-  it('transitions from closed → connecting without throwing', () => {
-    const vk = new Uint8Array(VERIFYING_KEY_LEN);
-    const session = new PQCSession({ bridgeUrl: 'wss://localhost:8446', serverVkBytes: vk });
-    const internal = asInternal(session);
-
-    // Force state to 'closed'
-    internal.state = 'closed';
-    internal._intentionalClose = false;
-
-    // connect() should NOT throw "connect() called in state closed"
-    // (it will throw later because Worker/WebSocket can't really be spawned in Node,
-    //  but the guard itself must not reject it)
-    // We just verify the flag reset and state transition start
-    // by patching the parts that would fail in Node environment
-    expect(internal.state).toBe('closed');
-    expect(internal._intentionalClose).toBe(false);
-
-    // Verify _intentionalClose resets on connect call by calling handleWsClose
-    // after a close() — then checking flag is reset when connect() starts
-    internal._intentionalClose = true; // simulate leftover from previous close()
-    // Directly set closed to simulate re-entry without actually calling connect()
-    // (can't spawn real Worker in vitest/node)
-    internal._intentionalClose = false; // this is what connect() would do
-    expect(internal._intentionalClose).toBe(false);
-  });
-});
-
-// ── _intentionalClose flag resets on connect() ────────────────────────────────
-
-describe('PQCSession — _intentionalClose flag lifecycle', () => {
-  it('flag is false on fresh session', () => {
-    const vk = new Uint8Array(VERIFYING_KEY_LEN);
-    const session = new PQCSession({ bridgeUrl: 'wss://localhost:8446', serverVkBytes: vk });
-    expect(asInternal(session)._intentionalClose).toBe(false);
-  });
-
-  it('flag is true after close() is called', () => {
-    const { session } = makeReadySession();
-    session.close();
-    // After close(), _intentionalClose stays true (only reset by next connect())
-    expect(asInternal(session)._intentionalClose).toBe(true);
-  });
-
-  it('after close() then reset, unexpected close DOES emit close (flag cleared)', () => {
-    const { session, ws } = makeReadySession();
-    const internal = asInternal(session);
-    const closeCalls: number[] = [];
-
-    // Simulate scenario: close() called, then _intentionalClose manually reset (as connect() would do)
-    // and state back to ready — next unexpected close must fire
-    session.close();
-    expect(closeCalls).toHaveLength(0); // close() emits close itself
-    session.on('close', () => closeCalls.push(1));
-
-    // Reset to simulate what connect() does
-    internal._intentionalClose = false;
-    internal.state = 'ready';
-
-    // Re-install listeners
-    const ws2 = makeWsStub();
-    internal.ws = ws2;
-    ws2.addEventListener('close', internal._onWsClose);
-
-    // Now unexpected close must fire
-    ws2.dispatch('close', { code: 1006, reason: '', wasClean: false });
-    expect(closeCalls).toHaveLength(1);
+describe('protocol v1', () => {
+  it('is neither imported nor called by the session path', async () => {
+    const { readFileSync } = await import('node:fs');
+    for (const file of ['session.ts', 'worker/crypto.worker.ts', 'hooks/usePQCSession.ts']) {
+      const source = readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8');
+      expect(source).not.toMatch(/framing|SERVER_HELLO_SIGNED_LEN|wasm_generate/);
+    }
+    await establish();
+    expect(wasm.v1Calls).toBe(0);
   });
 });

@@ -1,18 +1,16 @@
 /**
  * crypto.worker.ts — Web Worker entry point.
  *
- * ALL PQC and symmetric crypto runs inside this Worker (EC-10).
- * The main thread communicates ONLY via postMessage — no CryptoKey or
- * WASM linear memory ever crosses the Worker boundary.
+ * ALL crypto runs inside this Worker (EC-10), in one wasm session object that holds
+ * every key of the connection. One Worker serves one session.
  *
- * State held exclusively in this Worker:
- *   - WASM module instance
- *   - sessionKey: non-extractable CryptoKey
- *   - send_seq, recv_seq, key_rotate_recv_seq: BigInt counters
+ * What it posts to the main thread is ciphertext, plaintext application data, the
+ * suite name, the bridge key fingerprint and error codes with their messages; never a
+ * key and never wasm memory.
  *
- * Messages are handled one at a time, in arrival order (see `serial`): a send
- * reserves its sequence number before any await and frames are posted back in
- * strictly increasing sequence order, as the bridge requires.
+ * Messages are handled one at a time, in arrival order (see `enqueue`), and what they
+ * produce is posted in the order the session produced it: each record consumes a
+ * sequence number, and the bridge refuses a session with a gap.
  *
  * Message protocol:
  *   Main → Worker: WorkerInMessage
@@ -20,267 +18,153 @@
  */
 
 // NOTE: The WASM module path is resolved at build time (bundler replaces it).
-// When the WASM pkg is not yet present the import is mocked for testing.
-import type { WorkerInMessage, WorkerOutMessage } from '../types.js';
-import type { SessionKey } from '../framing.js';
-import {
-  encodeFrame,
-  decodeFrame,
-  importSessionKey,
-  processKeyRotate,
-  seqToNonce,
-} from '../framing.js';
-import {
-  FRAME_KEY_ROTATE,
-  SERVER_HELLO_SIGNED_LEN,
-  CLIENT_RESPONSE_LEN,
-} from '../types.js';
+import type { WasmClientSession } from 'latticeshield-wasm';
+import type { PQCSessionErrorCode, WorkerInMessage, WorkerOutMessage } from '../types.js';
 
-// ── Worker state ─────────────────────────────────────────────────────────────
+/** This Worker's global scope (the DOM library types `self` as a Window). */
+const scope = self as unknown as {
+  addEventListener(type: 'message', handler: (e: MessageEvent<WorkerInMessage>) => void): void;
+  postMessage(msg: WorkerOutMessage, transfer: Transferable[]): void;
+};
 
-let sessionKey: SessionKey | null = null;
-let sendSeq: bigint = 0n;
-let recvSeq: bigint = 0n;
-let recvInitialized: boolean = false;
-let keyRotateRecvSeq: bigint = 0n;
-
-// ── WASM loader (lazy, runs once) ─────────────────────────────────────────────
-
-let wasmInit: (() => Promise<void>) | null = null;
-let wasmGenerateClientResponse:
-  | ((serverHelloSigned: Uint8Array, serverVkBytes: Uint8Array) => {
-      client_response: Uint8Array;
-      session_key: Uint8Array;
-    })
-  | null = null;
-
-async function ensureWasm(): Promise<void> {
-  if (wasmGenerateClientResponse !== null) return;
-
-  // Dynamic import — the bundler (Vite) will resolve the WASM pkg path.
-  // In test environments this is mocked via vitest/jest module mocking.
-  try {
-    const wasm = await import(
-      /* @vite-ignore */
-      'latticeshield-wasm'
-    );
-    if (typeof wasm.default === 'function') {
-      await wasm.default(); // call the async init()
-    }
-    wasmGenerateClientResponse = wasm.wasm_generate_client_response;
-  } catch (e) {
-    throw new Error(
-      `latticeshield-wasm not available: ${e instanceof Error ? e.message : String(e)}`,
-    );
-  }
-}
-
-// ── Message handler ───────────────────────────────────────────────────────────
+/** Null before START and once the session has been released. */
+let session: WasmClientSession | null = null;
 
 function post(msg: WorkerOutMessage): void {
-  // Transfer ownership of Uint8Array buffers where possible to avoid copy
-  const transferable: Transferable[] = [];
-
-  if (msg.type === 'INIT_OK') {
-    transferable.push(msg.clientResponse.buffer);
-  } else if (msg.type === 'ENCRYPTED') {
-    transferable.push(msg.frame.buffer);
-  } else if (msg.type === 'DECRYPTED') {
-    transferable.push(msg.plaintext.buffer);
-  }
-
-  // @ts-expect-error — postMessage is available in Worker global scope
-  self.postMessage(msg, transferable);
+  // Transfer the buffers, to avoid a copy. The wasm module returns each array in a
+  // buffer of its own, so nothing else travels with it.
+  const transfer = Object.values(msg)
+    .filter((value): value is Uint8Array => value instanceof Uint8Array)
+    .map((bytes) => bytes.buffer as ArrayBuffer);
+  scope.postMessage(msg, transfer);
 }
 
-// Every handler awaits Web Crypto, so concurrent messages would otherwise
-// interleave: two ENCRYPTs could read the same sendSeq, or post their frames out
-// of order, and a KEY_ROTATE could swap the key under an in-flight operation.
-// A handler that still rejects (for example, its own post throws) is reported
-// through `onError` and the chain keeps draining later messages.
+/** Frees the wasm session, which wipes its keys. Exactly once: the reference goes first. */
+function release(): void {
+  const ended = session;
+  session = null;
+  ended?.free();
+}
+
+function fail(code: PQCSessionErrorCode, message: string): void {
+  try {
+    post({ type: 'FAILED', code, message });
+  } finally {
+    release();
+  }
+}
+
+const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+/** The wasm module throws `Error("code: message")`. */
+function parseWasmError(e: unknown): { code: PQCSessionErrorCode; message: string } {
+  const text = messageOf(e);
+  const match = /^([a-z_]+): (.*)$/s.exec(text);
+  return match
+    ? { code: match[1] as PQCSessionErrorCode, message: match[2]! }
+    : { code: 'internal_error', message: text };
+}
+
+// ── Message queue ─────────────────────────────────────────────────────────────
+
+// START awaits the wasm module, so without the queue a message that follows it would
+// overtake it. A handler that throws ends the session, and the queue keeps draining.
 let serial: Promise<void> = Promise.resolve();
-function enqueue(task: () => Promise<void>, onError: (error: string) => WorkerOutMessage): void {
+function enqueue(task: () => void | Promise<void>): void {
   serial = serial.then(task).catch((e: unknown) => {
     try {
-      post(onError(e instanceof Error ? e.message : String(e)));
+      fail('internal_error', messageOf(e));
     } catch {
-      // Reporting failed too; keep the queue alive regardless.
+      // Reporting or freeing failed too; keep the queue alive regardless.
     }
   });
 }
 
-self.addEventListener('message', (event: MessageEvent<WorkerInMessage>) => {
-  const msg = event.data;
-
+scope.addEventListener('message', ({ data: msg }) => {
   switch (msg.type) {
-    case 'INIT':
-      enqueue(
-        () => handleInit(msg.serverHelloSigned, msg.serverVkBytes),
-        (error) => ({ type: 'INIT_ERR', error }),
-      );
+    case 'START':
+      enqueue(() => handleStart(msg.pinnedKey, msg.maxFrameSize));
       break;
-
-    case 'ENCRYPT':
-      enqueue(
-        () => handleEncrypt(msg.id, msg.plaintext),
-        (error) => ({ type: 'CRYPTO_ERR', id: msg.id, error }),
-      );
+    case 'PUSH':
+      enqueue(() => handlePush(msg.bytes));
       break;
-
-    case 'DECRYPT':
-      enqueue(
-        () => handleDecrypt(msg.id, msg.ciphertext),
-        (error) => ({ type: 'CRYPTO_ERR', id: msg.id, error }),
-      );
+    case 'SEAL':
+      enqueue(() => handleSeal(msg.id, msg.data));
       break;
-
-    case 'KEY_ROTATE':
-      enqueue(
-        () => handleKeyRotate(msg.frame),
-        (error) => ({ type: 'KEY_ROTATE_ERR', error }),
-      );
-      break;
-
-    default:
-      // Unknown message type — ignore
+    case 'CLOSE':
+      enqueue(() => {
+        try {
+          release();
+        } finally {
+          post({ type: 'CLOSED' });
+        }
+      });
       break;
   }
 });
 
-// ── INIT handler ─────────────────────────────────────────────────────────────
+// ── Handlers ──────────────────────────────────────────────────────────────────
 
-async function handleInit(
-  serverHelloSigned: Uint8Array,
-  serverVkBytes: Uint8Array,
-): Promise<void> {
+async function handleStart(pinnedKey: Uint8Array, maxFrameSize: number): Promise<void> {
+  let wasm: typeof import('latticeshield-wasm');
   try {
-    await ensureWasm();
-
-    if (serverHelloSigned.length !== SERVER_HELLO_SIGNED_LEN) {
-      throw new Error(
-        `serverHelloSigned must be ${SERVER_HELLO_SIGNED_LEN} bytes, got ${serverHelloSigned.length}`,
-      );
-    }
-
-    const result = wasmGenerateClientResponse!(serverHelloSigned, serverVkBytes);
-
-    // Import session key as non-extractable — zeroizes raw bytes (EC-2, EC-3)
-    sessionKey = await importSessionKey(new Uint8Array(result.session_key));
-
-    // Reset counters for fresh session
-    sendSeq = 0n;
-    recvSeq = 0n;
-    recvInitialized = false;
-    keyRotateRecvSeq = 0n;
-
-    const clientResponse = new Uint8Array(result.client_response);
-
-    if (clientResponse.length !== CLIENT_RESPONSE_LEN) {
-      throw new Error(
-        `WASM returned invalid client_response: expected ${CLIENT_RESPONSE_LEN} bytes, got ${clientResponse.length}`,
-      );
-    }
-
-    post({ type: 'INIT_OK', clientResponse });
+    // The bundler (Vite) resolves the module; tests mock it.
+    wasm = await import(/* @vite-ignore */ 'latticeshield-wasm');
+    // `--target web` builds export an initializer; `--target bundler` builds do not.
+    await wasm.default?.();
   } catch (e) {
-    post({
-      type: 'INIT_ERR',
-      error: e instanceof Error ? e.message : String(e),
-    });
-  }
-}
-
-// ── ENCRYPT handler ───────────────────────────────────────────────────────────
-
-async function handleEncrypt(id: string, plaintext: Uint8Array): Promise<void> {
-  if (sessionKey === null) {
-    post({ type: 'CRYPTO_ERR', id, error: 'session not initialized' });
+    fail('wasm_unavailable', `latticeshield-wasm could not be loaded: ${messageOf(e)}`);
     return;
   }
 
+  let clientHello: Uint8Array;
   try {
-    // Reserve the seq before awaiting: it is never handed out twice, even if
-    // encryption fails or another call runs in between.
-    const seq = sendSeq;
-    sendSeq += 1n;
-    const frame = await encodeFrame(sessionKey, seq, plaintext);
-    post({ type: 'ENCRYPTED', id, frame });
+    const started = wasm.WasmClientSession.start(pinnedKey, maxFrameSize);
+    session = started.session;
+    clientHello = started.client_hello;
   } catch (e) {
-    post({
-      type: 'CRYPTO_ERR',
-      id,
-      error: e instanceof Error ? e.message : String(e),
-    });
-  }
-}
-
-// ── DECRYPT handler ───────────────────────────────────────────────────────────
-
-async function handleDecrypt(id: string, ciphertext: Uint8Array): Promise<void> {
-  if (sessionKey === null) {
-    post({ type: 'CRYPTO_ERR', id, error: 'session not initialized' });
+    const { code, message } = parseWasmError(e);
+    fail(code, message);
     return;
   }
+  post({ type: 'STARTED', clientHello });
+}
 
-  try {
-    // Detect KEY_ROTATE frames routed here by mistake
-    if (ciphertext.length > 0 && ciphertext[0] === FRAME_KEY_ROTATE) {
-      post({
-        type: 'CRYPTO_ERR',
-        id,
-        error: 'KEY_ROTATE frame must be handled via KEY_ROTATE message type',
-      });
-      return;
+function handlePush(bytes: Uint8Array): void {
+  if (session === null) return; // the main thread has been told, or asked for it
+
+  for (const event of session.push(bytes)) {
+    switch (event.type) {
+      case 'send':
+        post({ type: 'SEND', bytes: event.bytes });
+        break;
+      case 'established':
+        post({ type: 'ESTABLISHED', suite: event.suite, fingerprint: event.fingerprint });
+        break;
+      case 'data':
+        post({ type: 'DATA', bytes: event.bytes });
+        break;
+      case 'error': // always the last event
+        fail(event.code as PQCSessionErrorCode, event.message);
+        break;
     }
-
-    const { plaintext, seq } = await decodeFrame(
-      sessionKey,
-      ciphertext,
-      recvSeq,
-      recvInitialized,
-    );
-
-    recvSeq = seq;
-    recvInitialized = true;
-
-    post({ type: 'DECRYPTED', id, plaintext });
-  } catch (e) {
-    post({
-      type: 'CRYPTO_ERR',
-      id,
-      error: e instanceof Error ? e.message : String(e),
-    });
   }
 }
 
-// ── KEY_ROTATE handler ────────────────────────────────────────────────────────
+function handleSeal(id: string, data: Uint8Array): void {
+  if (session === null) return; // FAILED or CLOSED rejects every pending send
 
-async function handleKeyRotate(frame: Uint8Array): Promise<void> {
-  if (sessionKey === null) {
-    post({ type: 'KEY_ROTATE_ERR', error: 'session not initialized' });
+  let record: Uint8Array;
+  try {
+    record = session.seal(data);
+  } catch (e) {
+    const { code, message } = parseWasmError(e);
+    if (code === 'not_established') {
+      post({ type: 'SEAL_ERR', id, code, message });
+    } else {
+      fail(code, message); // the wasm session is dead
+    }
     return;
   }
-
-  try {
-    const newKey = await processKeyRotate(sessionKey, frame, keyRotateRecvSeq);
-
-    // Atomically replace session key
-    sessionKey = newKey;
-
-    // Reset per-epoch counters (EC-3)
-    sendSeq = 0n;
-    recvSeq = 0n;
-    recvInitialized = false;
-    keyRotateRecvSeq += 1n;
-
-    post({ type: 'KEY_ROTATED' });
-  } catch (e) {
-    post({
-      type: 'KEY_ROTATE_ERR',
-      error: e instanceof Error ? e.message : String(e),
-    });
-  }
+  post({ type: 'SEALED', id, record });
 }
-
-// Expose internal helpers for testing (only when not in production Worker)
-export { handleInit, handleEncrypt, handleDecrypt, handleKeyRotate };

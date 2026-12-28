@@ -17,17 +17,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { PQCSession } from '../session.js';
 import type { PQCSessionStatus, PQCSessionOptions } from '../types.js';
 
-export interface UsePQCSessionOptions {
-  /** WebSocket URL — must start with wss:// */
-  bridgeUrl: string;
-  /** Pre-shared ML-DSA-65 verifying key bytes (1952B, EC-1) */
-  serverVkBytes: Uint8Array;
-  /** If true, reject instead of silently failing (EC-4, default: false) */
-  strict?: boolean;
+export interface UsePQCSessionOptions extends PQCSessionOptions {
   /** Automatically connect on mount (default: true) */
   autoConnect?: boolean;
-  /** URL to the Worker bundle (optional — uses default build output) */
-  workerUrl?: string;
   /** Maximum reconnect attempts before giving up (default: 3) */
   maxReconnectAttempts?: number;
 }
@@ -42,14 +34,15 @@ export interface UsePQCSessionResult {
 }
 
 export function usePQCSession(options: UsePQCSessionOptions): UsePQCSessionResult {
+  const { autoConnect = true, maxReconnectAttempts = 3, ...sessionOptions } = options;
   const {
     bridgeUrl,
-    serverVkBytes,
-    strict = false,
-    autoConnect = true,
+    serverVkFile,
+    expectedFingerprint,
+    maxFrameSize,
+    handshakeTimeoutMs,
     workerUrl,
-    maxReconnectAttempts = 3,
-  } = options;
+  } = sessionOptions;
 
   const [status, setStatus] = useState<PQCSessionStatus>('idle');
   const [lastMessage, setLastMessage] = useState<Uint8Array | null>(null);
@@ -79,11 +72,7 @@ export function usePQCSession(options: UsePQCSessionOptions): UsePQCSessionResul
 
     let session: PQCSession;
     try {
-      // Build options object — omit workerUrl if undefined (exactOptionalPropertyTypes)
-      const sessionOpts: PQCSessionOptions = workerUrl !== undefined
-        ? { bridgeUrl, serverVkBytes, strict, workerUrl }
-        : { bridgeUrl, serverVkBytes, strict };
-      session = new PQCSession(sessionOpts);
+      session = new PQCSession(sessionOptions);
     } catch (e) {
       const err = e instanceof Error ? e : new Error(String(e));
       setStatus('error');
@@ -129,7 +118,15 @@ export function usePQCSession(options: UsePQCSessionOptions): UsePQCSessionResul
       setError(error);
       setStatus('error');
     });
-  }, [bridgeUrl, serverVkBytes, strict, workerUrl, maxReconnectAttempts]);
+  }, [
+    bridgeUrl,
+    serverVkFile,
+    expectedFingerprint,
+    maxFrameSize,
+    handshakeTimeoutMs,
+    workerUrl,
+    maxReconnectAttempts,
+  ]);
 
   const disconnect = useCallback((): void => {
     clearReconnectTimer();

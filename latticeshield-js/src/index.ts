@@ -11,12 +11,14 @@ export type { UsePQCSessionOptions, UsePQCSessionResult } from './hooks/usePQCSe
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 export type {
+  PQCConnectionInfo,
+  PQCSessionErrorCode,
   PQCSessionOptions,
   PQCSessionStatus,
   SessionState,
   VerifyingKeyInfo,
 } from './types.js';
-export { SessionClosedError } from './types.js';
+export { PQCSessionError, SessionClosedError } from './types.js';
 
 // ── Wire format constants ─────────────────────────────────────────────────────
 export {
