@@ -235,7 +235,7 @@ impl Default for AdminConfig {
 #[serde(default)]
 pub struct AuthConfig {
     /// Ruta a la clave de verificacion publica del cliente (material publico).
-    /// Requerida cuando require_client_auth = true.
+    /// Requerida cuando require_client_auth = true, aca o en [websocket].
     pub client_vk_path: Option<PathBuf>,
     /// Si true (default), el bridge falla al arrancar si no hay client_vk_path configurado.
     /// Set to false para permitir conexiones sin autenticacion del cliente.
@@ -371,6 +371,9 @@ pub struct WsConfig {
     /// Maximum concurrent WebSocket connections per source IP.
     #[serde(default = "default_ws_max_connections_per_ip")]
     pub max_connections_per_ip: u32,
+    /// Client authentication of this listener only. Unset: follows
+    /// `[auth].require_client_auth`. The accepted key is `[auth].client_vk_path`.
+    pub require_client_auth: Option<bool>,
 }
 
 impl Default for WsConfig {
@@ -383,6 +386,7 @@ impl Default for WsConfig {
             allowed_origins: Vec::new(),
             handshake_timeout_secs: default_ws_handshake_timeout_secs(),
             max_connections_per_ip: default_ws_max_connections_per_ip(),
+            require_client_auth: None,
         }
     }
 }
@@ -439,7 +443,8 @@ pub struct ValidConfig {
     pub quic_key_path: PathBuf,  // only meaningful when quic_enabled = true
     /// true si se configuro [auth].client_vk_path — el bridge exigira autenticacion del cliente.
     pub client_auth_enabled: bool,
-    /// Ruta a la VK del cliente (solo significativa cuando client_auth_enabled = true).
+    /// Ruta a la VK del cliente (solo significativa cuando client_auth_enabled o
+    /// ws_client_auth_enabled = true).
     pub client_vk_path: Option<PathBuf>,
     // ── Admin PQC listener (:8445) ──────────────────────────────────────────────
     pub admin_enabled: bool,
@@ -462,6 +467,9 @@ pub struct ValidConfig {
     pub ws_allowed_origins: Vec<crate::ws::NormalizedOrigin>,
     pub ws_handshake_timeout_secs: u64,
     pub ws_max_connections_per_ip: u32,
+    /// Whether the WebSocket listener requires a client key (`client_vk_path` is set
+    /// then). Independent of `client_auth_enabled`; false when `ws_enabled` is false.
+    pub ws_client_auth_enabled: bool,
     /// Maximum number of active VK-share tokens in the in-memory store.
     /// Controlled by env var `LATTICE_VK_TOKEN_MAX` (default 1000).
     pub vk_share_max_tokens: usize,
@@ -533,6 +541,7 @@ impl std::fmt::Debug for ValidConfig {
             )
             .field("ws_handshake_timeout_secs", &self.ws_handshake_timeout_secs)
             .field("ws_max_connections_per_ip", &self.ws_max_connections_per_ip)
+            .field("ws_client_auth_enabled", &self.ws_client_auth_enabled)
             .field("vk_share_max_tokens", &self.vk_share_max_tokens)
             .finish()
     }
@@ -854,6 +863,26 @@ impl Config {
             }
         }
 
+        // Client authentication of the WebSocket listener: its own switch or, unset,
+        // the rule of [auth]. The switch never changes the other listeners.
+        let ws_client_auth_enabled = self.websocket.enabled
+            && self
+                .websocket
+                .require_client_auth
+                .unwrap_or(client_auth_enabled);
+        if ws_client_auth_enabled && client_vk_path.is_none() {
+            anyhow::bail!(
+                "[websocket] require_client_auth = true but [auth].client_vk_path is not set. \
+                 Configure [auth].client_vk_path or set [websocket].require_client_auth = false to opt out."
+            );
+        }
+        if self.websocket.enabled && self.websocket.require_client_auth == Some(false) {
+            tracing::warn!(
+                "websocket.require_client_auth=false: browser (WebSocket) clients are accepted \
+                 without a client key; the other listeners are not affected"
+            );
+        }
+
         // ── Parse ws_allowed_origins into NormalizedOrigin ───────────────────
         let ws_allowed_origins: Vec<crate::ws::NormalizedOrigin> = self
             .websocket
@@ -940,6 +969,7 @@ impl Config {
             ws_allowed_origins,
             ws_handshake_timeout_secs: self.websocket.handshake_timeout_secs,
             ws_max_connections_per_ip: self.websocket.max_connections_per_ip,
+            ws_client_auth_enabled,
             vk_share_max_tokens,
         })
     }
@@ -1002,6 +1032,7 @@ impl ValidConfig {
             ws_allowed_origins: Vec::new(),
             ws_handshake_timeout_secs: 10,
             ws_max_connections_per_ip: 100,
+            ws_client_auth_enabled: false,
             vk_share_max_tokens: 100,
         }
     }
@@ -1740,6 +1771,7 @@ handshake_timeout_secs = 30
             ws_allowed_origins: Vec::new(),
             ws_handshake_timeout_secs: 10,
             ws_max_connections_per_ip: 100,
+            ws_client_auth_enabled: false,
             vk_share_max_tokens: 1000,
         };
 
@@ -1860,6 +1892,64 @@ max_connections_per_ip = 50
         // enabled=false with colliding addr and no cert → no error
         let f = write_toml("[websocket]\nenabled = false\nlisten_addr = \"0.0.0.0:8443\"\n");
         Config::load(f.path()).unwrap();
+    }
+
+    /// `[websocket].require_client_auth` decides for the WebSocket listener only and
+    /// never changes the rule of the TCP listener; unset, it follows `[auth]`.
+    #[test]
+    fn ws_require_client_auth_is_resolved_per_listener() {
+        const VK: &str = "client_vk_path = \"./keys/client.vk\"\n";
+        // ([auth] requires, WebSocket enabled, switch, expected on WebSocket)
+        for (auth, enabled, switch, expected) in [
+            (true, true, None, true),
+            (true, true, Some(true), true),
+            (true, true, Some(false), false),
+            (false, true, None, false),
+            (false, true, Some(true), true),
+            (false, true, Some(false), false),
+            (true, false, None, false),
+            (false, false, Some(true), false),
+        ] {
+            let switch = switch.map_or(String::new(), |s| format!("require_client_auth = {s}\n"));
+            let toml = format!(
+                "[auth]\nrequire_client_auth = {auth}\n{VK}[websocket]\nenabled = {enabled}\n\
+                 cert_path = \"./keys/ws-cert\"\nkey_path = \"./keys/ws-private\"\n{switch}"
+            );
+            let cfg = Config::load(write_toml(&toml).path()).unwrap();
+            assert_eq!(cfg.client_auth_enabled, auth, "{toml}");
+            assert_eq!(cfg.ws_client_auth_enabled, expected, "{toml}");
+            assert_eq!(cfg.client_vk_path, Some(PathBuf::from("./keys/client.vk")));
+        }
+    }
+
+    #[test]
+    fn ws_require_client_auth_errors_name_the_settings() {
+        let ws = "[websocket]\nenabled = true\ncert_path = \"./keys/ws-cert\"\nkey_path = \"./keys/ws-private\"\n";
+        let load = |toml: String| Config::load(write_toml(&toml).path());
+        let err = load(format!(
+            "[auth]\nrequire_client_auth = false\n{ws}require_client_auth = true\n"
+        ))
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "[websocket] require_client_auth = true but [auth].client_vk_path is not set. \
+             Configure [auth].client_vk_path or set [websocket].require_client_auth = false to opt out."
+        );
+        // Turning it off on WebSocket does not lift what [auth] needs for TCP.
+        let err = load(format!(
+            "[auth]\nrequire_client_auth = true\n{ws}require_client_auth = false\n"
+        ))
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "[auth] require_client_auth = true but client_vk_path is not set. \
+             Configure [auth].client_vk_path or set require_client_auth = false to opt out."
+        );
+        // Not a boolean.
+        let err = load(format!("{ws}require_client_auth = \"no\"\n")).unwrap_err();
+        assert!(format!("{err:#}").contains("expected a boolean"), "{err:#}");
+        // Without the listener there is nothing to require a key on.
+        load("[websocket]\nrequire_client_auth = true\n".to_string()).unwrap();
     }
 
     // ── handshake_timeout_secs + max_connections_per_ip tests (SEC-OBS3/OBS4) ──

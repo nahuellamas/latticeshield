@@ -85,6 +85,7 @@ fn test_config(backend_addr: std::net::SocketAddr) -> ValidConfig {
         ws_allowed_origins: Vec::new(),
         ws_handshake_timeout_secs: 10,
         ws_max_connections_per_ip: 100,
+        ws_client_auth_enabled: false,
         vk_share_max_tokens: 1000,
     }
 }

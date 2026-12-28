@@ -152,9 +152,23 @@ fn bridge_with_key_that_cannot_serve_allowed_suites_fails_and_does_not_listen() 
 
 // ── T4.3b verification follow-up ─────────────────────────────────────────────
 
+/// An address nothing listens on, never handed out twice by this process. The port
+/// is below the ephemeral ranges (Linux 32768+, macOS 49152+): an ephemeral one can
+/// be taken by any other connection before the bridge under test binds it. The check
+/// connects instead of binding: a bridge another test starts at that moment could
+/// inherit the bound socket and keep the port.
 fn free_addr() -> std::net::SocketAddr {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap()
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let start = std::process::id() % 120 * 100;
+    for _ in 0..12_000 {
+        let port = 20_000 + (start + NEXT.fetch_add(1, Ordering::Relaxed)) % 12_000;
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port as u16));
+        if std::net::TcpStream::connect(addr).is_err() {
+            return addr;
+        }
+    }
+    panic!("no free port in 20000-31999");
 }
 
 /// Kills the child on drop so a failing assertion never leaves a bridge running.
@@ -715,6 +729,367 @@ fn config_error_exits_1_and_keeps_the_warnings_before_it() {
     );
     assert_nothing_started(&out);
     assert_eq!(config_warnings(&out), [AUTH_OFF_WARNING]);
+}
+
+// ── T4.4h: [websocket].require_client_auth ───────────────────────────────────
+
+const WS_AUTH_OFF_WARNING: &str = "websocket.require_client_auth=false: browser (WebSocket) clients are accepted without a client key; the other listeners are not affected";
+
+/// An enabled `[websocket]` section on `addr` (last section of the TOML, so more
+/// settings can follow) and the root store that trusts its certificate.
+fn websocket_section(dir: &Path, addr: std::net::SocketAddr) -> (String, rustls::RootCertStore) {
+    let tls = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let (cert, private) = (dir.join("ws-cert"), dir.join("ws-private"));
+    std::fs::write(&cert, tls.cert.pem()).unwrap();
+    std::fs::write(&private, tls.key_pair.serialize_pem()).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(tls.cert.der().clone()).unwrap();
+    let toml = format!(
+        "[websocket]\nenabled = true\nlisten_addr = \"{addr}\"\ncert_path = \"{}\"\nkey_path = \"{}\"\n\
+         allowed_origins = [\"https://app.example.com\"]\n",
+        cert.display(),
+        private.display()
+    );
+    (toml, roots)
+}
+
+/// Generates a key pair in `dir` and returns the paths of its two files.
+fn key_pair(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let out = run(&["admin-keygen", dir.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    (dir.join("admin.sk"), dir.join("admin.vk"))
+}
+
+/// The WebSocket warning appears once and only when the switch is off on an
+/// enabled listener; with the listener disabled the switch has no effect.
+#[test]
+fn websocket_auth_off_logs_exactly_one_startup_warning() {
+    let keys = tempfile::tempdir().unwrap();
+    let vk = key_pair(keys.path()).1.display().to_string();
+    let on = format!("[auth]\nclient_vk_path = \"{vk}\"\n");
+    let off = "[auth]\nrequire_client_auth = false\n".to_string();
+    let off_with_vk = format!("{off}client_vk_path = \"{vk}\"\n");
+    let (yes, no) = (
+        "require_client_auth = true\n",
+        "require_client_auth = false\n",
+    );
+    // ([auth], WebSocket enabled, switch, expected warnings)
+    let cases: [(&str, bool, &str, &[&str]); 9] = [
+        (&on, true, "", &[]),
+        (&on, true, yes, &[]),
+        (&on, true, no, &[WS_AUTH_OFF_WARNING]),
+        (&on, false, no, &[]),
+        (&off, true, "", &[AUTH_OFF_WARNING]),
+        (&off, true, no, &[AUTH_OFF_WARNING, WS_AUTH_OFF_WARNING]),
+        (&off_with_vk, true, yes, &[AUTH_OFF_WARNING]),
+        (&off, false, no, &[AUTH_OFF_WARNING]),
+        // No accepted client key, but nothing to require it on.
+        (&off, false, yes, &[AUTH_OFF_WARNING]),
+    ];
+    for (auth, enabled, switch, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_addr = free_addr();
+        let ws = if enabled {
+            websocket_section(dir.path(), ws_addr).0
+        } else {
+            "[websocket]\n".to_string()
+        };
+        let extra = format!("{auth}\n{ws}{switch}");
+        let also = enabled.then_some(ws_addr);
+        let out = output_once_listening(dir.path(), &extra, &[], also, &extra);
+        assert_eq!(config_warnings(&out), expected, "{extra}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            stdout.matches("websocket.require_client_auth").count(),
+            usize::from(expected.contains(&WS_AUTH_OFF_WARNING)),
+            "{extra}: {stdout}"
+        );
+    }
+}
+
+/// Requiring a client key on WebSocket without a usable accepted key stops the
+/// bridge before any listener.
+#[test]
+fn websocket_auth_on_without_an_accepted_key_stops_startup() {
+    let keys = tempfile::tempdir().unwrap();
+    let missing = keys.path().join("missing.vk");
+    let cases = [
+        (
+            String::new(),
+            "Error: [websocket] require_client_auth = true but [auth].client_vk_path is not set. \
+             Configure [auth].client_vk_path or set [websocket].require_client_auth = false to opt out.\n"
+                .to_string(),
+        ),
+        (
+            format!("client_vk_path = \"{}\"\n", missing.display()),
+            format!("Error: no se pudo cargar la VK del cliente desde {}: ", missing.display()),
+        ),
+    ];
+    for (vk_line, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_addr = free_addr();
+        let (ws, _) = websocket_section(dir.path(), ws_addr);
+        let extra = format!(
+            "[auth]\nrequire_client_auth = false\n{vk_line}\n{ws}require_client_auth = true\n"
+        );
+        let (config, listen, metrics) = write_config(dir.path(), &extra);
+        let _held = hold(&[listen, metrics, ws_addr]);
+        let out = run_expect_exit(&config, &extra);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if vk_line.is_empty() {
+            assert_eq!(stderr, expected);
+        } else {
+            // The rest is the operating system's reason and the existing hint.
+            assert!(stderr.starts_with(&expected), "{stderr}");
+        }
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_nothing_started(&out);
+        assert_eq!(config_warnings(&out), [AUTH_OFF_WARNING]);
+    }
+}
+
+trait Duplex: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Duplex for T {}
+
+async fn within<F: std::future::Future>(what: &str, f: F) -> F::Output {
+    tokio::time::timeout(std::time::Duration::from_secs(15), f)
+        .await
+        .unwrap_or_else(|_| panic!("{what}: not done within 15 s"))
+}
+
+/// Connects to `addr`: a WSS client trusting `wss`, or plain TCP without it.
+async fn connect(
+    addr: std::net::SocketAddr,
+    wss: Option<&rustls::RootCertStore>,
+) -> Box<dyn Duplex> {
+    let tcp = within("connect", tokio::net::TcpStream::connect(addr))
+        .await
+        .unwrap();
+    let Some(roots) = wss else {
+        return Box::new(tcp);
+    };
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots.clone())
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls_config));
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let tls = within("TLS", connector.connect(name, tcp)).await.unwrap();
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+    let mut request = "wss://localhost/".into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("Origin", "https://app.example.com".parse().unwrap());
+    let (ws, _) = within("upgrade", tokio_tungstenite::client_async(request, tls))
+        .await
+        .unwrap();
+    Box::new(latticeshield_bridge::ws::WsStream::new(ws))
+}
+
+/// The real bridge with the TCP, WebSocket and admin listeners on: checks on each
+/// one what the server hello asks for and what a client without and with the
+/// accepted key gets, and what the bridge logged and counted for them.
+async fn assert_listener_rules(auth: &str, switch: &str, tcp_requires: bool, ws_requires: bool) {
+    use latticeshield_crypto::channel::FrameResult;
+    use latticeshield_crypto::handshake_v2::{ClientConfig, ClientHandshake, HandshakeError};
+    use latticeshield_crypto::transport::{self, TransportError};
+    use latticeshield_crypto::wire::{ErrorReason, ServerHello};
+    use rand_core::OsRng;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend.local_addr().unwrap();
+    let relayed = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&relayed);
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = backend.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let (mut r, mut w) = s.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let (client_sk, client_vk) = key_pair(&dir.path().join("client"));
+    let (_, admin_vk) = key_pair(&dir.path().join("control-plane"));
+    let (ws_addr, admin_addr) = (free_addr(), free_addr());
+    let (ws, roots) = websocket_section(dir.path(), ws_addr);
+    let extra = format!(
+        "[auth]\n{auth}client_vk_path = \"{}\"\n\n[admin]\nenabled = true\nlisten_addr = \"{admin_addr}\"\n\
+         control_plane_vk_path = \"{}\"\n\n{ws}{switch}",
+        client_vk.display(),
+        admin_vk.display()
+    );
+    let (config, listen, metrics) = write_config(dir.path(), &extra);
+    let toml = std::fs::read_to_string(&config).unwrap();
+    let backend_line = format!("backend_addr = \"{backend_addr}\"");
+    std::fs::write(
+        &config,
+        toml.replace("backend_addr = \"127.0.0.1:9\"", &backend_line),
+    )
+    .unwrap();
+    let mut bridge = spawn_bridge(&config);
+    wait_listening(&mut bridge, listen, &extra);
+    for addr in [listen, ws_addr, admin_addr] {
+        wait_serving(addr);
+    }
+
+    let client_config = |with_key: bool| {
+        let vk = keyfile::load_verifying_key(&dir.path().join("server.vk")).unwrap();
+        let key = with_key.then(|| keyfile::load_signing_key(&client_sk).unwrap());
+        let suites = latticeshield_crypto::suite::DEFAULT_ALLOWED_SUITES.to_vec();
+        ClientConfig::new(suites, vk, key).unwrap()
+    };
+
+    let (mut accepted, mut authenticated, mut refused) = (0, 0, 0);
+    for (name, addr, wss, requires) in [
+        ("tcp", listen, None, tcp_requires),
+        ("websocket", ws_addr, Some(&roots), ws_requires),
+        ("admin", admin_addr, None, true),
+    ] {
+        let label = format!("{name}: {extra}");
+        // The server hello carries the rule of its listener, and a client that
+        // holds a key sends it only when asked.
+        let keyed = client_config(true);
+        let mut stream = connect(addr, wss).await;
+        let (hello, m1) = ClientHandshake::start(&keyed, &mut OsRng).unwrap();
+        within(&label, stream.write_all(&m1)).await.unwrap();
+        within(&label, stream.flush()).await.unwrap();
+        let m2 = within(&label, transport::read_handshake_frame(&mut stream))
+            .await
+            .unwrap();
+        assert_eq!(
+            ServerHello::decode(&m2).unwrap().client_auth_required,
+            requires,
+            "{label}"
+        );
+        let finished = hello.finish(&m2, &mut OsRng).unwrap();
+        assert_eq!(finished.client_auth.is_some(), requires, "{label}");
+        drop(stream);
+
+        for with_key in [false, true] {
+            if name == "admin" && with_key {
+                continue; // the data client's key is not the control plane's
+            }
+            let label = format!("with_key={with_key} {label}");
+            let cfg = client_config(with_key);
+            let mut stream = connect(addr, wss).await;
+            let result = within(
+                &label,
+                transport::client_handshake(&mut stream, &cfg, &mut OsRng, 65536),
+            )
+            .await;
+            if requires && !with_key {
+                let Err(TransportError::Handshake(e)) = result else {
+                    panic!("{label}: expected a refusal, got {result:?}");
+                };
+                assert!(
+                    matches!(e, HandshakeError::ClientAuthUnavailable),
+                    "{label}: {e:?}"
+                );
+                assert_eq!(e.error_reason(), Some(ErrorReason::ClientAuthRequired));
+                // The bridge closes without sending anything else.
+                let mut rest = Vec::new();
+                let _ = within(&label, stream.read_to_end(&mut rest)).await;
+                assert!(rest.is_empty(), "{label}: {rest:?}");
+                refused += usize::from(name != "admin");
+                continue;
+            }
+            let mut est = result.unwrap_or_else(|e| panic!("{label}: {e}"));
+            let payload = vec![0x5A; 3000];
+            within(&label, est.channel.write_frame(&mut stream, &payload))
+                .await
+                .unwrap();
+            let mut echoed = Vec::new();
+            while echoed.len() < payload.len() {
+                match within(&label, est.channel.read_frame(&mut stream))
+                    .await
+                    .unwrap()
+                {
+                    FrameResult::Data(d) => echoed.extend_from_slice(&d),
+                    FrameResult::KeyRotate(_) => panic!("{label}: no rotation configured"),
+                }
+            }
+            assert_eq!(echoed, payload, "{label}");
+            accepted += 1;
+            authenticated += usize::from(requires);
+        }
+    }
+    assert_eq!(relayed.load(Ordering::SeqCst), accepted, "{extra}");
+
+    // One connection of `wait_listening`, one of `wait_serving` on TCP, and on each
+    // data listener the hello check plus the two clients.
+    let mut http = connect(metrics, None).await;
+    let request = b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    within("metrics", http.write_all(request)).await.unwrap();
+    let mut page = String::new();
+    within("metrics", http.read_to_string(&mut page))
+        .await
+        .unwrap();
+    assert!(
+        page.contains("\nlatticeshield_connections_total 8\n"),
+        "{page}"
+    );
+
+    let mut child = bridge.0.take().unwrap();
+    child.kill().unwrap();
+    let log = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    let lines = |parts: &[&str]| {
+        log.lines()
+            .filter(|l| parts.iter().all(|p| l.contains(p)))
+            .count()
+    };
+    let fp = keyfile::fingerprint(&keyfile::load_verifying_key(&client_vk).unwrap());
+    let client_key = format!("client_key=SHA-384:{fp}");
+    assert_eq!(
+        lines(&["cliente autenticado", &client_key]),
+        authenticated,
+        "{log}"
+    );
+    assert_eq!(
+        lines(&["handshake PQC completado — canal cifrado activo"]),
+        accepted - authenticated,
+        "{log}"
+    );
+    assert_eq!(
+        lines(&["handshake PQC fallido: peer reported ClientAuthRequired"]),
+        refused,
+        "{log}"
+    );
+    assert_eq!(
+        lines(&["admin: handshake failed: peer reported ClientAuthRequired"]),
+        1,
+        "{log}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn websocket_auth_off_opens_only_the_websocket_listener() {
+    assert_listener_rules("", "require_client_auth = false\n", true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn websocket_auth_on_with_global_off_requires_a_key_only_on_websocket() {
+    let auth = "require_client_auth = false\n";
+    assert_listener_rules(auth, "require_client_auth = true\n", false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn websocket_auth_unset_follows_the_global_setting() {
+    assert_listener_rules("", "", true, true).await;
+    assert_listener_rules("require_client_auth = false\n", "", false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn websocket_auth_equal_to_the_global_setting_changes_nothing() {
+    assert_listener_rules("", "require_client_auth = true\n", true, true).await;
+    let off = "require_client_auth = false\n";
+    assert_listener_rules(off, off, false, false).await;
 }
 
 // ── T4.3h: key generation never destroys an existing key ─────────────────────

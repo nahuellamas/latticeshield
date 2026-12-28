@@ -102,6 +102,7 @@ fn make_config(backend_port: u16) -> ValidConfig {
         ws_allowed_origins: vec![],
         ws_handshake_timeout_secs: 5,
         ws_max_connections_per_ip: 10,
+        ws_client_auth_enabled: false,
         vk_share_max_tokens: 1000,
     }
 }
