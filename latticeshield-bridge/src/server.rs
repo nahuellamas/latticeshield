@@ -55,11 +55,13 @@ pub async fn run(config: ValidConfig) -> anyhow::Result<()> {
     info!(path = %config.signing_key_path.display(), "identidad del servidor cargada");
 
     // ── Cargar VK del cliente para autenticacion mutua (opcional) ───────────
-    let client_vk: Option<ClientVerifyingIdentity> = if config.client_auth_enabled {
+    let client_vk: Option<ClientVerifyingIdentity> = if config.client_auth_enabled
+        || config.ws_client_auth_enabled
+    {
         let path = config
             .client_vk_path
             .as_ref()
-            .expect("client_auth_enabled => client_vk_path is Some");
+            .expect("client_auth_enabled o ws_client_auth_enabled => client_vk_path is Some");
         // El error de keyfile ya empieza con la ruta.
         let vk = ClientVerifyingIdentity::load(path)
             .map_err(|e| anyhow::anyhow!(
@@ -110,11 +112,21 @@ pub async fn run(config: ValidConfig) -> anyhow::Result<()> {
     };
 
     // ── Configuraciones del handshake v2 (validadas antes de cualquier listener) ──
-    let data_handshake = Arc::new(session::server_config(
+    // Cada listener recibe la suya, armada con su propia regla de autenticacion.
+    let tcp_handshake = Arc::new(session::server_config(
         &config,
         &identity,
-        client_vk.as_ref(),
+        client_vk.as_ref().filter(|_| config.client_auth_enabled),
     )?);
+    let ws_handshake = if config.ws_enabled {
+        Some(Arc::new(session::server_config(
+            &config,
+            &identity,
+            client_vk.as_ref().filter(|_| config.ws_client_auth_enabled),
+        )?))
+    } else {
+        None
+    };
     let admin_handshake = match &admin_cp_vk {
         Some(cp_vk) => Some(Arc::new(crate::admin::server_config(
             &config, &identity, cp_vk,
@@ -232,17 +244,15 @@ pub async fn run(config: ValidConfig) -> anyhow::Result<()> {
     };
 
     // ── WebSocket listener (optional — only when websocket.enabled = true) ──
-    let ws_handle = if config.ws_enabled {
-        Some(spawn_ws_listener(
+    let ws_handle = ws_handshake.map(|ws_handshake| {
+        spawn_ws_listener(
             config.clone(),
-            Arc::clone(&data_handshake),
+            ws_handshake,
             Arc::clone(&metrics_state),
             Arc::clone(&rotate_tx),
             shutdown_rx.clone(),
-        ))
-    } else {
-        None
-    };
+        )
+    });
 
     // ── TCP proxy listener ───────────────────────────────────────────────────
     let listener = TcpListener::bind(config.listen_addr).await?;
@@ -324,7 +334,7 @@ pub async fn run(config: ValidConfig) -> anyhow::Result<()> {
                 let ip_counter_for_task = Arc::clone(&tcp_ip_counter);
 
                 let ctx = session::SessionContext {
-                    handshake: Arc::clone(&data_handshake),
+                    handshake: Arc::clone(&tcp_handshake),
                     metrics_state: Arc::clone(&metrics_state),
                     rotate_tx: Arc::clone(&rotate_tx),
                 };

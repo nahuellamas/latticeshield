@@ -3,7 +3,7 @@
 //! Flujo por conexion:
 //!   1. Handshake v2 (`transport::server_handshake`) dentro del timeout de handshake:
 //!      suite negociada entre `[crypto].allowed_suites`, ServerHello firmado con la
-//!      clave del servidor y, con `[auth].require_client_auth`, autenticacion del cliente.
+//!      clave del servidor y, si el listener la exige, autenticacion del cliente.
 //!      Si falla, el transporte ya le informo el motivo al cliente; aca se registra.
 //!   2. Canal cifrado v2 devuelto por el handshake.
 //!   3. Relay bidireccional entre cliente (cifrado) y backend (plaintext TCP).
@@ -66,7 +66,8 @@ pub struct SessionContext {
     pub rotate_tx: Arc<watch::Sender<u64>>,
 }
 
-/// Configuracion v2 del data path (listeners TCP y WebSocket): clave del servidor,
+/// Configuracion v2 de un listener del data path (TCP y WebSocket tienen cada uno la
+/// suya): clave del servidor,
 /// `[crypto].allowed_suites` y, si `client` es `Some`, la clave del cliente aceptada.
 /// Falla con un mensaje que nombra el setting, el archivo de clave y su algoritmo.
 pub fn server_config(
