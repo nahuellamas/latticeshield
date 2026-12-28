@@ -42,12 +42,31 @@ jobs:
       - run: cargo test --workspace
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '20'
-      - name: Run JS SDK tests
+          # Same major as publish-npm in release.yml.
+          node-version: '22'
+      - name: Typecheck and test the JS SDK
         working-directory: latticeshield-js
         run: |
           npm ci
+          npm run typecheck
           npm test
+
+  # The browser build path: the crypto crate without tokio or file I/O, and the
+  # wasm crate. The other jobs only build the native default features.
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo check --locked -p latticeshield-crypto --no-default-features --target wasm32-unknown-unknown
+      - run: cargo check --locked -p latticeshield-wasm --target wasm32-unknown-unknown
+      - run: cargo test --locked -p latticeshield-crypto --no-default-features
+      - run: cargo check --locked -p latticeshield-crypto --no-default-features --features transport
+      - run: cargo check --locked -p latticeshield-crypto --no-default-features --features keyfile-io
 
   install-script:
     runs-on: ubuntu-latest
