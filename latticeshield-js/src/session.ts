@@ -178,8 +178,9 @@ export class PQCSession {
    * Encrypts `data` and writes it to the socket. Overlapping calls reach the bridge in
    * the order they were made. Resolves once the bytes are handed to the socket.
    *
-   * Rejects with code 'not_established' before connect() resolved (the session goes
-   * on), with the failure after the session failed, and with a `SessionClosedError`
+   * Rejects with code 'not_established' before connect() resolved and with code
+   * 'invalid_option' when `data` is not a `Uint8Array` (the session goes on in both
+   * cases), with the failure after the session failed, and with a `SessionClosedError`
    * after it was closed.
    */
   async send(data: Uint8Array): Promise<void> {
@@ -188,6 +189,10 @@ export class PQCSession {
     if (this.state === 'closed' || conn?.socketEnd != null) throw new SessionClosedError();
     if (this.state !== 'ready' || conn === null) {
       throw new PQCSessionError('not_established', 'the session is not established yet');
+    }
+    // Untyped callers: the copy below would turn a string or a number into other bytes.
+    if (!(data instanceof Uint8Array)) {
+      throw new PQCSessionError('invalid_option', 'send() takes a Uint8Array');
     }
 
     return new Promise((resolve, reject) => {

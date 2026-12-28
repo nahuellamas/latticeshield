@@ -101,7 +101,7 @@ does not start with `wss://`.
 |---|---|
 | `new PQCSession(options)` | Constructs a session — does not connect yet |
 | `connect(): Promise<PQCConnectionInfo>` | Opens the WebSocket and performs the PQC handshake. Resolves to `{ suite, fingerprint }`; rejects if it fails |
-| `send(data: Uint8Array): Promise<void>` | Encrypts and sends data. Overlapping calls are sent in call order |
+| `send(data: Uint8Array): Promise<void>` | Encrypts and sends data. Overlapping calls are sent in call order. Anything but a `Uint8Array` (a `Buffer` is one) is refused with `invalid_option`, and the session goes on |
 | `recv(): Promise<Uint8Array>` | Awaits the next decrypted message (sequential reads); rejects if the session ends |
 | `close(): void` | Closes the WebSocket, releases the keys and terminates the Worker |
 | `on(event, handler)` | Subscribe: `'message'`, `'error'`, `'close'` |
@@ -159,7 +159,7 @@ people. Operations cut short by a close reject with `SessionClosedError` (code
 
 | Code | What to do |
 |---|---|
-| `invalid_option` | Correct the option the message names |
+| `invalid_option` | Correct the option, or the argument of `send()`, that the message names |
 | `fingerprint_mismatch` | Do not connect. The pinned key file is not the one you expected: get the right file or fingerprint from the operator |
 | `pinned_key_mismatch` | Do not connect. The WebAssembly module checked the bridge against another key than the one you supplied: check where the module and the worker come from |
 | `invalid_pinned_key` | Pass the whole `LSK2` verifying-key file (`server.vk`), not a raw key or a signing key, and serve the page from a secure context |

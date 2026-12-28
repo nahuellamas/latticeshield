@@ -71,6 +71,8 @@ jobs:
   # The JS SDK with the built wasm module against real bridge and CLI binaries.
   interop:
     runs-on: ubuntu-latest
+    # It starts bridge processes: a hang must not use the six hours of the default.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch

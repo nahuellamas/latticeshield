@@ -166,6 +166,17 @@ describe('PQCSession event emitter', () => {
   });
 });
 
+/** What untyped JavaScript may pass where the signatures ask for a Uint8Array. */
+const NOT_BYTES: [string, unknown][] = [
+  ['a string', 'hello'],
+  ['a number', 5],
+  ['undefined', undefined],
+  ['null', null],
+  ['a plain array', [1, 2]],
+  ['an ArrayBuffer', new ArrayBuffer(3)],
+  ['a Uint16Array', Uint16Array.of(1, 258)],
+];
+
 // ── Rule 1: options ───────────────────────────────────────────────────────────
 
 describe('options', () => {
@@ -255,9 +266,14 @@ describe('options', () => {
     expect(() => makeSession({ bridgeUrl: undefined as never })).toThrow(
       sessionError('invalid_option', 'latticeshield-js requires wss:// — got: undefined') as Error,
     );
-    expect(() => makeSession({ serverVkFile: undefined as never })).toThrow(
-      'serverVkFile must be a Uint8Array',
+  });
+
+  it.each(NOT_BYTES)('refuses %s as serverVkFile', (_kind, value) => {
+    expect(() => makeSession({ serverVkFile: value as never })).toThrow(
+      sessionError('invalid_option', 'serverVkFile must be a Uint8Array') as Error,
     );
+    expect(FakeWorker.all).toHaveLength(0);
+    expect(FakeWebSocket.all).toHaveLength(0);
   });
 
   const TIMER_MAX = 2147483647;
@@ -469,6 +485,21 @@ describe('send', () => {
     expect([...view]).toEqual([1, 2, 3, 4, 5]);
     expect(memory.byteLength).toBe(before.length);
     expect(all).toEqual(before);
+  });
+
+  it.each(NOT_BYTES)('refuses %s without posting it, and goes on', async (_kind, value) => {
+    const run = await establish();
+    const posted = run.worker.received.length;
+    await expect(run.session.send(value as never)).rejects.toEqual(
+      sessionError('invalid_option', 'send() takes a Uint8Array'),
+    );
+    await settle();
+    expect(run.worker.received).toHaveLength(posted);
+    expect(run.ws.sent).toEqual([]);
+    expect(run.seen).toEqual([]);
+
+    await run.session.send(Uint8Array.of(7));
+    expect(run.ws.sent).toEqual([record(1, 7)]);
   });
 
   it('writes nothing for empty data', async () => {

@@ -9,10 +9,18 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { BRIDGE_BIN, CLI_BIN } from './artifacts.js';
 
-export async function within<T>(ms: number, what: string, promise: Promise<T>): Promise<T> {
+/** Fails when `promise` takes longer than `ms`; `detail` is added to the failure. */
+export async function within<T>(
+  ms: number,
+  what: string,
+  promise: Promise<T>,
+  detail: () => string = () => '',
+): Promise<T> {
   let timer: NodeJS.Timeout;
   const limit = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${what}: not done within ${ms} ms`)), ms);
+    timer = setTimeout(() => {
+      reject(new Error(`${what}: not done within ${ms} ms\n${detail()}`));
+    }, ms);
   });
   return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
 }
@@ -190,15 +198,19 @@ control_plane_vk_path = ${JSON.stringify(options.adminVk)}
       child, directory, `wss://localhost:${ws}`, `https://localhost:${tls}`, `127.0.0.1:${admin}`,
     );
 
+    // A process ended by a signal has no exit code.
+    const ended = (): string | number | null => child.signalCode ?? child.exitCode;
     const started = ['LatticeShield escuchando', 'WebSocket (WSS) listener active'];
     if (options.adminVk) started.push('TLS (HTTPS) listener active', 'admin PQC listener activo');
     try {
       await until(
         15_000, 'bridge start',
-        () => child.exitCode !== null || started.every((line) => bridge.log.includes(line)),
+        () => ended() !== null || started.every((line) => bridge.log.includes(line)),
         () => bridge.log,
       );
-      if (child.exitCode !== null) throw new Error(`the bridge exited:\n${bridge.log}`);
+      if (ended() !== null) {
+        throw new Error(`the bridge ended while starting (${ended()}):\n${bridge.log}`);
+      }
     } catch (e) {
       bridge.kill();
       throw e;
