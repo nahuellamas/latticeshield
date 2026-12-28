@@ -31,7 +31,8 @@ x25519-dalek = { version = "3", features = ["static_secrets"] }
 p384         = { version = "0.14", default-features = false, features = ["ecdh"] }
 hkdf         = "0.12"
 sha2         = "0.10"
-aes-gcm      = "0.10"
+# Without its default getrandom feature: only latticeshield-crypto uses it, with derived nonces.
+aes-gcm      = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 rand_core    = { version = "0.6", features = ["getrandom"] }
 
 # Red y transporte

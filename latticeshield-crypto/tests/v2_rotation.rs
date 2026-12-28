@@ -314,3 +314,74 @@ async fn no_nonce_repeats_over_ten_epochs_per_direction() {
         assert_eq!((ce, se), (10, 10));
     }
 }
+
+/// Accepts `left` bytes, then fails every write; the flush fails too.
+struct FailsAfter {
+    left: usize,
+    written: Vec<u8>,
+}
+
+impl tokio::io::AsyncWrite for FailsAfter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let n = buf.len().min(self.left);
+        if n == 0 {
+            return std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        self.left -= n;
+        self.written.extend_from_slice(&buf[..n]);
+        std::task::Poll::Ready(Ok(n))
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// A KEY_ROTATE whose write fails consumes its sequence number and does not
+/// re-key: the next record is the one an unrotated channel seals after one record.
+/// The error names the part of the frame that was being written.
+#[tokio::test]
+async fn failed_rotation_write_consumes_the_seq_and_keeps_the_key() {
+    for suite in SuiteId::ALL {
+        for (left, what) in [
+            (0, "write KEY_ROTATE type"),
+            (1, "write KEY_ROTATE gcm_nonce"),
+            (13, "write KEY_ROTATE encrypted salt"),
+            (45, "write KEY_ROTATE tag"),
+            (61, "flush KEY_ROTATE"),
+        ] {
+            let (mut c, mut twin) = (ch(suite, Client), ch(suite, Client));
+            let mut sink = FailsAfter {
+                left,
+                written: Vec::new(),
+            };
+            let e = c.send_key_rotate(&mut sink, &[1; 32]).await.unwrap_err();
+            assert_eq!(e.to_string(), what, "{suite:?}");
+            assert_eq!(
+                e.root_cause()
+                    .downcast_ref::<std::io::Error>()
+                    .unwrap()
+                    .kind(),
+                std::io::ErrorKind::BrokenPipe
+            );
+            let sealed = kr(&mut ch(suite, Client), &[1; 32]).await;
+            assert_eq!(sink.written, sealed[..left], "{suite:?} {what}");
+            wf(&mut twin, b"skipped").await;
+            let next = wf(&mut c, b"next").await;
+            assert_eq!(seq_epoch(&next), (1, 0), "{suite:?} {what}");
+            assert_eq!(next, wf(&mut twin, b"next").await, "{suite:?} {what}");
+        }
+    }
+}

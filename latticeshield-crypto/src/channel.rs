@@ -46,6 +46,12 @@
 //! within an epoch every DATA and KEY_ROTATE frame consumes a distinct seq before any
 //! I/O; each new epoch of a direction has a new key and different epoch bytes.
 //!
+//! Two ways to drive a channel, with the same bytes, checks and state changes: over byte
+//! slices without I/O ([`EncryptedChannel::seal_frame`],
+//! [`EncryptedChannel::seal_key_rotate`], [`EncryptedChannel::open_frame`]), and over an
+//! async stream (`write_frame`, `send_key_rotate`, `read_frame`; cargo feature
+//! `transport`), which wraps the first.
+//!
 //! Key confirmation: a server session is not proof that the client holds the session
 //! keys (without client authentication a tampered M1 still yields one).
 //! `transport::client_handshake` always sends one empty DATA record (c2s seq 0) and
@@ -55,9 +61,11 @@ use aes_gcm::{
     aead::{AeadInPlace, KeyInit},
     Aes256Gcm, Nonce, Tag,
 };
+#[cfg(feature = "transport")]
 use anyhow::Context;
 use hkdf::Hkdf;
 use sha2::{Sha256, Sha384};
+#[cfg(feature = "transport")]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
@@ -90,35 +98,39 @@ fn check_data_len(len: usize, max_frame_size: usize) -> Result<(), FrameError> {
     Ok(())
 }
 
-/// Total length of the frame at the start of `buf`, once all of it is buffered.
-///
-/// Building block for cancel-safe reads: append whatever a single `read` returns to a
-/// buffer (a `read` is cancel-safe inside `select!`), then hand each complete frame
-/// (`&buf[..n]`) to [`EncryptedChannel::read_frame`], which then never waits on I/O.
-/// `Ok(None)`: more bytes are needed. `Err`: the header is one `read_frame` refuses
-/// (unknown type, or a DATA length outside `16..=max_frame_size + 16`), with the same
-/// error. `max_frame_size` must be the channel's.
-pub fn complete_frame_len(buf: &[u8], max_frame_size: usize) -> Result<Option<usize>, FrameError> {
+/// Total length announced by the frame header at the start of `buf`, buffered or not;
+/// `Ok(None)` while the header is too short to tell.
+fn announced_frame_len(buf: &[u8], max_frame_size: usize) -> Result<Option<usize>, FrameError> {
     let Some(&frame_type) = buf.first() else {
         return Ok(None);
     };
-    let total = match frame_type {
+    match frame_type {
         FRAME_DATA => {
             let Some(len_bytes) = buf.get(1..5) else {
                 return Ok(None);
             };
             let len = u32::from_be_bytes(len_bytes.try_into().expect("4 bytes")) as usize;
             check_data_len(len, max_frame_size)?;
-            DATA_HEADER_LEN + len
+            Ok(Some(DATA_HEADER_LEN + len))
         }
-        FRAME_KEY_ROTATE => KEY_ROTATE_FRAME_LEN,
-        other => {
-            return Err(FrameError::Invalid(format!(
-                "unknown frame type: {other:#04x}"
-            )))
-        }
-    };
-    Ok((buf.len() >= total).then_some(total))
+        FRAME_KEY_ROTATE => Ok(Some(KEY_ROTATE_FRAME_LEN)),
+        other => Err(FrameError::Invalid(format!(
+            "unknown frame type: {other:#04x}"
+        ))),
+    }
+}
+
+/// Total length of the frame at the start of `buf`, once all of it is buffered.
+///
+/// Building block for cancel-safe reads: append whatever a single `read` returns to a
+/// buffer (a `read` is cancel-safe inside `select!`), then hand each complete frame
+/// (`&buf[..n]`) to [`EncryptedChannel::open_frame`].
+/// `Ok(None)`: more bytes are needed. `Err`: the header is one `open_frame` refuses
+/// (unknown type, or a DATA length outside `16..=max_frame_size + 16`), with the same
+/// error. `max_frame_size` must be the channel's.
+pub fn complete_frame_len(buf: &[u8], max_frame_size: usize) -> Result<Option<usize>, FrameError> {
+    let total = announced_frame_len(buf, max_frame_size)?;
+    Ok(total.filter(|&n| buf.len() >= n))
 }
 
 /// Side of the connection a channel plays. Selects which traffic key sends and which receives.
@@ -169,6 +181,11 @@ fn frame_aad(frame_type: u8, seq: u64) -> [u8; 1 + SEQ_LEN] {
     aad
 }
 
+/// Splits `nonce 12 | rest`; the caller checked the length.
+fn split_nonce(bytes: &[u8]) -> (&[u8; NONCE_LEN], &[u8]) {
+    bytes.split_first_chunk().expect("length checked")
+}
+
 /// Framing error: distinguishes Replay from I/O and AEAD failures.
 #[derive(Debug, thiserror::Error)]
 pub enum FrameError {
@@ -206,16 +223,16 @@ pub struct EncryptedChannel {
     /// Current receive-direction key bytes (same treatment as `send_key`).
     recv_key: Zeroizing<[u8; 32]>,
     max_frame_size: usize,
-    /// Monotonic count of frames sent. Consumed by write_frame before any I/O.
+    /// Monotonic count of frames sent. Consumed by seal_frame before any I/O.
     send_seq: u64,
-    /// Last seq accepted by read_frame. Protects against replay.
+    /// Last seq accepted by open_frame. Protects against replay.
     recv_seq: u64,
     /// Whether at least one frame was received in this key epoch.
     recv_initialized: bool,
     /// Send-direction epoch, embedded in nonce bytes 8..12; incremented by
-    /// send_key_rotate().
+    /// rekey_send().
     epoch: u32,
-    /// Receive-direction epoch; incremented when read_frame() authenticates a
+    /// Receive-direction epoch; incremented when open_frame() authenticates a
     /// KEY_ROTATE.
     recv_epoch: u32,
     /// The first gap seen as `(expected, received)`; once set, every read fails.
@@ -259,184 +276,255 @@ impl EncryptedChannel {
         })
     }
 
-    /// Encrypts `data` under the send key and writes a v3 DATA frame to `writer`.
+    /// Encrypts `data` under the send key and appends the complete DATA frame to `out`.
     /// Layout: [0x01][4B len][8B seq][12B nonce][ciphertext][16B GCM tag]
-    pub async fn write_frame(
-        &mut self,
-        writer: &mut (impl AsyncWrite + Unpin),
-        data: &[u8],
-    ) -> Result<(), FrameError> {
-        let seq_be = self.send_seq.to_be_bytes();
+    ///
+    /// The caller keeps `data` within the channel's `max_frame_size` (the peer refuses a
+    /// longer frame) and sends the appended frames whole and in order: the seq is
+    /// consumed even if they are never sent. On error `out` is as it was.
+    pub fn seal_frame(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), FrameError> {
         let nonce_bytes = data_nonce(self.send_seq, self.epoch);
-        let nonce = Nonce::from_slice(&nonce_bytes);
-
-        let mut buf = data.to_vec();
-        let tag = self
-            .send_cipher
-            .encrypt_in_place_detached(nonce, &frame_aad(FRAME_DATA, self.send_seq), &mut buf)
-            .map_err(|_| FrameError::AeadFailure)?;
-
         // len = ciphertext + TAG_LEN
-        let len = (buf.len() + TAG_LEN) as u32;
+        let len = (data.len() + TAG_LEN) as u32;
+
+        let start = out.len();
+        out.reserve(DATA_HEADER_LEN + data.len() + TAG_LEN);
+        out.push(FRAME_DATA);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&self.send_seq.to_be_bytes());
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(data);
+        let sealed = self.send_cipher.encrypt_in_place_detached(
+            Nonce::from_slice(&nonce_bytes),
+            &frame_aad(FRAME_DATA, self.send_seq),
+            &mut out[start + DATA_HEADER_LEN..],
+        );
+        let Ok(tag) = sealed else {
+            out.truncate(start);
+            return Err(FrameError::AeadFailure);
+        };
+        out.extend_from_slice(tag.as_slice());
 
         // Consume the seq before any I/O: if the write fails part-way, a retry must
         // never seal different data under the same (key, nonce).
         self.send_seq += 1;
-
-        writer.write_all(&[FRAME_DATA]).await?;
-        writer.write_all(&len.to_be_bytes()).await?;
-        writer.write_all(&seq_be).await?;
-        writer.write_all(&nonce_bytes).await?;
-        writer.write_all(&buf).await?;
-        writer.write_all(tag.as_slice()).await?;
-        writer.flush().await?;
         Ok(())
     }
 
-    /// Reads one frame from `reader`, dispatching on the frame type byte.
-    pub async fn read_frame(
+    /// Appends an encrypted KEY_ROTATE frame to `out`, then re-keys the send direction:
+    /// every later frame is sealed under the new key, so the appended frame must be sent
+    /// before them. `salt` must be 32 fresh random bytes. On error `out` is as it was.
+    pub fn seal_key_rotate(
         &mut self,
-        reader: &mut (impl AsyncRead + Unpin),
-    ) -> Result<FrameResult, FrameError> {
-        if let Some((expected, received)) = self.gap {
-            return Err(FrameError::SequenceGap { expected, received });
+        salt: &[u8; ROTATION_NONCE_LEN],
+        out: &mut Vec<u8>,
+    ) -> Result<(), FrameError> {
+        out.extend_from_slice(&self.seal_rotation_record(salt)?);
+        self.rekey_send(salt);
+        Ok(())
+    }
+
+    /// Opens one complete frame, as delimited by [`complete_frame_len`], and advances the
+    /// receive direction; a KEY_ROTATE is already applied when this returns.
+    ///
+    /// Anything but exactly one frame is refused: a truncated one with the
+    /// `UnexpectedEof` that `read_frame` gives on a stream that ends there, bytes after
+    /// the frame with [`FrameError::Invalid`]. Only a [`FrameError::SequenceGap`] changes
+    /// the channel, which then fails every later call the same way.
+    pub fn open_frame(&mut self, frame: &[u8]) -> Result<FrameResult, FrameError> {
+        let mut checked = 0;
+        loop {
+            let need = self.check_header(&frame[..checked])?;
+            if need == checked {
+                break;
+            }
+            if need > frame.len() {
+                let eof = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "early eof");
+                return Err(eof.into());
+            }
+            checked = need;
         }
-        let mut type_buf = [0u8; 1];
-        reader.read_exact(&mut type_buf).await?;
-
-        match type_buf[0] {
-            FRAME_DATA => {
-                let mut len_buf = [0u8; 4];
-                reader.read_exact(&mut len_buf).await?;
-                let len = u32::from_be_bytes(len_buf) as usize;
-
-                check_data_len(len, self.max_frame_size)?;
-
-                let mut seq_buf = [0u8; SEQ_LEN];
-                reader.read_exact(&mut seq_buf).await?;
-                let wire_seq = u64::from_be_bytes(seq_buf);
-
-                // Monotonic check: the first frame of an epoch bootstraps recv_seq;
-                // afterwards wire_seq must be strictly greater than recv_seq.
-                self.check_replay(wire_seq)?;
-
-                let mut nonce_bytes = [0u8; NONCE_LEN];
-                reader.read_exact(&mut nonce_bytes).await?;
-
-                // len includes the tag: read ciphertext+tag in one go
-                let mut ct_and_tag = vec![0u8; len];
-                reader.read_exact(&mut ct_and_tag).await?;
-
-                // The nonce is never taken on trust: it must equal the one derived from
-                // the wire seq and this side's epoch. Checked before any decryption.
-                self.check_nonce(&nonce_bytes, wire_seq)?;
-
-                let (ct, tag_bytes) = ct_and_tag.split_at(len - TAG_LEN);
-                let tag = Tag::from_slice(tag_bytes);
-                let mut plaintext_buf = ct.to_vec();
-
-                let nonce = Nonce::from_slice(&nonce_bytes);
-                self.recv_cipher
-                    .decrypt_in_place_detached(
-                        nonce,
-                        &frame_aad(FRAME_DATA, wire_seq),
-                        &mut plaintext_buf,
-                        tag,
-                    )
-                    .map_err(|_| FrameError::AeadFailure)?;
-
-                // Update recv_seq only after a successful decrypt (exact next).
-                self.accept_seq(wire_seq)?;
-
-                Ok(FrameResult::Data(plaintext_buf))
-            }
-
-            FRAME_KEY_ROTATE => {
-                let mut nonce_bytes = [0u8; NONCE_LEN];
-                reader.read_exact(&mut nonce_bytes).await?;
-                let mut salt = [0u8; ROTATION_NONCE_LEN];
-                let mut tag_bytes = [0u8; TAG_LEN];
-                reader.read_exact(&mut salt).await?;
-                reader.read_exact(&mut tag_bytes).await?;
-                let mut seq_buf = [0u8; SEQ_LEN];
-                seq_buf.copy_from_slice(&nonce_bytes[..SEQ_LEN]);
-                let wire_seq = u64::from_be_bytes(seq_buf);
-                self.check_replay(wire_seq)?;
-                self.check_nonce(&nonce_bytes, wire_seq)?;
-                self.recv_cipher
-                    .decrypt_in_place_detached(
-                        Nonce::from_slice(&nonce_bytes),
-                        &frame_aad(FRAME_KEY_ROTATE, wire_seq),
-                        &mut salt,
-                        Tag::from_slice(&tag_bytes),
-                    )
-                    .map_err(|_| FrameError::AeadFailure)?;
-                self.accept_seq(wire_seq)?;
-                // The peer re-keyed its direction: re-key our receive side only.
-                let recv_c2s = self.role == ChannelRole::Server;
-                let next = ratchet(self.suite, &self.recv_key, &salt, recv_c2s);
-                self.recv_cipher = Aes256Gcm::new((&*next).into());
-                self.recv_key = next;
-                self.recv_seq = 0;
-                self.recv_initialized = false;
-                self.recv_epoch = self.recv_epoch.wrapping_add(1);
-                Ok(FrameResult::KeyRotate(salt))
-            }
-
-            other => Err(FrameError::Invalid(format!(
-                "unknown frame type: {other:#04x}"
-            ))),
+        if frame.len() > checked {
+            let extra = frame.len() - checked;
+            return Err(FrameError::Invalid(format!(
+                "{extra} bytes after the frame"
+            )));
+        }
+        if frame[0] == FRAME_KEY_ROTATE {
+            let (nonce, sealed) = split_nonce(&frame[1..]);
+            let wire_seq = u64::from_be_bytes(nonce[..SEQ_LEN].try_into().expect("8 bytes"));
+            self.check_replay(wire_seq)?;
+            let (sealed_salt, tag) = sealed.split_at(ROTATION_NONCE_LEN);
+            let mut salt: [u8; ROTATION_NONCE_LEN] = sealed_salt.try_into().expect("32 bytes");
+            self.open_record(FRAME_KEY_ROTATE, wire_seq, nonce, &mut salt, tag)?;
+            // The peer re-keyed its direction: re-key our receive side only.
+            let recv_c2s = self.role == ChannelRole::Server;
+            let next = ratchet(self.suite, &self.recv_key, &salt, recv_c2s);
+            self.recv_cipher = Aes256Gcm::new((&*next).into());
+            self.recv_key = next;
+            self.recv_seq = 0;
+            self.recv_initialized = false;
+            self.recv_epoch = self.recv_epoch.wrapping_add(1);
+            Ok(FrameResult::KeyRotate(salt))
+        } else {
+            // check_header already refused a replayed seq.
+            let (seq, rest) = frame[5..].split_at(SEQ_LEN);
+            let wire_seq = u64::from_be_bytes(seq.try_into().expect("8 bytes"));
+            let (nonce, sealed) = split_nonce(rest);
+            let (ciphertext, tag) = sealed.split_at(sealed.len() - TAG_LEN);
+            let mut data = ciphertext.to_vec();
+            self.open_record(FRAME_DATA, wire_seq, nonce, &mut data, tag)?;
+            Ok(FrameResult::Data(data))
         }
     }
 
-    /// Writes an encrypted KEY_ROTATE frame to `writer`, then re-keys the send direction.
+    /// Checks what the first bytes of a frame already allow (type, DATA length, DATA
+    /// replay) and returns how many bytes the next check needs, or `head.len()` once
+    /// `head` is the whole frame. Never asks for bytes past the end of the frame.
+    fn check_header(&self, head: &[u8]) -> Result<usize, FrameError> {
+        if let Some((expected, received)) = self.gap {
+            return Err(FrameError::SequenceGap { expected, received });
+        }
+        if head.is_empty() {
+            return Ok(1);
+        }
+        let Some(total) = announced_frame_len(head, self.max_frame_size)? else {
+            return Ok(5);
+        };
+        if head[0] == FRAME_DATA {
+            let Some(seq) = head.get(5..5 + SEQ_LEN) else {
+                return Ok(5 + SEQ_LEN);
+            };
+            // Monotonic check: the first frame of an epoch bootstraps recv_seq;
+            // afterwards the wire seq must be strictly greater than recv_seq.
+            let wire_seq = u64::from_be_bytes(seq.try_into().expect("8 bytes"));
+            self.check_replay(wire_seq)?;
+        }
+        Ok(total)
+    }
+
+    /// Checks the carried nonce, decrypts `buf` in place and records the seq.
+    fn open_record(
+        &mut self,
+        frame_type: u8,
+        wire_seq: u64,
+        nonce: &[u8; NONCE_LEN],
+        buf: &mut [u8],
+        tag: &[u8],
+    ) -> Result<(), FrameError> {
+        // The nonce is never taken on trust: it must equal the one derived from
+        // the wire seq and this side's epoch. Checked before any decryption.
+        self.check_nonce(nonce, wire_seq)?;
+        self.recv_cipher
+            .decrypt_in_place_detached(
+                Nonce::from_slice(nonce),
+                &frame_aad(frame_type, wire_seq),
+                buf,
+                Tag::from_slice(tag),
+            )
+            .map_err(|_| FrameError::AeadFailure)?;
+        // Update recv_seq only after a successful decrypt (exact next).
+        self.accept_seq(wire_seq)
+    }
+
+    /// Seals a KEY_ROTATE frame under the current send key; does not re-key.
     /// Layout: [0x02][12B GCM nonce][32B encrypted rotation salt + 16B GCM tag] = 61 bytes.
     /// The salt is sealed under the current send key (AES-256-GCM) with the DATA nonce
     /// of the next send seq and AAD = 0x02 || seq; the seq is consumed before any I/O,
     /// like DATA.
-    pub async fn send_key_rotate(
+    fn seal_rotation_record(
         &mut self,
-        writer: &mut (impl AsyncWrite + Unpin),
         salt: &[u8; ROTATION_NONCE_LEN],
-    ) -> anyhow::Result<()> {
+    ) -> Result<[u8; KEY_ROTATE_FRAME_LEN], FrameError> {
         let seq = self.send_seq;
-        let gcm_nonce_bytes = data_nonce(seq, self.epoch);
+        let nonce_bytes = data_nonce(seq, self.epoch);
         self.send_seq += 1;
-        let mut sealed = *salt;
-        let tag = self
+        let mut frame = [0u8; KEY_ROTATE_FRAME_LEN];
+        let (header, sealed) = frame.split_at_mut(1 + NONCE_LEN);
+        header[0] = FRAME_KEY_ROTATE;
+        header[1..].copy_from_slice(&nonce_bytes);
+        let (sealed_salt, tag) = sealed.split_at_mut(ROTATION_NONCE_LEN);
+        sealed_salt.copy_from_slice(salt);
+        let computed = self
             .send_cipher
             .encrypt_in_place_detached(
-                Nonce::from_slice(&gcm_nonce_bytes),
+                Nonce::from_slice(&nonce_bytes),
                 &frame_aad(FRAME_KEY_ROTATE, seq),
-                &mut sealed,
+                sealed_salt,
             )
-            .map_err(|_| anyhow::anyhow!("KEY_ROTATE encrypt failed"))?;
+            .map_err(|_| FrameError::AeadFailure)?;
+        tag.copy_from_slice(computed.as_slice());
+        Ok(frame)
+    }
 
-        writer
-            .write_all(&[FRAME_KEY_ROTATE])
-            .await
-            .context("write KEY_ROTATE type")?;
-        writer
-            .write_all(&gcm_nonce_bytes)
-            .await
-            .context("write KEY_ROTATE gcm_nonce")?;
-        writer
-            .write_all(&sealed)
-            .await
-            .context("write KEY_ROTATE encrypted salt")?;
-        writer
-            .write_all(tag.as_slice())
-            .await
-            .context("write KEY_ROTATE tag")?;
-        writer.flush().await.context("flush KEY_ROTATE")?;
-
-        // Re-key our send direction only, right after the frame.
+    /// Re-keys our send direction only, right after its KEY_ROTATE frame.
+    fn rekey_send(&mut self, salt: &[u8; ROTATION_NONCE_LEN]) {
         let send_c2s = self.role == ChannelRole::Client;
         let next = ratchet(self.suite, &self.send_key, salt, send_c2s);
         self.send_cipher = Aes256Gcm::new((&*next).into());
         self.send_key = next;
         self.send_seq = 0;
         self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    /// Seals `data` with [`Self::seal_frame`] and writes the frame to `writer`.
+    #[cfg(feature = "transport")]
+    pub async fn write_frame(
+        &mut self,
+        writer: &mut (impl AsyncWrite + Unpin),
+        data: &[u8],
+    ) -> Result<(), FrameError> {
+        let mut frame = Vec::new();
+        self.seal_frame(data, &mut frame)?;
+        writer.write_all(&frame).await?;
+        writer.flush().await?;
+        Ok(())
+    }
+
+    /// Reads one frame from `reader` and opens it with [`Self::open_frame`]. A header
+    /// that is already refused fails without waiting for the rest of the frame.
+    #[cfg(feature = "transport")]
+    pub async fn read_frame(
+        &mut self,
+        reader: &mut (impl AsyncRead + Unpin),
+    ) -> Result<FrameResult, FrameError> {
+        let mut frame = Vec::new();
+        loop {
+            let have = frame.len();
+            let need = self.check_header(&frame)?;
+            if need == have {
+                break;
+            }
+            frame.resize(need, 0);
+            reader.read_exact(&mut frame[have..]).await?;
+        }
+        self.open_frame(&frame)
+    }
+
+    /// Writes an encrypted KEY_ROTATE frame to `writer`, then re-keys the send direction.
+    /// Same frame and state as [`Self::seal_key_rotate`], except that a failed write
+    /// consumes the seq and leaves the send key as it was.
+    #[cfg(feature = "transport")]
+    pub async fn send_key_rotate(
+        &mut self,
+        writer: &mut (impl AsyncWrite + Unpin),
+        salt: &[u8; ROTATION_NONCE_LEN],
+    ) -> anyhow::Result<()> {
+        let frame = self
+            .seal_rotation_record(salt)
+            .map_err(|_| anyhow::anyhow!("KEY_ROTATE encrypt failed"))?;
+        let (header, sealed) = frame.split_at(1 + NONCE_LEN);
+        let (sealed_salt, tag) = sealed.split_at(ROTATION_NONCE_LEN);
+        for (part, what) in [
+            (&header[..1], "write KEY_ROTATE type"),
+            (&header[1..], "write KEY_ROTATE gcm_nonce"),
+            (sealed_salt, "write KEY_ROTATE encrypted salt"),
+            (tag, "write KEY_ROTATE tag"),
+        ] {
+            writer.write_all(part).await.context(what)?;
+        }
+        writer.flush().await.context("flush KEY_ROTATE")?;
+        self.rekey_send(salt);
         Ok(())
     }
 
@@ -491,7 +579,7 @@ impl EncryptedChannel {
 
 // ── Tests ────────────────────────────────────────────────────────────────────
 
-#[cfg(test)]
+#[cfg(all(test, feature = "transport"))]
 mod tests {
     use super::*;
     use crate::schedule::{CombinerInput, KeySchedule, NONCE_LEN as SCHEDULE_NONCE_LEN};

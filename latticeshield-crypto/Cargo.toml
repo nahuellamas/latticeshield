@@ -8,6 +8,13 @@ license.workspace    = true
 publish              = true
 repository.workspace = true
 
+[features]
+default    = ["transport", "keyfile-io"]
+# Async record functions and handshake drivers over a tokio stream.
+transport  = ["dep:tokio", "dep:anyhow"]
+# Key files on disk (std::fs, Unix permissions).
+keyfile-io = ["dep:libc"]
+
 [dependencies]
 ml-kem       = { workspace = true }
 x25519-dalek = { workspace = true }
@@ -15,21 +22,40 @@ p384         = { workspace = true }
 hkdf         = { workspace = true }
 sha2         = { workspace = true }
 aes-gcm      = { workspace = true }
-rand_core    = { workspace = true }
+# Traits only: callers pass the RNG. The workspace entry enables getrandom, which does
+# not build for wasm32-unknown-unknown.
+rand_core    = { version = "0.6", default-features = false }
 thiserror    = { workspace = true }
 zeroize        = { workspace = true }
 # ml-kem 0.3 takes rand_core 0.10 RNGs; kex.rs adapts the rand_core 0.6 CSPRNG.
 rand_core_10   = { package = "rand_core", version = "0.10" }
 libcrux-ml-dsa = { workspace = true }
-libc           = "0.2"
-tokio          = { version = "1", features = ["io-util"] }
-anyhow         = { workspace = true }
+libc           = { version = "0.2", optional = true }
+tokio          = { version = "1", features = ["io-util"], optional = true }
+anyhow         = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion = "0.5"
 rand_core = { version = "0.6", features = ["getrandom"] }
 tokio     = { version = "1", features = ["macros", "rt", "time"] }
 
+[[test]]
+name              = "v2_key_file_io"
+required-features = ["keyfile-io"]
+
+[[test]]
+name              = "v2_record_layer"
+required-features = ["transport"]
+
+[[test]]
+name              = "v2_rotation"
+required-features = ["transport"]
+
+[[test]]
+name              = "v2_transport"
+required-features = ["transport"]
+
 [[bench]]
-name    = "pqc_benchmarks"
-harness = false
+name              = "pqc_benchmarks"
+harness           = false
+required-features = ["transport"]
