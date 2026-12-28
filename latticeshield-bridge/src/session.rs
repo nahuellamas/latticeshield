@@ -62,6 +62,8 @@ use crate::metrics::{ActiveGuard, MetricsActiveGuard, MetricsState};
 pub struct SessionContext {
     /// Configuracion v2 validada al arrancar ([`server_config`]).
     pub handshake: Arc<ServerConfig>,
+    /// Nombre del listener en los logs de la sesion (`tcp`, `ws`); no decide nada.
+    pub listener: &'static str,
     pub metrics_state: Arc<MetricsState>,
     pub rotate_tx: Arc<watch::Sender<u64>>,
 }
@@ -231,6 +233,7 @@ where
         .fetch_add(1, Ordering::Relaxed);
 
     // ── 1. Handshake v2 ──────────────────────────────────────────────────────
+    let listener = ctx.listener;
     let t_handshake_start = Instant::now();
     let handshake_result = time::timeout(
         handshake_timeout,
@@ -247,6 +250,7 @@ where
         Err(_elapsed) => {
             warn!(
                 %peer,
+                %listener,
                 "handshake timeout after {}s — closing connection",
                 handshake_timeout.as_secs()
             );
@@ -257,13 +261,13 @@ where
             // El transporte ya le envio al cliente el motivo (si tiene uno). Se
             // registra aca, una sola vez; el llamador no lo vuelve a registrar.
             match (&e, sent_reason(&e)) {
-                (_, Some(reason)) => warn!(%peer, %reason, "handshake PQC fallido: {e}"),
+                (_, Some(reason)) => warn!(%peer, %reason, %listener, "handshake PQC fallido: {e}"),
                 (TransportError::Io(io), None)
                     if io.kind() == std::io::ErrorKind::UnexpectedEof =>
                 {
-                    info!(%peer, "el peer cerro durante el handshake: {e}")
+                    info!(%peer, %listener, "el peer cerro durante el handshake: {e}")
                 }
-                (_, None) => warn!(%peer, "handshake PQC fallido: {e}"),
+                (_, None) => warn!(%peer, %listener, "handshake PQC fallido: {e}"),
             }
             count_channel_error(&ctx.metrics_state);
             return Err(HandshakeFailed(e.to_string()).into());
@@ -278,11 +282,13 @@ where
             %peer,
             suite = %established.suite,
             client_key = %format!("SHA-384:{fp}"),
+            %listener,
             "handshake PQC completado — cliente autenticado, canal cifrado activo"
         ),
         None => info!(
             %peer,
             suite = %established.suite,
+            %listener,
             "handshake PQC completado — canal cifrado activo"
         ),
     }

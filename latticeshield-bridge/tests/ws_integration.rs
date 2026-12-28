@@ -52,6 +52,7 @@ fn make_ctx(identity: &ServerIdentity, config: &ValidConfig) -> SessionContext {
     let (rotate_tx, _rotate_rx) = watch::channel(0u64);
     SessionContext {
         handshake: Arc::new(session::server_config(config, identity, None).unwrap()),
+        listener: "ws",
         metrics_state: MetricsState::new(),
         rotate_tx: Arc::new(rotate_tx),
     }
