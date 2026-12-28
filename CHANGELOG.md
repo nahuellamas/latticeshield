@@ -67,14 +67,28 @@ All notable changes to LatticeShield will be documented in this file.
   without a client key, which browsers need, and logs a warning at startup.
   `true` requires a client key even when `[auth]` does not; the bridge refuses
   to start if the listener is enabled and `[auth].client_vk_path` is not set.
+- `latticeshield-wasm` gained `WasmClientSession`, a protocol v2 client session
+  for both suites built on `latticeshield-crypto`: it reassembles the bytes of
+  the socket, confirms the keys, answers key rotations, splits large input into
+  several records and reports failures with stable codes. The module is still
+  not distributed; it has to be built from this repository.
+- `@latticeshield/js` gained the `PQCSession` options `expectedFingerprint`
+  (SHA-384 fingerprint the pinned key file must have, checked before any
+  connection is opened), `maxFrameSize` (default 65536), `connectTimeoutMs`
+  (default 30000) and `handshakeTimeoutMs` (default 10000). The constructor
+  throws for a value it cannot use.
+- `@latticeshield/js` gained `PQCSessionError`, with a stable `code` for each
+  failure, and a check that the WebAssembly module verified the bridge against
+  the key the application supplied (`pinned_key_mismatch` otherwise).
 
 ### Changed
 
 - Breaking: the bridge (TCP, WebSocket and admin listeners), the client and
-  the CLI now speak protocol v2 only. A 0.4.x client or CLI, and the current
-  browser SDK, cannot talk to this bridge; the browser SDK follows in a later
-  change. Two suites: `x25519-mlkem768` (ML-DSA-65 keys) and `p384-mlkem1024`
-  (ML-DSA-87 keys). The bridge accepts the suites in `[crypto].allowed_suites`
+  the CLI now speak protocol v2 only. A 0.4.x client or CLI, and the published
+  browser SDK (0.4.0), cannot talk to this bridge; the browser SDK changes are
+  described below. Two suites: `x25519-mlkem768` (ML-DSA-65 keys) and
+  `p384-mlkem1024` (ML-DSA-87 keys). The bridge accepts the suites in
+  `[crypto].allowed_suites`
   (default `["p384-mlkem1024"]`) and the client offers those in
   `[client].suites` (default `["p384-mlkem1024"]`); a key that cannot serve
   any configured suite stops the program at startup. Key generation now
@@ -111,6 +125,13 @@ All notable changes to LatticeShield will be documented in this file.
   an optional `expectedFingerprint`, validated before the request, and rejects
   a response larger than 16384 bytes. New export `verifyingKeyInfo`, which
   checks a key file and returns its algorithm and SHA-384 fingerprint.
+- Breaking for `@latticeshield/js`: sessions speak protocol v2 with both suites;
+  the algorithm of the pinned key decides which one is offered. The option
+  `serverVkFile` (the bridge's `LSK2` verifying-key file) replaces
+  `serverVkBytes`. `connect()` resolves to `{ suite, fingerprint }` and always
+  rejects on failure. The `strict` option and the `keyrotate` event are removed.
+  The page must be a secure context (HTTPS or `localhost`), because the pinned
+  key file is checked with Web Crypto.
 - `EncryptedChannel::seal_frame` and `write_frame` refuse a payload over the
   channel's `max_frame_size` without consuming a sequence number, so the
   channel stays usable. `write_frame` used to send it, and a peer with the same
@@ -145,6 +166,18 @@ All notable changes to LatticeShield will be documented in this file.
 - Clarification: `LATTICESHIELD_REQUIRE_ATTESTATION=1` aborts before any
   release asset is downloaded; the latest-release lookup itself still happens
   first.
+- `@latticeshield/js`: `send()` copies its input, so it no longer detaches the
+  caller's memory or rejects with `DataCloneError` when given a `Buffer`. It
+  refuses anything that is not a `Uint8Array` with `invalid_option`, and the
+  session goes on.
+- `@latticeshield/js`: data the module verified before the socket closed is
+  delivered before the `close` event, and `recv()` rejects when the session
+  ends, by a failure or a close.
+- `@latticeshield/js`: `usePQCSession` reports the documented statuses `ready`
+  and `closed` (it reported `connected` and `disconnected`), and no longer
+  reconnects in a loop after `connect()` on an open session. It reconnects by
+  itself only when the socket of an established session closed, never after a
+  failure.
 
 ### CI / Release
 
@@ -152,6 +185,11 @@ All notable changes to LatticeShield will be documented in this file.
   features) and `latticeshield-wasm` for `wasm32-unknown-unknown`, runs the
   crypto tests without default features and checks each feature alone. The
   `test` job also type-checks the JS SDK, and uses Node 22 (was 20).
+- New interop tests for the JS SDK, `npm run test:interop`: its session and
+  worker, with the built WebAssembly module, run in Node (the worker in a Node
+  thread) against a real bridge over WebSocket, for both suites. The new
+  `interop` job of `ci.yml` builds what they need and runs them, together with
+  the `latticeshield-wasm` tests on `wasm32` in Node.
 
 ## [0.4.0] - 2026-12-08
 

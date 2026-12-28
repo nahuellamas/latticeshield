@@ -6,7 +6,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/rust-1.75%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.75+">
-  <img src="https://img.shields.io/badge/tests-935_pasando-brightgreen?style=for-the-badge" alt="935 tests pasando">
+  <img src="https://img.shields.io/badge/tests-1113_pasando-brightgreen?style=for-the-badge" alt="1113 tests pasando">
   <img src="https://img.shields.io/badge/handshake_PQC-Rust_puro-blue?style=for-the-badge" alt="Handshake PQC en Rust puro">
   <img src="https://img.shields.io/badge/PQC-ML--KEM--1024_%2B_ML--DSA--87-blueviolet?style=for-the-badge" alt="PQC: ML-KEM-1024 + ML-DSA-87">
   <img src="https://img.shields.io/badge/licencia-Apache--2.0-blue?style=for-the-badge" alt="Apache-2.0">
@@ -508,49 +508,27 @@ while let Some(event) = rx.recv().await {
 
 ## SDK para browsers (`@latticeshield/js`)
 
-> **Nota de protocolo**: `@latticeshield/js` 0.4.0 habla el protocolo anterior y no puede conectarse a un bridge compilado desde `main`, que solo habla el protocolo v2.
+> **Nota de protocolo**: la versión publicada de `@latticeshield/js`, 0.4.0, habla el protocolo anterior y no puede conectarse a un bridge compilado desde `main`, que solo habla el protocolo v2. Un cliente de browser necesita el SDK de `main` y el módulo WebAssembly `latticeshield-wasm`, que no se distribuye: [compilá los dos localmente](#compilar-desde-el-código-fuente) y hacé que tu bundler resuelva el nombre `latticeshield-wasm` a `latticeshield-wasm/pkg/`.
 
-Los browsers pueden conectarse a LatticeShield directamente — sin plugin, sin agente nativo. El listener WebSocket del bridge (`:8446`) habla el mismo handshake PQC híbrido que el cliente Rust. Toda la criptografía corre dentro de un Web Worker respaldado por un módulo WASM para que las claves de sesión nunca toquen el hilo principal.
+Esta sección describe el SDK de `main`. Conecta una página web con el listener WebSocket del bridge (`:8446`) — sin plugin, sin agente nativo — con el mismo handshake del protocolo v2 que el cliente Rust. La clave del bridge que fijás decide la suite: ML-DSA-87 para `p384-mlkem1024`, ML-DSA-65 para `x25519-mlkem768`. El handshake y el cifrado corren en el módulo WebAssembly dentro de un Web Worker, así que las claves de sesión nunca tocan el hilo principal.
 
 > **Autenticación del cliente**: un browser no presenta ninguna clave de cliente, y el listener WebSocket exige una por defecto. Para aceptar clientes de browser, poné `[websocket].require_client_auth = false` a propósito. Ese listener pasa a aceptar cualquier cliente que complete el handshake, sea un browser o no: el cliente sigue autenticando al bridge con la clave del bridge que tiene fijada, pero el bridge no autentica al cliente. Un `allowed_origins` no vacío deja afuera a las páginas web de otros orígenes, no a los programas, que pueden mandar cualquier header `Origin`.
-
-```sh
-npm install @latticeshield/js
-```
 
 ```ts
 import { PQCSession } from '@latticeshield/js';
 
 const session = new PQCSession({
-  bridgeUrl:      'wss://bridge.ejemplo.com:8446',
-  serverVkBytes:  SERVER_VK,   // Uint8Array(1952) — fijado en tiempo de build
+  bridgeUrl:           'wss://bridge.ejemplo.com:8446',
+  serverVkFile:        SERVER_VK_FILE,    // Uint8Array con el archivo server.vk — fijado en tiempo de build
+  expectedFingerprint: 'SHA-384:<hex>',   // opcional, lo imprime `latticeshield vk-info`
 });
 
-await session.connect();
+session.on('message', (data) => console.log(data));   // suscribite antes de conectar
+const { suite, fingerprint } = await session.connect();   // rechaza si falla
 await session.send(new TextEncoder().encode('hola'));
-session.on('message', (data) => console.log(data));
 ```
 
-**Hook de React** con reconexión automática con backoff exponencial (1 s × 2ⁿ, máx 30 s, 3 intentos):
-
-```ts
-import { usePQCSession } from '@latticeshield/js';
-
-const { status, send, lastMessage, error } = usePQCSession({
-  bridgeUrl:     'wss://bridge.ejemplo.com:8446',
-  serverVkBytes: SERVER_VK,
-});
-```
-
-**Requisitos de CSP:**
-```http
-Content-Security-Policy:
-  script-src  'self' 'wasm-unsafe-eval';
-  worker-src  'self' blob:;
-  connect-src 'self' wss://bridge.ejemplo.com:8446;
-```
-
-`serverVkBytes` debe estar fijado en tiempo de build — nunca debe ser descargado en runtime. Consultá [`latticeshield-js/README.md`](latticeshield-js/README.md) para la referencia completa de la API, hashing SRI y la guía de distribución de VK.
+La página debe ser un contexto seguro (HTTPS o `localhost`), y su Content Security Policy debe permitir el módulo, el worker y la dirección del bridge. Fijá `serverVkFile` en tiempo de build; si tenés que obtenerlo en runtime, fijá `expectedFingerprint` en su lugar. Consultá [`latticeshield-js/README.md`](latticeshield-js/README.md) para la API completa: opciones, eventos, códigos de error, el hook de React `usePQCSession`, `fetchVK`, CSP y SRI.
 
 ---
 
@@ -702,7 +680,7 @@ El [FAQ](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__
 - **No es la conexión al backend.** El bridge reenvía TCP plano a tu backend.
 - **No es la conexión al control plane.** Viene deshabilitada por defecto; los comandos y los heartbeats van firmados con ML-DSA (el registro inicial no), pero el transporte HTTP(S) no es el handshake de LatticeShield.
 - **No hay protección de claves por hardware ni RNG validado.** La clave de firma es una semilla de 32 bytes en un archivo sin cifrar (modo 0600), y la aleatoriedad viene del sistema operativo.
-- **No es el SDK para browsers.** `@latticeshield/js` 0.4.0 habla el protocolo anterior (ML-KEM-768, ML-DSA-65), y el paquete npm no incluye el módulo WebAssembly que necesita.
+- **No es el SDK para browsers publicado.** `@latticeshield/js` 0.4.0 habla el protocolo anterior (ML-KEM-768, ML-DSA-65). El SDK de `main` habla el protocolo v2 con la misma implementación que el bridge, `latticeshield-crypto`, compilada a WebAssembly. Ese módulo no se distribuye, ni en el paquete npm ni en otro lado: lo compilás vos.
 - **No hay log de auditoría firmado.** Los eventos van solo al log del proceso y a contadores de métricas.
 - **No hay SLH-DSA.** LatticeShield no lo implementa, y [no es parte de CNSA 2.0](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF).
 - **Crates criptográficos anteriores a 1.0.** `ml-kem` 0.3.5, `libcrux-ml-dsa` 0.0.12, `p384` 0.14.0, `aes-gcm` 0.10.3, `hkdf` 0.12.4, `hmac` 0.12.1 y `sha2` 0.10.9. [`deny.toml`](deny.toml) documenta dos excepciones de avisos de seguridad, ambas por crates sin mantenimiento: `rustls-pemfile` (carga los certificados TLS) y `proc-macro-error2` (solo en tiempo de compilación).
@@ -760,7 +738,8 @@ cargo build --release -p latticeshield          # CLI de gestión de claves
 cargo build --release -p latticeshield-client   # proxy cliente PQC server-side
 
 # Compilar el módulo WASM del browser (requiere wasm-pack)
-wasm-pack build --target bundler latticeshield-wasm
+# --no-opt: sin esa opción la compilación falla con wasm-pack 0.14.0 y rustc 1.94.0, porque el wasm-opt que descarga rechaza la salida del compilador
+wasm-pack build --target bundler --no-opt latticeshield-wasm
 
 # Compilar el SDK de JavaScript
 cd latticeshield-js && npm install && npm run build
@@ -771,19 +750,23 @@ cd latticeshield-js && npm install && npm run build
 ## Tests
 
 ```sh
-cargo test --workspace                    # 743 tests en Rust (más 5 ignorados: 4 solo con Docker y 1 barrido extendido)
-cd latticeshield-js && npm test           # 192 tests en TypeScript
+cargo test --workspace                    # 792 tests en Rust (más 7 ignorados: 4 solo con Docker y 3 barridos extendidos)
+cd latticeshield-js && npm test           # 321 tests unitarios en TypeScript
+npm run test:interop                      # 23 casos de interoperabilidad, también desde latticeshield-js/
 ```
+
+El badge cuenta los tests en Rust y los tests unitarios en TypeScript, no los casos de interoperabilidad. Esos corren el SDK en Node, no en un browser, contra un bridge real, y necesitan los binarios y el módulo WebAssembly [compilados antes](latticeshield-js/README.md#interop-tests).
 
 | Crate / Paquete | Tests | Cobertura destacada |
 |---|---|---|
-| `latticeshield-bridge` | 414 (137 unit lib + 246 unit main + 31 integración) | Validación de config, integración TCP/WebSocket/TLS/healthz, límite por IP, canal admin |
+| `latticeshield-bridge` | 426 (139 unit lib + 248 unit main + 39 integración) | Validación de config, integración TCP/WebSocket/TLS/healthz, límite por IP, canal admin |
 | `latticeshield-client` | 80 (53 unit + 27 integración) | Ciclo de vida del proxy cliente, handshake PQC, config, reconexión automática |
-| `latticeshield-crypto` | 192 (32 unit + 160 integración) | Vectores de handshake, anti-replay, rotación de clave, separación de dominio de firma |
+| `latticeshield-crypto` | 206 (32 unit + 174 integración) | Vectores de handshake, anti-replay, rotación de clave, separación de dominio de firma |
 | `latticeshield-cli` | 30 | Integración CLI de gestión de claves |
-| `latticeshield-wasm` | 5 (1 unit + 4 integración) | Paridad de wire format WASM↔Rust |
+| `latticeshield-wasm` | 28 (2 unit + 26 integración) | Sesión cliente del protocolo v2, paridad de wire format WASM↔Rust |
 | `latticeshield-integration-tests` | 22 (2 gRPC + 2 HTTP + 1 matrix + 6 TCP raw + 11 stack v2) | Clasificación de reconexión por protocolo, invariante de claves efímeras PQC |
-| `latticeshield-js` | 192 | Ciclo de vida de PQCSession, copia de VK, cierre inesperado, framing, layout de nonce |
+| `latticeshield-js` | 321 unit | Ciclo de vida y opciones de PQCSession, orden de envío, cierre inesperado, hook de React, `fetchVK`, framing |
+| `latticeshield-js` (interop) | 23 | Bridge real, ambas suites: eco, rotación de clave, rechazos, bridge terminado, `fetchVK` |
 
 ---
 
