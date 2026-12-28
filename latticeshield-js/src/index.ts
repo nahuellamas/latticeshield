@@ -10,7 +10,12 @@ export { usePQCSession } from './hooks/usePQCSession.js';
 export type { UsePQCSessionOptions, UsePQCSessionResult } from './hooks/usePQCSession.js';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
-export type { PQCSessionOptions, PQCSessionStatus, SessionState } from './types.js';
+export type {
+  PQCSessionOptions,
+  PQCSessionStatus,
+  SessionState,
+  VerifyingKeyInfo,
+} from './types.js';
 export { SessionClosedError } from './types.js';
 
 // ── Wire format constants ─────────────────────────────────────────────────────
@@ -24,4 +29,4 @@ export {
 } from './types.js';
 
 // ── VK bootstrap utility (explicit opt-in, never called autonomously, EC-1) ───
-export { fetchVK } from './vk.js';
+export { fetchVK, verifyingKeyInfo } from './vk.js';
