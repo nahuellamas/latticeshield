@@ -163,6 +163,26 @@ fn every_wrong_length_is_refused() {
     );
 }
 
+/// A tagged file cut to the 4,680 bytes of the earlier layout is malformed for every tag
+/// length, never "the earlier format".
+#[test]
+fn a_tagged_file_of_any_tag_length_cut_to_4680_bytes_is_malformed() {
+    let (sk, vk) = sig::generate(MlDsa87, &mut OsRng);
+    for len in 1..=64 {
+        let tag = "v".repeat(len);
+        let whole = relsig::sign(&sk, &tag, FILE, &mut OsRng).unwrap();
+        assert_eq!(whole.len(), 4681 + len);
+        assert_eq!(
+            relsig::verify(&vk, &tag, FILE, &whole[..4680]),
+            Err(ReleaseSigError::WrongLength {
+                expected: 4681 + len,
+                actual: 4680
+            }),
+            "tag of {len} characters"
+        );
+    }
+}
+
 #[test]
 fn a_file_of_the_earlier_layout_is_reported_as_untagged() {
     let (_, vk, s) = signed();

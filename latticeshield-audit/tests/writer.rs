@@ -424,6 +424,10 @@ fn a_symlink_is_followed_to_an_existing_log_only() {
         matches!(&e, LogError::Io { reason, .. } if reason.kind() == std::io::ErrorKind::AlreadyExists),
         "{e:?}"
     );
+    assert_eq!(
+        e.to_string(),
+        format!("{}: a symlink that points to no file", dangling.display())
+    );
     assert!(!d.path("nowhere").exists());
 }
 
@@ -545,4 +549,31 @@ fn a_log_that_another_writer_creates_meanwhile_is_not_started_again() {
         assert_eq!((r.failure, r.lines), (None, 3 - u64::from(still_open)));
         assert_eq!(d.entries(), ["audit.jsonl"]);
     }
+}
+
+/// Every file system here has hard links, so the link is made to fail in another way: the
+/// directory goes away after the first line was written.
+#[test]
+fn a_log_that_cannot_be_linked_to_its_name_says_what_creating_one_needs() {
+    let d = Scratch::new();
+    let (dir, moved) = (d.path("dir"), d.path("moved"));
+    std::fs::create_dir(&dir).unwrap();
+    let p = dir.join("audit.jsonl");
+    let mut rng = Meanwhile(|| std::fs::rename(&dir, &moved).unwrap());
+    let e = AuditLog::open(&p, signing_keys(), TS, &mut rng)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&e, LogError::Io { path, reason }
+            if *path == p && reason.kind() == std::io::ErrorKind::NotFound),
+        "{e:?}"
+    );
+    assert_eq!(
+        e.to_string(),
+        format!(
+            "{}: hard link failed: No such file or directory (os error 2); creating an audit log needs a file system with hard links",
+            p.display()
+        )
+    );
+    assert!(!moved.join("audit.jsonl").exists());
 }

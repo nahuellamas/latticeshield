@@ -85,9 +85,10 @@ enum Commands {
         #[command(subcommand)]
         action: AuditAction,
     },
-    /// Show algorithm, raw size and SHA-384 fingerprint of a v2 verifying key file
+    /// Show algorithm, raw size and SHA-384 fingerprint of a verifying key file
     VkInfo {
-        /// Path to a v2 .vk file (server.vk, client.vk or admin.vk)
+        /// Path to a .vk file (server.vk, client.vk, admin.vk, release.vk, audit-mldsa.vk
+        /// or audit-slh.vk)
         path: PathBuf,
     },
     /// Request a one-time VK download URL via the PQC admin channel
@@ -167,7 +168,8 @@ enum KeygenTarget {
 #[derive(Subcommand)]
 enum AuditAction {
     /// Check every line and every signed checkpoint of an audit log; exits 0 only when the
-    /// log is valid and signed. It only reads, also while a bridge writes the log.
+    /// log is valid and signed. It only reads, and it works while another
+    /// process is writing the log.
     ///
     /// A log cut right after a line, or replaced by an older copy, looks valid on its own.
     /// To detect that, give a checkpoint you keep outside this host, with the three
@@ -184,8 +186,8 @@ enum AuditAction {
         /// Log id the log must have (32 hex digits)
         #[arg(long, value_name = "HEX", value_parser = audit::parse_hex::<16>, requires_all = ["expect_seq", "expect_head"])]
         expect_log_id: Option<[u8; 16]>,
-        /// Line number where the log must have a checkpoint
-        #[arg(long, value_name = "N", requires_all = ["expect_log_id", "expect_head"])]
+        /// Line number where the log must have a checkpoint (2 or later)
+        #[arg(long, value_name = "N", value_parser = audit::parse_checkpoint_line, requires_all = ["expect_log_id", "expect_head"])]
         expect_seq: Option<u64>,
         /// Head that checkpoint must have (96 hex digits)
         #[arg(long, value_name = "HEX", value_parser = audit::parse_hex::<48>, requires_all = ["expect_log_id", "expect_seq"])]
@@ -252,6 +254,14 @@ fn refuse_overwrite<P: AsRef<Path>, const N: usize>(
         );
     }
     Ok(())
+}
+
+/// Output of `vk-info`, for both kinds of key file.
+fn print_vk_info(path: &Path, algorithm: &str, len: usize, fingerprint: &str) {
+    println!("File:        {}", path.display());
+    println!("Algorithm:   {algorithm}");
+    println!("Size:        {len} bytes (raw verifying key)");
+    println!("Fingerprint: SHA-384:{fingerprint}");
 }
 
 // ── PQC admin channel client ─────────────────────────────────────────────────
@@ -614,16 +624,12 @@ fn main() -> anyhow::Result<()> {
             }
         }
         Some(Commands::VkInfo { path }) => {
+            if let Some(result) = audit::vk_info(&path) {
+                return result;
+            }
             let vk = latticeshield_client::identity::load_any_verifying_key(&path)?;
             let fp = latticeshield_client::identity::fingerprint(&vk);
-            let alg = vk.algorithm();
-            println!("File:        {}", path.display());
-            println!("Algorithm:   {alg}");
-            println!(
-                "Size:        {} bytes (raw verifying key)",
-                vk.as_bytes().len()
-            );
-            println!("Fingerprint: SHA-384:{fp}");
+            print_vk_info(&path, &vk.algorithm().to_string(), vk.as_bytes().len(), &fp);
             Ok(())
         }
         Some(Commands::VkShare {

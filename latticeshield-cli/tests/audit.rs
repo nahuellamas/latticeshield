@@ -253,6 +253,13 @@ fn the_expected_checkpoint_is_given_whole_and_well_formed() {
             "{stderr}"
         );
     }
+    for early in ["0", "1"] {
+        let stderr = usage(&[&id[..], &["--expect-seq", early], &head].concat());
+        assert!(
+            stderr.contains(&format!("invalid value '{early}' for '--expect-seq <N>': a checkpoint is at line 2 or later")),
+            "{stderr}"
+        );
+    }
     let stderr = usage(&[&id[..], &seq, &["--expect-head", LOG_ID]].concat());
     assert!(
         stderr.contains("for '--expect-head <HEX>': expected 96 hex digits"),
@@ -431,8 +438,8 @@ fn keygen_audit_refuses_when_any_file_exists() {
     );
 }
 
-/// The key files work in the writer, and the log can be checked while the writer has it
-/// open.
+/// The key files work in the writer, the log can be checked while the writer has it open,
+/// and only a checkpoint kept outside shows a replaced log or one cut before it.
 #[test]
 fn the_generated_keys_sign_and_check_a_log() {
     let d = tempdir().unwrap();
@@ -441,27 +448,148 @@ fn the_generated_keys_sign_and_check_a_log() {
     let slh = keys::load_signing_key(&p("audit-slh.sk")).unwrap();
     let ml = keyfile::load_signing_key(&p("audit-mldsa.sk")).unwrap();
     let keys = Arc::new(SigningKeys::new(slh, ml).unwrap());
-    let mut log = AuditLog::open(&p("audit.jsonl"), keys, TS, &mut OsRng).unwrap();
-    log.append(TS, "auth_failure", &Map::new()).unwrap();
-    let checkpoint = log.checkpoint(TS, &mut OsRng).unwrap();
-    log.append(TS, "rotation", &Map::new()).unwrap();
-    log.append(TS, "rotation", &Map::new()).unwrap();
+    let create = |name| AuditLog::open(&p(name), keys.clone(), TS, &mut OsRng).unwrap();
     let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let (id, head) = (hex(&log.state().log_id.unwrap()), hex(&checkpoint.head));
-    let expected = valid(5, 1, 3, &head, 2).replace(LOG_ID, &id);
+    let mut log = create("audit.jsonl");
+    log.append(TS, "auth_failure", &Map::new()).unwrap();
+    let first = hex(&log.checkpoint(TS, &mut OsRng).unwrap().head);
+    log.append(TS, "rotation", &Map::new()).unwrap();
+    let last = hex(&log.checkpoint(TS, &mut OsRng).unwrap().head);
+    log.append(TS, "rotation", &Map::new()).unwrap();
+    let id = hex(&log.state().log_id.unwrap());
     let witnessed = [
         "--expect-log-id",
         &id,
         "--expect-seq",
-        "3",
+        "5",
         "--expect-head",
-        &head,
+        &last,
     ];
-    for args in [VERIFY.to_vec(), [&VERIFY[..], &witnessed].concat()] {
-        assert_eq!(run(d.path(), &args), (0, expected.clone(), String::new()));
-    }
+    let witnessed = [&VERIFY[..], &witnessed].concat();
+    let passes = |args: &[&str], id: &str, expected: String| {
+        let expected = expected.replace(LOG_ID, id);
+        assert_eq!(run(d.path(), args), (0, expected, String::new()));
+    };
+    passes(&VERIFY, &id, valid(6, 2, 5, &last, 1));
+    passes(&witnessed, &id, valid(6, 2, 5, &last, 1));
     // The reader did not disturb the writer.
-    assert_eq!(log.append(TS, "rotation", &Map::new()).unwrap(), 6);
+    assert_eq!(log.append(TS, "rotation", &Map::new()).unwrap(), 7);
+    drop(log);
+
+    let whole = std::fs::read_to_string(p("audit.jsonl")).unwrap();
+    let missing = "audit.jsonl: line LINE: the expected checkpoint at line 5 is not in the log";
+    for (n, last_line, head) in [(3, 3, &first), (4, 3, &first), (5, 5, &last)] {
+        let cut: String = whole.split_inclusive('\n').take(n).collect();
+        std::fs::write(p("audit.jsonl"), cut).unwrap();
+        let n = n as u64;
+        let expected = valid(n, last_line / 2, last_line, head, n - last_line);
+        passes(&VERIFY, &id, expected.clone());
+        if n == 5 {
+            passes(&witnessed, &id, expected);
+        } else {
+            let message = missing.replace("LINE", &(n + 1).to_string());
+            refused(d.path(), &witnessed, &message);
+        }
+    }
+
+    let mut other = create("other.jsonl");
+    let other_head = hex(&other.checkpoint(TS, &mut OsRng).unwrap().head);
+    let other_id = hex(&other.state().log_id.unwrap());
+    drop(other);
+    std::fs::rename(p("other.jsonl"), p("audit.jsonl")).unwrap();
+    passes(&VERIFY, &other_id, valid(2, 1, 2, &other_head, 0));
+    refused(
+        d.path(),
+        &witnessed,
+        "audit.jsonl: line 1: the log id is not the one of the expected checkpoint",
+    );
+}
+
+/// The files of `dir` whose names are in `names`.
+fn only(dir: &Path, names: &[&str]) -> Vec<Vec<u8>> {
+    let read = |n: &&str| std::fs::read(dir.join(n)).unwrap();
+    names.iter().map(read).collect()
+}
+
+/// The last file, 2,598 bytes, does not fit in the limit of one block of 512 or 1024.
+#[test]
+fn a_key_that_cannot_be_written_changes_no_key_file() {
+    let d = tempdir().unwrap();
+    assert_eq!(run(d.path(), &["keygen", "audit", "."]).0, 0);
+    let before = snapshot(d.path());
+    let out = Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 1; exec \"$0\" \"$@\""])
+        .arg(env!("CARGO_BIN_EXE_latticeshield"))
+        .args(["keygen", "audit", ".", "--force"])
+        .current_dir(d.path())
+        .timeout(TEST_TIMEOUT)
+        .output()
+        .unwrap();
+    assert!(snapshot(d.path()) == before, "files changed");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.ends_with("audit-mldsa.vk: File too large (os error 27); no key file was changed\n"),
+        "{stderr}"
+    );
+    assert_eq!((out.status.code(), &out.stdout[..]), (Some(1), &b""[..]));
+}
+
+/// A directory at the name of a key file makes its rename fail. The order is the one of
+/// the names here: the signing keys last.
+#[test]
+fn a_key_file_that_cannot_be_replaced_names_the_ones_that_were() {
+    let order = [
+        "audit-slh.vk",
+        "audit-mldsa.vk",
+        "audit-slh.sk",
+        "audit-mldsa.sk",
+    ];
+    for (at, done) in [
+        (0, "no key file was changed"),
+        (2, "already replaced: ./audit-slh.vk, ./audit-mldsa.vk; run the command again with --force, the files may not match"),
+    ] {
+        let d = tempdir().unwrap();
+        assert_eq!(run(d.path(), &["keygen", "audit", "."]).0, 0);
+        std::fs::remove_file(d.path().join(order[at])).unwrap();
+        std::fs::create_dir(d.path().join(order[at])).unwrap();
+        let (first, rest) = (&order[..at], &order[at + 1..]);
+        let before = (only(d.path(), first), only(d.path(), rest));
+        let (code, stdout, stderr) = run(d.path(), &["keygen", "audit", ".", "--force"]);
+        assert_eq!(
+            stderr,
+            format!("Error: writing ./{}: Is a directory (os error 21); {done}\n", order[at])
+        );
+        assert_eq!((code, stdout.as_str()), (1, ""));
+        let after = (only(d.path(), first), only(d.path(), rest));
+        assert!(before.1 == after.1, "a later file changed");
+        assert!(before.0.iter().zip(&after.0).all(|(a, b)| a != b));
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 4);
+    }
+}
+
+#[test]
+fn vk_info_describes_both_audit_keys() {
+    let d = with_log(LOG);
+    let vk = keys::load_verifying_key(&d.path().join("audit-slh.vk")).unwrap();
+    let (code, stdout, stderr) = run(d.path(), &["vk-info", "audit-slh.vk"]);
+    assert_eq!((code, stderr.as_str()), (0, ""));
+    assert_eq!(
+        stdout,
+        format!(
+            "File:        audit-slh.vk\nAlgorithm:   SLH-DSA-SHA2-256s\nSize:        64 bytes (raw verifying key)\nFingerprint: SHA-384:{}\n",
+            keys::fingerprint(&vk)
+        )
+    );
+    let (code, stdout, _) = run(d.path(), &["vk-info", "audit-mldsa.vk"]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("Algorithm:   ML-DSA-87\n"), "{stdout}");
+    let sk = SlhSigningKey::generate(&mut Seeds);
+    keys::save_signing_key(&d.path().join("audit-slh.sk"), &sk).unwrap();
+    refused(
+        d.path(),
+        &["vk-info", "audit-slh.sk"],
+        "audit-slh.sk: expected a Verifying key file, found a Signing key file",
+    );
 }
 
 #[test]
@@ -488,8 +616,10 @@ fn help_describes_the_commands() {
                 "--expect-head <HEX>",
                 "<LOG>",
                 "outside this host",
+                "while another process is writing the log",
             ],
         ),
+        (&["vk-info", "--help"], &["audit-slh.vk"]),
     ] {
         let (code, stdout, _) = run(d.path(), args);
         assert_eq!(code, 0, "{args:?}");

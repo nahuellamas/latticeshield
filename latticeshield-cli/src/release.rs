@@ -127,14 +127,21 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Whether `path` is an existing file that starts as an `LSK2` or `LSA1` key file does.
 fn is_key_file(path: &Path) -> anyhow::Result<bool> {
-    if !path.is_file() {
-        return Ok(false);
-    }
+    let start = file_start(path)?;
+    Ok(start == keyfile::MAGIC || start == latticeshield_audit::keys::MAGIC)
+}
+
+/// The first bytes of a regular file, as many as the magic of a key file; none for
+/// anything else.
+pub fn file_start(path: &Path) -> anyhow::Result<Vec<u8>> {
     let mut start = Vec::new();
+    if !path.is_file() {
+        return Ok(start);
+    }
     std::fs::File::open(path)
         .and_then(|f| f.take(keyfile::MAGIC.len() as u64).read_to_end(&mut start))
         .map_err(|e| anyhow!("{}: {e}", path.display()))?;
-    Ok(start == keyfile::MAGIC || start == latticeshield_audit::keys::MAGIC)
+    Ok(start)
 }
 
 /// The file that `--force` replaces: `out`, or the file it points to when it is a symlink

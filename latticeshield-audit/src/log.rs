@@ -147,11 +147,18 @@ impl AuditLog {
             }
             (_, Err(e)) if e.kind() == io::ErrorKind::AlreadyExists => match open_file(path) {
                 Ok(file) => Self::open_existing(file, path, keys),
-                // A symlink that leads nowhere.
-                Err(again) if again.kind() == io::ErrorKind::NotFound => Err(io_error(path)(e)),
+                Err(again) if again.kind() == io::ErrorKind::NotFound && path.is_symlink() => {
+                    let why = "a symlink that points to no file";
+                    Err(io_error(path)(io::Error::new(e.kind(), why)))
+                }
                 Err(again) => Err(io_error(path)(again)),
             },
-            (_, Err(e)) => Err(io_error(path)(e)),
+            (_, Err(e)) => {
+                let why = format!(
+                    "hard link failed: {e}; creating an audit log needs a file system with hard links"
+                );
+                Err(io_error(path)(io::Error::new(e.kind(), why)))
+            }
         }
     }
 
@@ -304,7 +311,8 @@ impl AuditLog {
         let (mut bytes, good) =
             self.next_line(&state, &chain_start(&log_id), ts, GENESIS, &data)?;
         state.add(good);
-        if let (Some(data), Some(head)) = (recovered, state.head) {
+        if let Some(data) = recovered {
+            let head = state.head.expect("a genesis line gives a head");
             let (more, good) = self.next_line(&state, &head, ts, RECOVERED, data)?;
             bytes.extend(more);
             state.add(good);

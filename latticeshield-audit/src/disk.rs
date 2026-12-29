@@ -38,7 +38,7 @@ pub(crate) fn create_beside(
 /// Syncs the parent directory of `path`. Only a platform or file system that cannot
 /// sync a directory (`Unsupported`, `EINVAL`) is skipped, as `latticeshield_crypto`
 /// does for its key files.
-pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
+pub fn sync_parent(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         let parent = match path.parent() {
