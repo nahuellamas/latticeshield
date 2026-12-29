@@ -12,6 +12,7 @@
 //!
 //! The ML-DSA-87 key of a log is an `LSK2` file: use `latticeshield_crypto::keyfile`.
 
+use std::hash::{BuildHasher, RandomState};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -24,7 +25,7 @@ use slh_dsa::Sha2_256s;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::disk::sync_parent;
+use crate::disk::{create_beside, sync_parent};
 use crate::format::hex;
 
 pub const MAGIC: [u8; 4] = *b"LSA1";
@@ -92,7 +93,7 @@ impl SlhSigningKey {
     }
 
     /// `seeds` is `SK.seed | SK.prf | PK.seed`, 96 bytes.
-    fn from_seeds(seeds: &[u8]) -> Self {
+    pub(crate) fn from_seeds(seeds: &[u8]) -> Self {
         let (sk_seed, rest) = seeds.split_at(N);
         let (sk_prf, pk_seed) = rest.split_at(N);
         // The only entry point of `slh-dsa` that takes the seeds and not a rand_core 0.10
@@ -198,17 +199,16 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), KeyIoError> 
         let e = std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file path");
         io_error(path)(e)
     })?;
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(name);
-    tmp_name.push(format!(".tmp-{}", std::process::id()));
-    let tmp = path.with_file_name(tmp_name);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
-    #[cfg(not(unix))]
-    let _ = mode;
-    let mut file = options.open(&tmp).map_err(io_error(&tmp))?;
+    let (tmp, mut file) = create_beside(path, mode, || {
+        // 64 random bits: `RandomState` is the hasher the standard library seeds from the
+        // random generator of the operating system. This is a file name, not a secret.
+        let random = RandomState::new().hash_one(std::process::id());
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(".tmp-{random:016x}"));
+        tmp_name
+    })
+    .map_err(io_error(path))?;
     let written = file
         .write_all(bytes)
         .and_then(|()| file.sync_all())
@@ -221,12 +221,12 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), KeyIoError> 
 }
 
 /// Reads the regular file at `path`, at most one byte more than `limit`, into a buffer
-/// that never reallocates and is wiped on drop.
+/// that never reallocates and is wiped on drop. Also returns the length of the file.
 fn read_bounded(
     path: &Path,
     limit: usize,
     private: bool,
-) -> Result<Zeroizing<Vec<u8>>, KeyIoError> {
+) -> Result<(Zeroizing<Vec<u8>>, u64), KeyIoError> {
     let not_regular = || {
         let e = std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file");
         io_error(path)(e)
@@ -259,13 +259,17 @@ fn read_bounded(
     file.take(limit as u64 + 1)
         .read_to_end(&mut buf)
         .map_err(io_error(path))?;
-    Ok(buf)
+    Ok((buf, meta.len()))
 }
 
-fn format_error(path: &Path) -> impl FnOnce(KeyFormatError) -> KeyIoError + '_ {
-    move |reason| KeyIoError::Format {
-        path: path.to_path_buf(),
-        reason,
+/// `len` is the length of the file, of which only the start was read and decoded.
+fn format_error(path: &Path, len: u64) -> impl FnOnce(KeyFormatError) -> KeyIoError + '_ {
+    move |mut reason| {
+        if let KeyFormatError::WrongLength { actual, .. } = &mut reason {
+            *actual = usize::try_from(len).unwrap_or(usize::MAX) - HEADER_LEN;
+        }
+        let path = path.to_path_buf();
+        KeyIoError::Format { path, reason }
     }
 }
 
@@ -281,13 +285,13 @@ pub fn save_verifying_key(path: &Path, key: &SlhVerifyingKey) -> Result<(), KeyI
 
 /// Loads a signing-key file; on Unix refuses one that group or others can access.
 pub fn load_signing_key(path: &Path) -> Result<SlhSigningKey, KeyIoError> {
-    let bytes = read_bounded(path, HEADER_LEN + SIGNING_KEY_LEN, true)?;
-    decode_signing_key(&bytes).map_err(format_error(path))
+    let (bytes, len) = read_bounded(path, HEADER_LEN + SIGNING_KEY_LEN, true)?;
+    decode_signing_key(&bytes).map_err(format_error(path, len))
 }
 
 pub fn load_verifying_key(path: &Path) -> Result<SlhVerifyingKey, KeyIoError> {
-    let bytes = read_bounded(path, HEADER_LEN + VERIFYING_KEY_LEN, false)?;
-    decode_verifying_key(&bytes).map_err(format_error(path))
+    let (bytes, len) = read_bounded(path, HEADER_LEN + VERIFYING_KEY_LEN, false)?;
+    decode_verifying_key(&bytes).map_err(format_error(path, len))
 }
 
 /// The two public keys that verify a log.
@@ -307,6 +311,7 @@ impl VerifyingKeys {
 }
 
 /// The two secret keys that sign the checkpoints of a log.
+#[cfg_attr(not(unix), allow(dead_code))] // only the writer signs
 pub struct SigningKeys {
     pub(crate) slh: SlhSigningKey,
     pub(crate) ml: sig::SigningKey,

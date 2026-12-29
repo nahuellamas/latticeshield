@@ -143,3 +143,49 @@ fn unreadable_paths_and_wrong_files_name_the_path() {
         "{e:?}"
     );
 }
+
+#[test]
+fn a_wrong_length_is_the_length_of_the_file() {
+    let d = Scratch::new();
+    let vk = encode_verifying_key(&slh_key().verifying_key());
+    let sk = encode_signing_key(slh_key());
+    // 5 bytes too long, and much longer than what is read.
+    for extra in [5, 5000] {
+        let (sp, vp) = (d.path("long.sk"), d.path("long.vk"));
+        for (path, file) in [(&sp, &sk[..]), (&vp, &vk[..])] {
+            save_signing_key(path, slh_key()).unwrap(); // for the mode
+            std::fs::write(path, [file, &vec![0; extra]].concat()).unwrap();
+        }
+        let e = load_signing_key(&sp).err().unwrap().to_string();
+        let expected = format!("key file body is {} bytes, expected 128", 128 + extra);
+        assert!(e.ends_with(&expected), "{e}");
+        let e = load_verifying_key(&vp).unwrap_err().to_string();
+        let expected = format!("key file body is {} bytes, expected 64", 64 + extra);
+        assert!(e.ends_with(&expected), "{e}");
+    }
+}
+
+/// What a killed process with the same id leaves must not block a save.
+#[test]
+fn a_stale_temporary_file_does_not_block_a_save() {
+    let d = Scratch::new();
+    let stale = format!(".audit.vk.tmp-{}", std::process::id());
+    std::fs::write(d.path(&stale), b"stale").unwrap();
+    save_verifying_key(&d.path("audit.vk"), &slh_key().verifying_key()).unwrap();
+    assert_eq!(d.entries(), [stale.as_str(), "audit.vk"]);
+    assert_eq!(std::fs::read(d.path(&stale)).unwrap(), b"stale");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_key_saved_over_a_symlink_replaces_the_link_and_not_its_target() {
+    let d = Scratch::new();
+    let (target, link) = (d.path("target"), d.path("audit.sk"));
+    std::fs::write(&target, b"untouched").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    save_signing_key(&link, slh_key()).unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+    let meta = std::fs::symlink_metadata(&link).unwrap();
+    assert!(meta.file_type().is_file());
+    assert!(load_signing_key(&link).is_ok());
+}

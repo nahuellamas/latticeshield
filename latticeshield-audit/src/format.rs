@@ -19,7 +19,7 @@ pub const MAX_LINE_LEN: usize = 128 * 1024;
 pub const GENESIS: &str = "genesis";
 /// Kind of the lines that hold a signed checkpoint.
 pub const CHECKPOINT: &str = "checkpoint";
-/// Kind of the line that records the removal of an incomplete last line.
+/// Kind of the line that records a recovery.
 pub const RECOVERED: &str = "recovered";
 
 pub(crate) type Head = [u8; 48];
@@ -59,6 +59,18 @@ pub(crate) struct CheckpointData {
     pub head: String,
     pub slh_dsa: String,
     pub ml_dsa: String,
+}
+
+/// What a recovery removed.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecoveredData {
+    pub removed_bytes: u64,
+    pub removed_sha384: String,
+    /// Name of the file, next to the log, that holds the removed bytes; `null` if and
+    /// only if there were none. `deserialize_with` makes the field mandatory.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub saved_as: Option<String>,
 }
 
 /// Parses one line without its newline; `None` if it is malformed.

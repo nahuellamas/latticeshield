@@ -1,7 +1,10 @@
-//! The writer.
+//! The writer, for Unix only: it relies on `flock`, on truncation of an open file and on
+//! syncing directories.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,19 +12,21 @@ use latticeshield_crypto::sig;
 use rand_core::CryptoRngCore;
 use serde::Serialize;
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha384};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
-use crate::disk::sync_parent;
+use crate::disk::{create_beside, sync_parent};
 use crate::format::{
     chain_start, checkpoint_message, genesis_data, hex, is_utc_timestamp, Checkpoint,
-    CheckpointData, Head, Line, LogId, CHECKPOINT, CHECKPOINT_CONTEXT, GENESIS, MAX_LINE_LEN,
-    ML_DSA_CONTEXT, RECOVERED,
+    CheckpointData, Head, Line, LogId, RecoveredData, CHECKPOINT, CHECKPOINT_CONTEXT, GENESIS,
+    MAX_LINE_LEN, ML_DSA_CONTEXT, RECOVERED,
 };
 use crate::keys::SigningKeys;
 use crate::verify::{check_line, verify, Failure, FailureKind, Report};
 
-/// Error of [`AuditLog`]. After any of them but `Io` and `Broken` the file is exactly
-/// as it was.
+/// Error of [`AuditLog`]. After any of them but `Io` and `Broken` the log is exactly as
+/// it was.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum LogError {
@@ -30,9 +35,19 @@ pub enum LogError {
     #[error("{}: another writer has this log open", path.display())]
     Locked { path: PathBuf },
     /// The existing file does not verify. If the failure is
-    /// [`FailureKind::IncompleteTail`], [`AuditLog::recover`] can remove the tail.
+    /// [`FailureKind::IncompleteTail`] and there are good lines before it,
+    /// [`AuditLog::recover`] can remove the tail.
     #[error("{}: refusing to append to a damaged log: {failure}", path.display())]
     Damaged { path: PathBuf, failure: Failure },
+    /// The file is there but holds nothing: the log was truncated, or a crash came
+    /// before its first line. [`AuditLog::recover`] starts it again and records that.
+    #[error("{}: the log file is empty", path.display())]
+    Empty { path: PathBuf },
+    /// [`AuditLog::recover`] found no good line, so nothing says this is a log.
+    #[error("{}: no complete genesis line, so this is not a log to recover", path.display())]
+    NotALog { path: PathBuf },
+    #[error("{}: log file has mode {mode:o}, writable by group or others; run chmod go-w", path.display())]
+    InsecurePermissions { path: PathBuf, mode: u32 },
     #[error("`{0}` is not a UTC timestamp such as 2027-01-02T03:04:05Z")]
     InvalidTimestamp(String),
     #[error("the event kind `{0}` is reserved for the log itself")]
@@ -53,10 +68,12 @@ pub enum LogError {
 /// An audit log open for appending. Every line is written and synced
 /// (`File::sync_data`) before the call that adds it returns.
 ///
-/// On Unix the file is locked (`flock`) while it is open, so a second writer is
-/// refused; on other platforms the caller must make sure there is only one. Dropping
-/// the value without [`AuditLog::close`] loses no line, but leaves the lines after the
-/// last checkpoint unsigned.
+/// The file is locked (`flock`) while it is open, so a second writer is refused.
+/// Dropping the value without [`AuditLog::close`] loses no line, but leaves the lines
+/// after the last checkpoint unsigned.
+///
+/// The writer goes on from its own memory and does not read the file again: a change
+/// made to the file under it is found by the next verification.
 pub struct AuditLog {
     file: File,
     path: PathBuf,
@@ -66,9 +83,17 @@ pub struct AuditLog {
 }
 
 impl AuditLog {
-    /// Opens the log at `path`, or creates it with a random log id from `rng` if there
-    /// is no file or an empty one. An existing log is read and verified whole, and
-    /// refused if anything in it fails; it is not written to.
+    /// Opens the log at `path`, or creates it with a random log id from `rng` if nothing
+    /// is there. An existing log is synced, read and verified whole, and refused if
+    /// anything in it fails; it is not written to. An empty file is refused, because a
+    /// log truncated to nothing must not start again unnoticed; so is a file that group
+    /// or others can write.
+    ///
+    /// A symlink to an existing log is followed; one that leads nowhere is an error.
+    ///
+    /// A crash while a log is created can leave an empty file, which
+    /// [`AuditLog::recover`] starts again, or, if the machine itself stops, part of the
+    /// first line, which has to be removed by hand: no event was accepted yet.
     pub fn open(
         path: &Path,
         keys: Arc<SigningKeys>,
@@ -76,17 +101,35 @@ impl AuditLog {
         rng: &mut impl CryptoRngCore,
     ) -> Result<Self, LogError> {
         check_timestamp(ts)?;
-        let mut log = Self::load(path, keys, true)?;
-        log.refuse_damage()?;
-        if log.state.lines == 0 {
-            log.begin(ts, rng)?;
+        match open_file(path, false) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let file = open_file(path, true).map_err(io_error(path))?;
+                let mut log = Self::load(file, path, keys)?;
+                log.begin(ts, rng)?;
+                Ok(log)
+            }
+            result => {
+                let log = Self::load(result.map_err(io_error(path))?, path, keys)?;
+                if log.is_empty()? {
+                    let path = path.to_path_buf();
+                    return Err(LogError::Empty { path });
+                }
+                log.ready()
+            }
         }
-        Ok(log)
     }
 
-    /// Opens an existing log like [`AuditLog::open`], but if its only failure is an
-    /// incomplete last line, removes exactly that tail and appends a `recovered` line
-    /// with its length. A log without that failure is not changed.
+    /// Opens an existing log like [`AuditLog::open`], but repairs two kinds of damage
+    /// and records it in a `recovered` line; a log with neither is not changed.
+    ///
+    /// - Good lines followed by an incomplete one: the bytes of that tail are written
+    ///   and synced to a new file next to the log, `<log name>.removed-<seq>`, with the
+    ///   sequence number of the line they were (then `-2`, `-3`... if that name is
+    ///   taken), and only then removed from the log. If the call fails after that, the
+    ///   new file is the only trace of the removal.
+    /// - An empty file: it gets a genesis line. The `recovered` line has no bytes.
+    ///
+    /// A file with bytes but no good line is refused: nothing says it is a log.
     pub fn recover(
         path: &Path,
         keys: Arc<SigningKeys>,
@@ -94,56 +137,112 @@ impl AuditLog {
         rng: &mut impl CryptoRngCore,
     ) -> Result<Self, LogError> {
         check_timestamp(ts)?;
-        let mut log = Self::load(path, keys, false)?;
-        let kind = log.state.failure.map(|f| f.kind);
-        let Some(FailureKind::IncompleteTail { bytes }) = kind else {
-            log.refuse_damage()?;
-            if log.state.lines == 0 {
-                log.begin(ts, rng)?;
-            }
-            return Ok(log);
-        };
-        log.file
-            .set_len(log.state.bytes)
-            .and_then(|()| log.file.sync_all())
-            .map_err(io_error(path))?;
-        log.state.failure = None;
-        if log.state.lines == 0 {
+        let file = open_file(path, false).map_err(io_error(path))?;
+        let mut log = Self::load(file, path, keys)?;
+        let (removed, saved_as) = if log.is_empty()? {
             log.begin(ts, rng)?;
-        }
-        let mut data = Map::new();
-        data.insert("removed_bytes".into(), bytes.into());
+            (Vec::new(), None)
+        } else {
+            let kind = log.state.failure.map(|f| f.kind);
+            let Some(FailureKind::IncompleteTail { bytes }) = kind else {
+                return log.ready();
+            };
+            if log.state.lines == 0 {
+                let path = path.to_path_buf();
+                return Err(LogError::NotALog { path });
+            }
+            let mut tail = vec![0; bytes];
+            log.file
+                .read_exact_at(&mut tail, log.state.bytes)
+                .map_err(io_error(path))?;
+            let name = log.save_removed(&tail)?;
+            log.file
+                .set_len(log.state.bytes)
+                .and_then(|()| log.file.sync_all())
+                .map_err(io_error(path))?;
+            log.state.failure = None;
+            (tail, Some(name))
+        };
+        let data = RecoveredData {
+            removed_bytes: removed.len() as u64,
+            removed_sha384: hex(&Sha384::digest(&removed)),
+            saved_as,
+        };
         log.write(ts, RECOVERED, &data)?;
-        Ok(log)
+        log.ready()
     }
 
-    /// Opens, locks and verifies the file; an empty one gives an empty state.
-    fn load(path: &Path, keys: Arc<SigningKeys>, create: bool) -> Result<Self, LogError> {
-        let mut options = OpenOptions::new();
-        options.read(true).append(true).create(create);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options.open(path).map_err(io_error(path))?;
+    /// Checks, locks, syncs and verifies the file. The state of an empty one has a
+    /// failure, as the verifier refuses it.
+    fn load(file: File, path: &Path, keys: Arc<SigningKeys>) -> Result<Self, LogError> {
         let meta = file.metadata().map_err(io_error(path))?;
         if !meta.is_file() {
             let e = io::Error::new(io::ErrorKind::InvalidInput, "not a regular file");
             return Err(io_error(path)(e));
         }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o022 != 0 {
+            let path = path.to_path_buf();
+            return Err(LogError::InsecurePermissions { path, mode });
+        }
         lock(&file, path)?;
-        // Read after taking the lock: another writer may have added lines before.
-        let len = file.metadata().map_err(io_error(path))?.len();
-        let state = if len == 0 {
-            Report::default()
-        } else {
-            verify(BufReader::new(&file), keys.verifying_keys()).map_err(io_error(path))?
-        };
+        // A writer that died before its own sync leaves lines that can be read but are
+        // not on disk: they must be, before anything is built on them.
+        file.sync_all().map_err(io_error(path))?;
+        let state = verify(BufReader::new(&file), keys.verifying_keys(), None);
         Ok(Self {
             file,
             path: path.to_path_buf(),
             keys,
-            state,
+            state: state.map_err(io_error(path))?,
             broken: false,
         })
+    }
+
+    /// Whether the file, now locked, holds nothing.
+    fn is_empty(&self) -> Result<bool, LogError> {
+        let meta = self.file.metadata().map_err(io_error(&self.path))?;
+        Ok(meta.len() == 0)
+    }
+
+    /// The last step of opening an existing log: it has no failure, and its name is on
+    /// disk.
+    fn ready(self) -> Result<Self, LogError> {
+        self.refuse_damage()?;
+        self.sync_directory()?;
+        Ok(self)
+    }
+
+    /// Syncs the directory of the file itself, not of a symlink to it.
+    fn sync_directory(&self) -> Result<(), LogError> {
+        self.path
+            .canonicalize()
+            .and_then(|real| sync_parent(&real))
+            .map_err(io_error(&self.path))
+    }
+
+    /// Writes the incomplete last line to a new file next to the log and returns the
+    /// name of that file.
+    fn save_removed(&self, tail: &[u8]) -> Result<String, LogError> {
+        let real = self.path.canonicalize().map_err(io_error(&self.path))?;
+        let seq = self.state.lines + 1;
+        let mut attempt = 0;
+        let (path, mut file) = create_beside(&real, 0o600, || {
+            attempt += 1;
+            let mut name = real.file_name().unwrap_or_default().to_owned();
+            name.push(format!(".removed-{seq}"));
+            if attempt > 1 {
+                name.push(format!("-{attempt}"));
+            }
+            name
+        })
+        .map_err(io_error(&self.path))?;
+        file.write_all(tail)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| sync_parent(&path))
+            .map_err(io_error(&path))?;
+        let name = path.file_name().unwrap_or_default();
+        Ok(name.to_string_lossy().into_owned())
     }
 
     fn refuse_damage(&self) -> Result<(), LogError> {
@@ -157,11 +256,12 @@ impl AuditLog {
     }
 
     fn begin(&mut self, ts: &str, rng: &mut impl CryptoRngCore) -> Result<(), LogError> {
+        self.state = Report::default();
         let mut log_id: LogId = [0; 16];
         rng.fill_bytes(&mut log_id);
         let data = genesis_data(&log_id, self.keys.verifying_keys());
         self.write_after(&chain_start(&log_id), ts, GENESIS, &data)?;
-        sync_parent(&self.path).map_err(io_error(&self.path))
+        self.sync_directory()
     }
 
     /// Appends an event and returns its sequence number. The kinds `genesis`,
@@ -193,13 +293,13 @@ impl AuditLog {
         let (log_id, head) = self.chain();
         let seq = self.state.lines + 1;
         let message = checkpoint_message(&log_id, seq, &head);
-        let mut opt_rand = [0u8; 32];
-        rng.fill_bytes(&mut opt_rand);
+        let mut opt_rand = Zeroizing::new([0u8; 32]);
+        rng.fill_bytes(opt_rand.as_mut());
         let slh = self
             .keys
             .slh
             .0
-            .try_sign_with_context(&message, CHECKPOINT_CONTEXT, Some(&opt_rand))
+            .try_sign_with_context(&message, CHECKPOINT_CONTEXT, Some(&opt_rand[..]))
             .map(Box::new)
             .map_err(|_| LogError::SigningFailed)?;
         let ml = sig::sign(&self.keys.ml, &message, ML_DSA_CONTEXT, rng)
@@ -218,7 +318,7 @@ impl AuditLog {
     /// line already is one, no other is added.
     pub fn close(mut self, ts: &str, rng: &mut impl CryptoRngCore) -> Result<Checkpoint, LogError> {
         self.check_not_broken()?;
-        match self.state.last_checkpoint {
+        match self.state.last_checkpoint() {
             Some(last) if last.seq == self.state.lines => Ok(last),
             _ => self.checkpoint(ts, rng),
         }
@@ -270,15 +370,15 @@ impl AuditLog {
         if bytes.len() > MAX_LINE_LEN {
             return Err(LogError::LineTooLong(bytes.len()));
         }
-        let mut state = self.state.clone();
-        check_line(&bytes, &mut state, self.keys.verifying_keys()).map_err(LogError::Refused)?;
+        let good = check_line(&bytes, &self.state, self.keys.verifying_keys())
+            .map_err(LogError::Refused)?;
         bytes.push(b'\n');
         let written = self.file.write_all(&bytes);
         if let Err(e) = written.and_then(|()| self.file.sync_data()) {
             self.broken = true;
             return Err(io_error(&self.path)(e));
         }
-        self.state = state;
+        self.state.add(good);
         Ok(())
     }
 }
@@ -297,29 +397,34 @@ fn io_error(path: &Path) -> impl FnOnce(io::Error) -> LogError + '_ {
     }
 }
 
+/// Opens an existing file, or with `new` creates one that must not exist.
+fn open_file(path: &Path, new: bool) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create_new(new)
+        .mode(0o600)
+        .open(path)
+}
+
 /// Takes the writer lock, released when the file is closed (also by a crash).
 fn lock(file: &File, path: &Path) -> Result<(), LogError> {
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        // SAFETY: the descriptor belongs to `file`, which outlives the call.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::WouldBlock {
-                let path = path.to_path_buf();
-                return Err(LogError::Locked { path });
-            }
-            return Err(io_error(path)(e));
+    // SAFETY: the descriptor belongs to `file`, which outlives the call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() == io::ErrorKind::WouldBlock {
+            let path = path.to_path_buf();
+            return Err(LogError::Locked { path });
         }
+        return Err(io_error(path)(e));
     }
-    #[cfg(not(unix))]
-    let _ = (file, path);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::parse_line;
     use crate::keys::SlhSigningKey;
     use latticeshield_crypto::suite::SignatureAlgorithm;
     use rand_core::OsRng;
@@ -386,6 +491,35 @@ mod tests {
         ));
         let mut log = AuditLog::open(&path, keys, TS, &mut OsRng).unwrap();
         assert_eq!(log.append(TS, "k", &Map::new()).unwrap(), 2);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The checkpoint OpenSSL signed, in the place it was signed for: with a damaged
+    /// ML-DSA signature it is refused although the SLH-DSA one is good.
+    #[test]
+    fn a_checkpoint_with_only_the_ml_dsa_signature_wrong_is_not_written() {
+        let log: &[u8] = include_bytes!("../tests/vectors/openssl_log.jsonl");
+        let lines: Vec<&[u8]> = log.split_inclusive(|b| *b == b'\n').collect();
+        let path = scratch("ml-dsa");
+        std::fs::write(&path, lines[..3].concat()).unwrap();
+        let seeds = [[0x51; 32], [0x52; 32], [0x53; 32]].concat();
+        let ml = sig::SigningKey::from_seed(SignatureAlgorithm::MlDsa87, &[0x54; 32]).unwrap();
+        let keys = SigningKeys::new(SlhSigningKey::from_seeds(&seeds), ml).unwrap();
+        let mut log = AuditLog::open(&path, Arc::new(keys), TS, &mut OsRng).unwrap();
+        let good: Line<CheckpointData> = parse_line(&lines[3][..lines[3].len() - 1]).unwrap();
+        let mut data = good.data;
+        let last = data.ml_dsa.pop().unwrap();
+        data.ml_dsa.push(if last == '0' { '1' } else { '0' });
+        let e = log.write(TS, CHECKPOINT, &data).unwrap_err();
+        assert!(
+            matches!(e, LogError::Refused(FailureKind::BadMlDsaSignature)),
+            "{e:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), lines[..3].concat());
+        data.ml_dsa.pop();
+        data.ml_dsa.push(last);
+        log.write(TS, CHECKPOINT, &data).unwrap();
+        assert_eq!(log.state().checkpoints.len(), 1);
         std::fs::remove_file(&path).unwrap();
     }
 }

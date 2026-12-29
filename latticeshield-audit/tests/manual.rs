@@ -90,12 +90,15 @@ fn timings() {
     );
     let bytes = std::fs::read(&path).unwrap();
     let start = Instant::now();
-    let r = verify(&bytes[..], &public_keys()).unwrap();
+    let r = verify(&bytes[..], &public_keys(), None).unwrap();
     time("verifying 10,000 events and 10 checkpoints", start);
-    assert_eq!((r.failure, r.lines, r.checkpoints), (None, 10_011, 10));
+    assert_eq!(
+        (r.failure, r.lines, r.checkpoints.len()),
+        (None, 10_011, 10)
+    );
     let start = Instant::now();
     for _ in 0..100 {
-        verify(OPENSSL_LOG, &public_keys()).unwrap();
+        verify(OPENSSL_LOG, &public_keys(), None).unwrap();
     }
     println!(
         "verifying a log with one checkpoint: {:?}",

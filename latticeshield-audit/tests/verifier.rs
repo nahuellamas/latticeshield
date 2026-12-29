@@ -5,14 +5,16 @@ mod common;
 
 use common::*;
 use latticeshield_audit::keys::{decode_verifying_key, VerifyingKeys};
-use latticeshield_audit::{verify, Checkpoint, Failure, FailureKind, Report, MAX_LINE_LEN};
+use latticeshield_audit::{
+    verify, Checkpoint, ExpectedCheckpoint, Failure, FailureKind, Report, MAX_LINE_LEN,
+};
 use latticeshield_crypto::sig;
 use latticeshield_crypto::suite::SignatureAlgorithm;
 use sha2::{Digest, Sha384};
 use FailureKind as K;
 
 fn check(log: &[u8]) -> Report {
-    verify(log, &public_keys()).unwrap()
+    verify(log, &public_keys(), None).unwrap()
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -61,9 +63,8 @@ fn assert_fails(what: &str, log: &[u8], line: u64, kind: FailureKind) {
     let r = check(log);
     assert_eq!(r.failure, Some(Failure { line, kind }), "{what}");
     assert_eq!(r.lines, line - 1, "{what}");
-    let checkpoints = u64::from(line > CHECKPOINT_LINE);
-    assert_eq!(r.checkpoints, checkpoints, "{what}");
-    assert_eq!(r.last_checkpoint.is_some(), checkpoints == 1, "{what}");
+    let checkpoints = usize::from(line > CHECKPOINT_LINE);
+    assert_eq!(r.checkpoints.len(), checkpoints, "{what}");
 }
 
 /// The good log with `change` applied to line `line` (from 1).
@@ -86,11 +87,10 @@ fn a_log_signed_by_openssl_verifies() {
     let expected = Report {
         lines: LINES,
         bytes: OPENSSL_LOG.len() as u64,
-        checkpoints: 1,
-        last_checkpoint: Some(Checkpoint {
+        checkpoints: vec![Checkpoint {
             seq: 4,
             head: heads[3],
-        }),
+        }],
         log_id: Some(LOG_ID),
         head: Some(heads[5]),
         failure: None,
@@ -193,7 +193,7 @@ fn removed_repeated_and_reordered_lines() {
     let r = check(&no_checkpoint);
     let (line, kind) = (4, seq(4, 5));
     assert_eq!(r.failure, Some(Failure { line, kind }));
-    assert_eq!((r.lines, r.checkpoints), (3, 0));
+    assert_eq!((r.lines, r.checkpoints.len()), (3, 0));
     // An inserted line that carries the right sequence number.
     let inserted = edit(&|l| {
         l.truncate(4);
@@ -264,9 +264,9 @@ fn a_log_made_with_other_keys_is_refused_at_its_first_line() {
     ] {
         let keys = keys.unwrap();
         assert_ne!(keys, good);
-        let r = verify(OPENSSL_LOG, &keys).unwrap();
+        let r = verify(OPENSSL_LOG, &keys, None).unwrap();
         assert_eq!(r.failure, Some(Failure { line: 1, kind }));
-        assert_eq!((r.lines, r.checkpoints, r.head), (0, 0, None));
+        assert_eq!((r.lines, r.checkpoints.len(), r.head), (0, 0, None));
     }
 }
 
@@ -304,7 +304,7 @@ fn a_log_cut_at_a_line_boundary_is_a_shorter_log_and_elsewhere_incomplete() {
         assert_eq!((r.lines, r.bytes), (n as u64, log.len() as u64));
         let covered = (n >= 4).then_some(3);
         assert_eq!(r.covered_seq(), covered, "{n} lines");
-        assert_eq!(r.checkpoints, u64::from(n >= 4));
+        assert_eq!(r.checkpoints.len(), usize::from(n >= 4));
         assert_eq!(r.unsigned_lines(), [1, 2, 3, 0, 1][n - 1]);
         for bytes in [1, lines[n - 1].len() / 2, lines[n - 1].len()] {
             let cut = [&join(&lines[..n - 1]), &lines[n - 1].as_bytes()[..bytes]].concat();
@@ -379,19 +379,24 @@ fn the_longest_line_is_accepted_and_one_byte_more_is_not() {
     assert_fails("longest", &long[..long.len() - 2], 6, kind);
 }
 
-/// Flips byte `at` with each mask: the log must not keep its line count and head.
+/// Flips byte `at` with each mask: the failure is at the line of that byte or at the
+/// next one. Only a change to the last line can pass, and then the head differs.
 fn flip_byte(at: usize, good: &Report, keys: &VerifyingKeys) {
+    let line = 1 + OPENSSL_LOG[..at].iter().filter(|b| **b == b'\n').count() as u64;
     for mask in [0x01, 0x20, 0x80] {
         let mut log = OPENSSL_LOG.to_vec();
         log[at] ^= mask;
-        let r = verify(&log[..], keys).unwrap();
-        assert!(
-            r.failure.is_some() || (r.lines, r.head) != (good.lines, good.head),
-            "byte {at} ^ {mask:#x}: {r:?}"
-        );
-        // Only the last line can change without a failure.
-        let last_line = OPENSSL_LOG.len() - good_lines()[4].len() - 1;
-        assert!(r.failure.is_some() || at >= last_line, "byte {at}: {r:?}");
+        let r = verify(&log[..], keys, None).unwrap();
+        match r.failure {
+            Some(f) => assert!(
+                f.line == line || f.line == line + 1,
+                "byte {at} of line {line} ^ {mask:#x}: {f:?}"
+            ),
+            None => {
+                assert_eq!((line, r.lines), (LINES, LINES), "byte {at} ^ {mask:#x}");
+                assert_ne!(r.head, good.head, "byte {at} ^ {mask:#x}");
+            }
+        }
     }
 }
 
@@ -452,4 +457,123 @@ fn the_report_says_what_it_cannot_see() {
     ] {
         assert!(text.contains(part), "{part:?} not in: {text}");
     }
+}
+
+/// The line a recovery writes, as line 6 of the good log.
+fn with_recovered(data: &str) -> Vec<u8> {
+    let mut lines = good_lines();
+    lines.push(event(6, data).replace("\"kind\":\"k\"", "\"kind\":\"recovered\""));
+    chain_again(&LOG_ID, &mut lines);
+    join(&lines)
+}
+
+#[test]
+fn a_recovered_line_has_exactly_its_fields() {
+    let sha = "ab".repeat(48);
+    let good =
+        format!(r#"{{"removed_bytes":7,"removed_sha384":"{sha}","saved_as":"log.removed-6"}}"#);
+    let empty = format!(r#"{{"removed_bytes":0,"removed_sha384":"{sha}","saved_as":null}}"#);
+    for data in [&good, &empty] {
+        let r = check(&with_recovered(data));
+        assert_eq!((r.failure, r.lines), (None, 6), "{data}");
+    }
+    for (what, data) in [
+        ("no fields", "{}".into()),
+        ("unknown field", good.replacen('{', r#"{"x":1,"#, 1)),
+        (
+            "repeated field",
+            good.replacen('{', r#"{"removed_bytes":7,"#, 1),
+        ),
+        ("no length", good.replacen(r#""removed_bytes":7,"#, "", 1)),
+        (
+            "no hash",
+            good.replacen(&format!(r#""removed_sha384":"{sha}","#), "", 1),
+        ),
+        (
+            "no file name",
+            good.replacen(r#","saved_as":"log.removed-6""#, "", 1),
+        ),
+        (
+            "no file name, no bytes",
+            empty.replacen(r#","saved_as":null"#, "", 1),
+        ),
+        ("negative length", good.replacen(":7", ":-7", 1)),
+        ("short hash", good.replacen("\"abab", "\"ab", 1)),
+        ("upper-case hash", good.replacen("\"ab", "\"AB", 1)),
+        ("bytes that were not saved", empty.replacen(":0", ":7", 1)),
+        ("a file for no bytes", good.replacen(":7", ":0", 1)),
+    ] {
+        assert_fails(what, &with_recovered(&data), 6, K::MalformedLine);
+    }
+}
+
+#[test]
+fn an_expected_checkpoint_must_be_in_the_log() {
+    let good = check(OPENSSL_LOG);
+    let expected = ExpectedCheckpoint {
+        log_id: LOG_ID,
+        checkpoint: good.checkpoints[0],
+    };
+    let at = |seq| ExpectedCheckpoint {
+        checkpoint: Checkpoint {
+            seq,
+            ..expected.checkpoint
+        },
+        ..expected
+    };
+    let check = |log: &[u8], e: &ExpectedCheckpoint| verify(log, &public_keys(), Some(e)).unwrap();
+    assert_eq!(check(OPENSSL_LOG, &expected), good, "present");
+    let lines = good_lines();
+    let fails = |what: &str, log: &[u8], e: &ExpectedCheckpoint, line, kind| {
+        let r = check(log, e);
+        assert_eq!(r.failure, Some(Failure { line, kind }), "{what}");
+        assert_eq!(r.lines, line - 1, "{what}");
+        assert_eq!(r.checkpoints.len(), usize::from(line > 4), "{what}");
+    };
+    let missing = |seq| K::ExpectedCheckpointMissing { seq };
+    // Cut before the checkpoint; cut after an earlier one than the witnessed.
+    fails("cut", &join(&lines[..3]), &expected, 4, missing(4));
+    fails("cut later", OPENSSL_LOG, &at(9), 6, missing(9));
+    fails("not a checkpoint", OPENSSL_LOG, &at(3), 3, missing(3));
+    fails("not a checkpoint", OPENSSL_LOG, &at(5), 5, missing(5));
+    fails("no such line", OPENSSL_LOG, &at(0), 6, missing(0));
+    // Valid signatures over another past: what a stolen key can make.
+    let mut other_head = expected;
+    other_head.checkpoint.head[47] ^= 1;
+    fails(
+        "head",
+        OPENSSL_LOG,
+        &other_head,
+        4,
+        K::UnexpectedCheckpointHead,
+    );
+    // Another log with the same keys.
+    let mut other_id = expected;
+    other_id.log_id[0] ^= 1;
+    fails("log id", OPENSSL_LOG, &other_id, 1, K::UnexpectedLogId);
+    // A damaged line is reported as such, not as a difference with the expectation.
+    let log = changed(2, |l| l.replace("192.0.2.7", "192.0.2.9"));
+    fails("damaged", &log, &expected, 3, K::WrongPrev);
+}
+
+/// Pins the limits OVERVIEW.md states.
+#[test]
+fn what_passes_with_another_head() {
+    let good = check(OPENSSL_LOG);
+    let mut lines = good_lines()[..4].to_vec();
+    lines[3].push(' ');
+    let r = check(&join(&lines));
+    assert_eq!((r.failure, r.covered_seq()), (None, Some(3)));
+    assert_ne!(r.head, check(&join(&good_lines()[..4])).head);
+    // A final checkpoint renamed to an ordinary event: fewer covered lines.
+    lines[3] = good_lines()[3].replace("\"checkpoint\"", "\"checkpoinx\"");
+    let r = check(&join(&lines));
+    assert_eq!((r.failure, r.lines, r.covered_seq()), (None, 4, None));
+    // Repeated keys inside the data of an event.
+    let mut lines = good_lines();
+    lines.push(event(6, r#"{"a":1,"a":2}"#));
+    chain_again(&LOG_ID, &mut lines);
+    let r = check(&join(&lines));
+    assert_eq!((r.failure, r.lines), (None, 6));
+    assert_eq!(r.checkpoints, good.checkpoints);
 }

@@ -22,9 +22,9 @@ pub const LINES: u64 = 5;
 pub const ML_SEED: [u8; 32] = [0x54; 32];
 
 /// "Random" bytes taken from a list.
-struct Bytes(Vec<u8>);
+pub struct Seeds(Vec<u8>);
 
-impl RngCore for Bytes {
+impl RngCore for Seeds {
     fn next_u32(&mut self) -> u32 {
         unimplemented!()
     }
@@ -41,15 +41,43 @@ impl RngCore for Bytes {
         Ok(())
     }
 }
-impl CryptoRng for Bytes {}
+impl CryptoRng for Seeds {}
+
+impl Seeds {
+    /// What generates the SLH-DSA key of `OPENSSL_LOG`.
+    pub fn of_openssl_log() -> Self {
+        Self([[0x51; 32], [0x52; 32], [0x53; 32]].concat())
+    }
+}
+
+/// A generator whose output depends only on how many bytes were taken before.
+#[derive(Clone, Default)]
+pub struct Counting(pub usize);
+
+impl RngCore for Counting {
+    fn next_u32(&mut self) -> u32 {
+        unimplemented!()
+    }
+    fn next_u64(&mut self) -> u64 {
+        unimplemented!()
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for b in dest {
+            *b = (self.0 * 167 + 13) as u8;
+            self.0 += 1;
+        }
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+impl CryptoRng for Counting {}
 
 /// The SLH-DSA key of `OPENSSL_LOG`, generated once per test binary.
 pub fn slh_key() -> &'static SlhSigningKey {
     static KEY: OnceLock<SlhSigningKey> = OnceLock::new();
-    KEY.get_or_init(|| {
-        let seeds = [[0x51; 32], [0x52; 32], [0x53; 32]].concat();
-        SlhSigningKey::generate(&mut Bytes(seeds))
-    })
+    KEY.get_or_init(|| SlhSigningKey::generate(&mut Seeds::of_openssl_log()))
 }
 
 pub fn ml_key() -> sig::SigningKey {

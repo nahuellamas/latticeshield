@@ -11,8 +11,8 @@ use thiserror::Error;
 
 use crate::format::{
     chain_next, chain_start, checkpoint_message, genesis_data, hex, parse_line, unhex, Checkpoint,
-    CheckpointData, GenesisData, Head, LogId, CHECKPOINT, CHECKPOINT_CONTEXT, GENESIS,
-    MAX_LINE_LEN, ML_DSA_CONTEXT,
+    CheckpointData, GenesisData, Head, LogId, RecoveredData, CHECKPOINT, CHECKPOINT_CONTEXT,
+    GENESIS, MAX_LINE_LEN, ML_DSA_CONTEXT, RECOVERED,
 };
 use crate::keys::VerifyingKeys;
 
@@ -46,9 +46,26 @@ pub enum FailureKind {
     WrongSlhDsaKey,
     #[error("the log was made with another ML-DSA key")]
     WrongMlDsaKey,
+    /// The caller's [`ExpectedCheckpoint`] belongs to another log.
+    #[error("the log id is not the one of the expected checkpoint")]
+    UnexpectedLogId,
+    /// The log ends before the expected checkpoint, or the line there is not one.
+    #[error("the expected checkpoint at line {seq} is not in the log")]
+    ExpectedCheckpointMissing { seq: u64 },
+    /// The checkpoint there has valid signatures but covers other lines: the past was
+    /// rewritten and signed again.
+    #[error("the checkpoint covers other lines than the expected one")]
+    UnexpectedCheckpointHead,
     /// The file does not end with a newline: what a crash during a write leaves.
     #[error("incomplete last line of {bytes} bytes")]
     IncompleteTail { bytes: usize },
+}
+
+/// A checkpoint of a log as it was kept outside the host, to compare the log with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpectedCheckpoint {
+    pub log_id: [u8; 16],
+    pub checkpoint: Checkpoint,
 }
 
 /// The first problem found; the verifier stops there.
@@ -69,9 +86,8 @@ pub struct Report {
     pub lines: u64,
     /// Their length in bytes, newlines included.
     pub bytes: u64,
-    pub checkpoints: u64,
-    /// The last checkpoint, both of whose signatures are valid.
-    pub last_checkpoint: Option<Checkpoint>,
+    /// Every checkpoint, in order; both signatures of each are valid.
+    pub checkpoints: Vec<Checkpoint>,
     /// From the genesis line; `None` if there is no good one.
     pub log_id: Option<[u8; 16]>,
     /// Chain value after the last good line.
@@ -80,26 +96,52 @@ pub struct Report {
 }
 
 impl Report {
+    pub fn last_checkpoint(&self) -> Option<Checkpoint> {
+        self.checkpoints.last().copied()
+    }
+
     /// Sequence number of the last line covered by a valid checkpoint.
     pub fn covered_seq(&self) -> Option<u64> {
-        self.last_checkpoint.map(|c| c.seq - 1)
+        self.last_checkpoint().map(|c| c.seq - 1)
     }
 
     /// Good lines after the last checkpoint: chained but not signed yet, so whoever can
     /// write the file could have written them.
     pub fn unsigned_lines(&self) -> u64 {
-        self.lines - self.last_checkpoint.map_or(0, |c| c.seq)
+        self.lines - self.last_checkpoint().map_or(0, |c| c.seq)
     }
+
+    pub(crate) fn add(&mut self, line: GoodLine) {
+        self.lines += 1;
+        self.bytes += line.bytes;
+        self.log_id = Some(line.log_id);
+        self.head = Some(line.head);
+        self.checkpoints.extend(line.checkpoint);
+    }
+}
+
+/// What a line that passed [`check_line`] adds to a [`Report`].
+pub(crate) struct GoodLine {
+    bytes: u64,
+    log_id: LogId,
+    head: Head,
+    checkpoint: Option<Checkpoint>,
 }
 
 /// Reads a log and checks every line, the chain and every checkpoint, stopping at the
 /// first failure. The only error is one of the reader. It never holds more than one
-/// line of at most [`MAX_LINE_LEN`] bytes, plus its parsed form.
+/// line of at most [`MAX_LINE_LEN`] bytes, its parsed form, and the checkpoints of the
+/// report (about 60 bytes for each 69 KB of log).
 ///
-/// A log cut at the end of a line is a shorter good log: nothing in the file shows that
-/// lines were lost after it. Compare [`Report::last_checkpoint`] with a copy kept
-/// outside the host.
-pub fn verify(mut reader: impl BufRead, keys: &VerifyingKeys) -> io::Result<Report> {
+/// A log cut at the end of a line is a shorter good log, and whoever has the signing
+/// keys can sign another past: nothing in the file shows either. With `expected`, a
+/// checkpoint kept outside the host, the log must also have that log id and, at that
+/// sequence number, a valid checkpoint with that head.
+pub fn verify(
+    mut reader: impl BufRead,
+    keys: &VerifyingKeys,
+    expected: Option<&ExpectedCheckpoint>,
+) -> io::Result<Report> {
     let mut report = Report::default();
     let mut line = Vec::new();
     loop {
@@ -108,7 +150,10 @@ pub fn verify(mut reader: impl BufRead, keys: &VerifyingKeys) -> io::Result<Repo
         Read::take(&mut reader, limit).read_until(b'\n', &mut line)?;
         let result = if line.last() == Some(&b'\n') {
             line.pop();
-            check_line(&line, &mut report, keys)
+            check_line(&line, &report, keys).and_then(|good| {
+                check_expected(&good, report.lines + 1, expected)?;
+                Ok(good)
+            })
         } else if line.len() > MAX_LINE_LEN {
             Err(FailureKind::LineTooLong)
         } else if !line.is_empty() {
@@ -116,23 +161,56 @@ pub fn verify(mut reader: impl BufRead, keys: &VerifyingKeys) -> io::Result<Repo
         } else if report.lines == 0 {
             Err(FailureKind::MissingGenesis)
         } else {
-            return Ok(report);
+            match expected.map(|e| e.checkpoint.seq) {
+                // The lines that are there were compared one by one.
+                Some(seq) if !(1..=report.lines).contains(&seq) => {
+                    Err(FailureKind::ExpectedCheckpointMissing { seq })
+                }
+                _ => return Ok(report),
+            }
         };
-        if let Err(kind) = result {
-            let line = report.lines + 1;
-            report.failure = Some(Failure { line, kind });
-            return Ok(report);
+        match result {
+            Ok(good) => report.add(good),
+            Err(kind) => {
+                let line = report.lines + 1;
+                report.failure = Some(Failure { line, kind });
+                return Ok(report);
+            }
         }
     }
 }
 
+/// Compares line number `seq`, already checked, with the caller's expectation.
+fn check_expected(
+    line: &GoodLine,
+    seq: u64,
+    expected: Option<&ExpectedCheckpoint>,
+) -> Result<(), FailureKind> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    if line.log_id != expected.log_id {
+        return Err(FailureKind::UnexpectedLogId);
+    }
+    if seq != expected.checkpoint.seq {
+        return Ok(());
+    }
+    match line.checkpoint {
+        None => Err(FailureKind::ExpectedCheckpointMissing { seq }),
+        Some(found) if found.head != expected.checkpoint.head => {
+            Err(FailureKind::UnexpectedCheckpointHead)
+        }
+        Some(_) => Ok(()),
+    }
+}
+
 /// Checks `bytes`, a line without its newline, as the one after those `report`
-/// describes, and adds it to `report`, which is unchanged on failure.
+/// describes.
 pub(crate) fn check_line(
     bytes: &[u8],
-    report: &mut Report,
+    report: &Report,
     keys: &VerifyingKeys,
-) -> Result<(), FailureKind> {
+) -> Result<GoodLine, FailureKind> {
     use FailureKind as K;
     let line = parse_line::<Map<String, Value>>(bytes).ok_or(K::MalformedLine)?;
     let seq = report.lines + 1;
@@ -171,16 +249,28 @@ pub(crate) fn check_line(
             return Err(K::WrongMlDsaKey);
         }
     }
+    let mut checkpoint = None;
     if line.kind == CHECKPOINT {
         check_checkpoint(bytes, &log_id, seq, &before, keys)?;
-        report.checkpoints += 1;
-        report.last_checkpoint = Some(Checkpoint { seq, head: before });
+        checkpoint = Some(Checkpoint { seq, head: before });
     }
-    report.lines = seq;
-    report.bytes += bytes.len() as u64 + 1;
-    report.log_id = Some(log_id);
-    report.head = Some(chain_next(&before, bytes));
-    Ok(())
+    if line.kind == RECOVERED {
+        check_recovered(bytes).ok_or(K::MalformedLine)?;
+    }
+    Ok(GoodLine {
+        bytes: bytes.len() as u64 + 1,
+        log_id,
+        head: chain_next(&before, bytes),
+        checkpoint,
+    })
+}
+
+/// The form of a `recovered` line; whether the saved file is there is not checked.
+fn check_recovered(bytes: &[u8]) -> Option<()> {
+    let data = parse_line::<RecoveredData>(bytes)?.data;
+    let hash_len = unhex(&data.removed_sha384)?.len();
+    (hash_len == size_of::<Head>() && data.saved_as.is_none() == (data.removed_bytes == 0))
+        .then_some(())
 }
 
 fn check_checkpoint(
@@ -218,15 +308,13 @@ fn check_checkpoint(
 /// A summary for a person, with the limits of what the file alone can show.
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            lines, checkpoints, ..
-        } = self;
+        let (lines, checkpoints) = (self.lines, self.checkpoints.len());
         write!(f, "{lines} lines, {checkpoints} checkpoint(s), ")?;
         match self.failure {
             Some(failure) => writeln!(f, "then FAILED at {failure}")?,
             None => writeln!(f, "no failure")?,
         }
-        match self.last_checkpoint {
+        match self.last_checkpoint() {
             Some(Checkpoint { seq, head }) => writeln!(
                 f,
                 "lines 1 to {} are covered by the checkpoint at line {seq}, head {}; \
