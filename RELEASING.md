@@ -71,7 +71,7 @@ Replace `<tag>` with the release tag, for example `v0.5.0`, and `<commit>` with 
    latticeshield release sign --sk ./release-key/release.sk --tag <tag> checksums.txt
    ```
 
-   This writes `checksums.txt.sig`. Work on the machine's own disk: on a FAT or exFAT drive, typical of USB drives, the command fails unless you add `--force`, which also replaces an existing signature file.
+   This writes `checksums.txt.sig`. It refuses to replace an existing file unless you add `--force`, and even then never replaces the signed file or a LatticeShield key file. Work on the machine's own disk, where the signature appears complete or not at all. On a FAT or exFAT drive, typical of USB drives, the command works without `--force` too, but then it writes straight into the new file: if it is killed at that moment, it can leave an incomplete signature. `release verify` (step 7) refuses such a file; delete it and sign again.
 
 7. **Still offline, verify the signature.** *Protects against: publishing a signature made with the wrong key, tag or file.*
 
