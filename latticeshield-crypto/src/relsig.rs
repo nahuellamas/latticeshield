@@ -4,7 +4,8 @@
 //! Layout: `magic "LSS1" (4 B) | algorithm id u8 | key id (48 B) | tag length u8 | tag |
 //! signature`. The only algorithm id accepted is `0x02`, ML-DSA-87, numbered as in
 //! [`crate::keyfile`]. The key id is the SHA-384 fingerprint of the signer's verifying-key
-//! file. The tag is 1 to 64 bytes of `[A-Za-z0-9._+-]`.
+//! file. The tag is 1 to 64 bytes of `[A-Za-z0-9._+-]`
+//! and does not start with `-`, which would read as a command-line option.
 //!
 //! The signed message, under [`RELEASE_CONTEXT`], is `tag length u8 | tag | file`, with the
 //! exact bytes of the file: an old file with its old signature is not a new release. The
@@ -28,9 +29,13 @@ const ALGORITHM_ID: u8 = 0x02;
 /// Everything before the tag.
 const HEADER_LEN: usize = MAGIC.len() + 1 + KEY_ID_LEN + 1;
 
+const SIGNATURE_LEN: usize = SuiteId::P384MlKem1024.params().signature_len;
+/// Length of a file of the layout before the tag was added; a tagged file is longer.
+const UNTAGGED_FILE_LEN: usize = HEADER_LEN - 1 + SIGNATURE_LEN;
+
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum ReleaseSigError {
-    #[error("a release tag is 1 to 64 characters of A-Z, a-z, 0-9 and . _ + -")]
+    #[error("a release tag is 1 to 64 characters of A-Z, a-z, 0-9 and . _ + -, and does not start with -")]
     InvalidTag,
     #[error("this is an {0} key: releases are signed with ML-DSA-87")]
     UnsupportedKey(SignatureAlgorithm),
@@ -43,6 +48,9 @@ pub enum ReleaseSigError {
     /// `expected` is the length for the tag length stored in the file.
     #[error("malformed release signature file: {actual} bytes, expected {expected}")]
     WrongLength { expected: usize, actual: usize },
+    /// The layout before the tag was added: `LSS1 | 0x02 | key id | signature`.
+    #[error("this is the earlier release signature format, without a tag: sign the file again with --tag")]
+    Untagged,
     #[error("malformed release signature file: it holds an invalid release tag")]
     MalformedTag,
     /// Fingerprints of the key named in the signature file and of the given key.
@@ -66,6 +74,7 @@ fn check_key(alg: SignatureAlgorithm) -> Result<(), ReleaseSigError> {
 
 fn is_tag(tag: &[u8]) -> bool {
     (1..=MAX_TAG_LEN).contains(&tag.len())
+        && tag[0] != b'-'
         && tag
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(b))
@@ -134,9 +143,12 @@ pub fn verify(
     if header[0] != ALGORITHM_ID {
         return Err(ReleaseSigError::UnsupportedAlgorithm(header[0]));
     }
+    if signature_file.len() == UNTAGGED_FILE_LEN {
+        return Err(ReleaseSigError::Untagged);
+    }
     let signer = &header[1..1 + KEY_ID_LEN];
     let tag_len = usize::from(header[1 + KEY_ID_LEN]);
-    let expected = HEADER_LEN + tag_len + SuiteId::P384MlKem1024.params().signature_len;
+    let expected = HEADER_LEN + tag_len + SIGNATURE_LEN;
     let wrong_length = ReleaseSigError::WrongLength {
         expected,
         actual: signature_file.len(),

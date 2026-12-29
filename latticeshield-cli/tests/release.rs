@@ -275,6 +275,15 @@ fn a_malformed_signature_file_is_refused() {
             "checksums.txt.sig: malformed release signature file: shorter than its header",
         );
     }
+    // The layout before the tag was added: no tag length and no tag.
+    let untagged = [&original[..53], &original[BODY_AT..]].concat();
+    assert_eq!(untagged.len(), 4680);
+    std::fs::write(&path, untagged).unwrap();
+    refused(
+        d.path(),
+        &VERIFY,
+        "checksums.txt.sig: this is the earlier release signature format, without a tag: sign the file again with --tag",
+    );
     let mut bad_tag = original.clone();
     bad_tag[54] = 0x1b;
     std::fs::write(&path, bad_tag).unwrap();
@@ -356,15 +365,16 @@ fn the_tag_is_required_and_checked() {
 
     let d = with_signature();
     let long = "a".repeat(65);
-    for tag in ["", "v1 ", "v1/2", "vé", &long] {
+    for tag in ["", "v1 ", "v1/2", "vé", "-v1", "--force", &long] {
+        let tag = format!("--tag={tag}");
         for args in [
-            [&SIGN[..6], &[tag, "--out", "new.sig"]].concat(),
-            [&VERIFY[..6], &[tag]].concat(),
+            [&SIGN[..5], &[&tag, "--out", "new.sig"]].concat(),
+            [&VERIFY[..5], &[&tag]].concat(),
         ] {
             refused(
                 d.path(),
                 &args,
-                "--tag: a release tag is 1 to 64 characters of A-Z, a-z, 0-9 and . _ + -",
+                "--tag: a release tag is 1 to 64 characters of A-Z, a-z, 0-9 and . _ + -, and does not start with -",
             );
         }
     }
@@ -540,21 +550,105 @@ fn force_replaces_the_old_signature_instead_of_writing_into_it() {
     assert_eq!(snapshot(d.path()).len(), 5, "a temporary file was left");
 }
 
+/// Whether a file can be created in `dir` although its mode forbids it (root).
+fn still_writable(dir: &Path) -> bool {
+    let probe = dir.join("probe");
+    std::fs::write(&probe, b"").is_ok_and(|()| std::fs::remove_file(&probe).is_ok())
+}
+
+/// A symlink given as `--out` stays a link: the file it points to is replaced.
+#[test]
+fn force_writes_through_a_symlink() {
+    let d = with_signature();
+    let store = d.path().join("store");
+    std::fs::create_dir(&store).unwrap();
+    let (link, target) = (d.path().join("checksums.txt.sig"), store.join("real.sig"));
+    std::fs::rename(&link, &target).unwrap();
+    std::os::unix::fs::symlink("store/real.sig", &link).unwrap();
+    let old = std::fs::read(&target).unwrap();
+    let (code, stdout, stderr) = run(d.path(), &[&SIGN[..], &["--force"]].concat());
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains("Signature:   checksums.txt.sig\n"),
+        "{stdout}"
+    );
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        Path::new("store/real.sig")
+    );
+    assert!(std::fs::read(&target).unwrap() != old, "target not updated");
+    assert_eq!(std::fs::read_dir(&store).unwrap().count(), 1);
+    assert_eq!(run(d.path(), &VERIFY).0, 0);
+}
+
+#[test]
+fn force_refuses_a_destination_that_is_not_a_regular_file() {
+    let d = with_key();
+    let other = tempdir().unwrap();
+    let path = |n: &str| other.path().join(n);
+    std::fs::create_dir(path("dir")).unwrap();
+    std::os::unix::fs::symlink("missing", path("dangling")).unwrap();
+    let made = Command::new("mkfifo").arg(path("fifo")).output().unwrap();
+    assert!(made.status.success(), "{made:?}");
+    for (name, why) in [
+        ("dir", "it is not a regular file"),
+        ("fifo", "it is not a regular file"),
+        ("dangling", "it is a symlink that points to no file"),
+    ] {
+        let out = path(name).to_str().unwrap().to_string();
+        let kind = || std::fs::symlink_metadata(&out).unwrap().file_type();
+        let before = kind();
+        refused(
+            d.path(),
+            &[&SIGN[..], &["--force", "--out", &out]].concat(),
+            &format!("refusing to overwrite {out}: {why}; nothing was written"),
+        );
+        assert_eq!(kind(), before, "{name}");
+        assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 3);
+    }
+}
+
+/// A new signature follows the umask; a replaced one keeps its permission bits.
+#[test]
+fn signature_permissions() {
+    let d = with_key();
+    let sig = d.path().join("checksums.txt.sig");
+    let mode = || std::fs::metadata(&sig).unwrap().permissions().mode() & 0o777;
+    let out = Command::new("sh")
+        .args(["-c", "umask 027; exec \"$0\" \"$@\""])
+        .arg(env!("CARGO_BIN_EXE_latticeshield"))
+        .args(SIGN)
+        .current_dir(d.path())
+        .timeout(TEST_TIMEOUT)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(mode(), 0o640);
+    for bits in [0o600, 0o444, 0o664] {
+        std::fs::set_permissions(&sig, std::fs::Permissions::from_mode(bits)).unwrap();
+        let old = std::fs::read(&sig).unwrap();
+        assert_eq!(run(d.path(), &[&SIGN[..], &["--force"]].concat()).0, 0);
+        assert!(std::fs::read(&sig).unwrap() != old, "not replaced");
+        assert_eq!(mode(), bits, "{bits:o}");
+    }
+}
+
 /// `refused` compares the whole tree: no signature and no temporary file is left.
 #[test]
 fn a_failed_write_leaves_everything_as_it_was() {
     let d = with_signature();
     let ro = d.path().join("ro");
     std::fs::create_dir(&ro).unwrap();
-    std::fs::create_dir(d.path().join("dir")).unwrap();
     std::fs::copy(d.path().join("checksums.txt.sig"), ro.join("old.sig")).unwrap();
     std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
-    for (out, why) in [
-        ("dir", "Is a directory (os error 21)"),
-        ("missing/new.sig", "No such file or directory (os error 2)"),
-        ("ro/new.sig", "Permission denied (os error 13)"),
-        ("ro/old.sig", "Permission denied (os error 13)"),
-    ] {
+    let mut cases = vec![("missing/new.sig", "No such file or directory (os error 2)")];
+    if still_writable(&ro) {
+        eprintln!("skipped: a 0555 directory is still writable (running as root)");
+    } else {
+        cases.push(("ro/new.sig", "Permission denied (os error 13)"));
+        cases.push(("ro/old.sig", "Permission denied (os error 13)"));
+    }
+    for (out, why) in cases {
         refused(
             d.path(),
             &[&SIGN[..], &["--force", "--out", out]].concat(),

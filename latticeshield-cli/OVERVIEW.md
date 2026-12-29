@@ -21,14 +21,14 @@ latticeshield-cli is a thin front-door for the whole system. It does not run any
 ## Offline Release Signature
 
 - `latticeshield keygen release <dir>` creates `release.sk` (secret, mode 0600) and `release.vk` (public). They are always ML-DSA-87. Run it on an offline machine and keep `release.sk` there; no CI job needs it.
-- `latticeshield release sign --sk release.sk --tag v0.5.0 checksums.txt` writes `checksums.txt.sig` (`--out` names another file). It signs the release tag together with the exact bytes of the file, up to 16 MiB. It refuses to replace an existing file unless `--force`, and even then never writes over the signed file or any LatticeShield key file. The signature appears complete or not at all.
+- `latticeshield release sign --sk release.sk --tag v0.5.0 checksums.txt` writes `checksums.txt.sig` (`--out` names another file). It signs the release tag together with the exact bytes of the file, up to 16 MiB. It refuses to replace an existing file unless `--force`, and even then never writes over the signed file or any LatticeShield key file. The signature appears complete or not at all. If the command is killed while it writes, it can leave a hidden file named `.<name>.tmp-<pid>-<nanos>` next to the signature: it may already be a complete, valid signature, and it is safe to delete.
 - `latticeshield release verify --vk release.vk --tag v0.5.0 checksums.txt` reads `checksums.txt.sig` (`--sig` names another file). `--tag` is the release you mean to install, so an old checksums file with its old valid signature is refused when it is offered as a new release. It exits 0 and prints the tag and the signer's `SHA-384:` fingerprint when the signature is valid. Otherwise it exits 1 with one line that says why: signed by another key, signed for another release, an altered file or signature, a malformed signature file, or an unsupported algorithm.
 
 Any ML-DSA-87 key file can make a release signature: key files do not say what a key is for, and only the label inside the signature separates releases from other uses. So what makes a signature trustworthy is that the printed fingerprint equals the release key fingerprint the maintainer published somewhere other than the release itself.
 
 `release verify` needs a CLI you already trust, so it does not protect a first install. The GitHub attestation, which `install.sh` checks, covers that case.
 
-The signature file is binary: `LSS1`, the algorithm id (`0x02`, ML-DSA-87), the 48-byte SHA-384 fingerprint of the verifying-key file, one byte with the tag length, the tag (1 to 64 characters of `A-Z a-z 0-9 . _ + -`), and the 4,627-byte signature; 4,681 bytes plus the tag. The signature covers the tag length, the tag and the file.
+The signature file is binary: `LSS1`, the algorithm id (`0x02`, ML-DSA-87), the 48-byte SHA-384 fingerprint of the verifying-key file, one byte with the tag length, the tag (1 to 64 characters of `A-Z a-z 0-9 . _ + -`, not starting with `-`), and the 4,627-byte signature; 4,681 bytes plus the tag. The signature covers the tag length, the tag and the file.
 
 ## What Changed in This Release
 

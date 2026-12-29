@@ -156,7 +156,7 @@ enum ReleaseAction {
         /// File to sign, such as checksums.txt
         path: PathBuf,
         /// Release tag the signature is valid for, such as v0.5.0 (1 to 64 characters of
-        /// A-Z, a-z, 0-9 and . _ + -)
+        /// A-Z, a-z, 0-9 and . _ + -, not starting with -)
         #[arg(long)]
         tag: String,
         /// Signature file to write [default: <PATH>.sig]

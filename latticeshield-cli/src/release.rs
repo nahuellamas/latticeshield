@@ -51,7 +51,9 @@ pub fn sign(
             );
         }
     }
-    if is_key_file(&out)? {
+    // Without `--force` nothing exists at `out`.
+    let dest = resolve_existing(&out)?;
+    if is_key_file(&dest)? {
         anyhow::bail!(
             "refusing to overwrite {}: it is a LatticeShield key file; nothing was written",
             out.display()
@@ -68,7 +70,7 @@ pub fn sign(
         };
         anyhow!("{}: {e}", at.display())
     })?;
-    write_atomic(&out, &signature).map_err(|e| anyhow!("writing {}: {e}", out.display()))?;
+    write_atomic(&dest, &signature, force)?;
     println!("Signed:      {}", path.display());
     println!("Signature:   {}", out.display());
     println!("Release:     {tag}");
@@ -131,26 +133,82 @@ fn is_key_file(path: &Path) -> anyhow::Result<bool> {
     Ok(start == keyfile::MAGIC)
 }
 
-/// Writes a new temporary file next to `path` and renames it over `path`, as `keyfile`
-/// does for keys (its helper is private): a failed write leaves the old file as it was.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "not a file path"))?;
+/// The file that `--force` replaces: `out`, or the file it points to when it is a symlink
+/// (the link stays). Fails when that is not a regular file.
+fn resolve_existing(out: &Path) -> anyhow::Result<PathBuf> {
+    let refuse = |why| {
+        anyhow!(
+            "refusing to overwrite {}: {why}; nothing was written",
+            out.display()
+        )
+    };
+    let dest = if out.is_symlink() {
+        out.canonicalize()
+            .map_err(|_| refuse("it is a symlink that points to no file"))?
+    } else {
+        out.to_path_buf()
+    };
+    if dest.exists() && !dest.is_file() {
+        return Err(refuse("it is not a regular file"));
+    }
+    Ok(dest)
+}
+
+/// Writes a new temporary file next to `dest` and moves it into place, as `keyfile` does
+/// for keys (its helper is private): a failed write leaves the old file as it was. The
+/// permission bits of a file that `force` replaces are kept.
+fn write_atomic(dest: &Path, bytes: &[u8], force: bool) -> anyhow::Result<()> {
+    let failed = |e: std::io::Error| anyhow!("writing {}: {e}", dest.display());
+    let name = dest.file_name().ok_or_else(|| {
+        failed(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "not a file path",
+        ))
+    })?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
     let mut tmp_name = std::ffi::OsString::from(".");
     tmp_name.push(name);
     tmp_name.push(format!(".tmp-{}-{nanos}", std::process::id()));
-    let tmp = path.with_file_name(tmp_name);
-    let mut file = std::fs::File::create_new(&tmp)?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
+    let tmp = dest.with_file_name(tmp_name);
+    let mut file = std::fs::File::create_new(&tmp).map_err(failed)?;
+    let written = match dest.metadata() {
+        Ok(old) if force => file.set_permissions(old.permissions()),
+        _ => Ok(()),
+    }
+    .and_then(|()| file.write_all(bytes))
+    .and_then(|()| file.sync_all());
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(failed(e));
+    }
+    publish(&tmp, dest, force)
+}
+
+/// Moves the finished `tmp` to `dest`. Without `force` it uses a hard link, which fails when
+/// `dest` exists, so a file that appeared after the first check is not replaced either.
+/// `tmp` is gone afterwards, also on failure.
+fn publish(tmp: &Path, dest: &Path, force: bool) -> anyhow::Result<()> {
+    let moved = if force {
+        std::fs::rename(tmp, dest)
+    } else {
+        std::fs::hard_link(tmp, dest)
+    };
+    if !force || moved.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    match moved {
+        Ok(()) => Ok(()),
+        Err(e) if force => Err(anyhow!("writing {}: {e}", dest.display())),
+        Err(e) => {
+            crate::refuse_overwrite(Path::new(""), [dest], false)?;
+            Err(anyhow!(
+                "writing {}: {e} (creating a hard link; if this file system has none, use --force or --out on another one)",
+                dest.display()
+            ))
+        }
+    }
 }
 
 /// The exact bytes of the regular file at `path`, at most `MAX_FILE_LEN`.
@@ -173,4 +231,47 @@ fn read(path: &Path) -> anyhow::Result<Vec<u8>> {
         anyhow::bail!("{}: larger than the 16 MiB limit", path.display());
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A finished temporary file, and another file created at the destination after
+    /// `sign` checked that nothing was there.
+    fn late_destination() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let (tmp, dest) = (d.path().join(".x.sig.tmp"), d.path().join("x.sig"));
+        std::fs::write(&tmp, b"signature").unwrap();
+        std::fs::write(&dest, b"theirs").unwrap();
+        (d, tmp, dest)
+    }
+
+    #[test]
+    fn without_force_a_destination_that_appeared_late_is_kept() {
+        let (_d, tmp, dest) = late_destination();
+        let e = publish(&tmp, &dest, false).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "refusing to overwrite {}; nothing was written (use --force to overwrite)",
+                dest.display()
+            )
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"theirs");
+        assert!(!tmp.exists(), "temporary file left");
+    }
+
+    #[test]
+    fn publish_moves_the_file_into_place() {
+        for force in [true, false] {
+            let (_d, tmp, dest) = late_destination();
+            if !force {
+                std::fs::remove_file(&dest).unwrap();
+            }
+            publish(&tmp, &dest, force).unwrap();
+            assert_eq!(std::fs::read(&dest).unwrap(), b"signature");
+            assert!(!tmp.exists(), "temporary file left");
+        }
+    }
 }

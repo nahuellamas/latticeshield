@@ -73,7 +73,9 @@ fn the_exact_bytes_are_signed() {
 fn an_invalid_tag_is_refused_to_sign_and_to_verify() {
     let (sk, vk, s) = signed();
     let long = "a".repeat(65);
-    for tag in ["", &long, "v1 ", "v1\n", "v1/2", "vé", "v1\0", "v:1"] {
+    for tag in [
+        "", &long, "v1 ", "v1\n", "v1/2", "vé", "v1\0", "v:1", "-v1", "--force",
+    ] {
         assert_eq!(
             relsig::sign(&sk, tag, FILE, &mut OsRng),
             Err(ReleaseSigError::InvalidTag),
@@ -119,7 +121,7 @@ fn a_signature_for_another_tag_never_verifies() {
 fn a_stored_tag_that_is_not_a_tag_is_malformed() {
     let (_, vk, s) = signed();
     let long = "a".repeat(65);
-    for stored in ["", &long, "v1\x1b[2J", "v1 "] {
+    for stored in ["", &long, "v1\x1b[2J", "v1 ", "-v1"] {
         let bad = [&s[..TAG_LEN_AT], &message(stored, b""), &s[BODY_AT..]].concat();
         assert_eq!(
             relsig::verify(&vk, TAG, FILE, &bad),
@@ -138,7 +140,11 @@ fn every_wrong_length_is_refused() {
         .map(|n| &s[..n])
         .chain([&extended[..], &doubled])
     {
-        let error = if bad.len() <= TAG_LEN_AT {
+        // An untagged file of the earlier layout has exactly 4680 bytes; no tagged file
+        // is that short.
+        let error = if bad.len() == 4680 {
+            ReleaseSigError::Untagged
+        } else if bad.len() <= TAG_LEN_AT {
             ReleaseSigError::Truncated
         } else {
             ReleaseSigError::WrongLength {
