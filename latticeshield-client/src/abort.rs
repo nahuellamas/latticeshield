@@ -50,8 +50,10 @@ pub(crate) async fn reset(stream: &TcpStream) -> io::Result<()> {
 fn unsent(stream: &TcpStream) -> io::Result<libc::c_int> {
     use std::os::fd::AsRawFd;
     let mut n: libc::c_int = 0;
-    // SAFETY: the descriptor is open while `stream` is borrowed, and TIOCOUTQ writes one
-    // c_int to the pointer.
+    // SAFETY: the descriptor is valid for the whole call because `stream`, which owns it,
+    // is borrowed. TIOCOUTQ writes exactly one c_int to its argument, which points to `n`:
+    // a live, aligned, initialized c_int that nothing else refers to. `n` is used only if
+    // the return value reports success.
     let rc = unsafe { libc::ioctl(stream.as_raw_fd(), libc::TIOCOUTQ, &mut n) };
     if rc == 0 {
         Ok(n)
@@ -66,8 +68,11 @@ fn unsent(stream: &TcpStream) -> io::Result<libc::c_int> {
     use std::os::fd::AsRawFd;
     let mut n: libc::c_int = 0;
     let mut len = std::mem::size_of_val(&n) as libc::socklen_t;
-    // SAFETY: the descriptor is open while `stream` is borrowed, and SO_NWRITE writes one
-    // c_int, whose size is `len`, to the pointer.
+    // SAFETY: the descriptor is valid for the whole call because `stream`, which owns it,
+    // is borrowed. The kernel writes at most `len` bytes, the size of `n`, to the value
+    // pointer, and one socklen_t to the length pointer: both point to live, aligned,
+    // initialized locals that nothing else refers to. `n` is used only if the return value
+    // reports success.
     let rc = unsafe {
         libc::getsockopt(
             stream.as_raw_fd(),

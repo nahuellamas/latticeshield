@@ -34,7 +34,7 @@
 //!     client's END was received and ours was written. The backend gets what was verified
 //!     and then a TCP reset;
 //!   - protocol error: the backend connection is reset too;
-//!   - idle: one direction had finished and no byte moved in either for
+//!   - idle: one direction had finished and no plain byte moved in either for
 //!     `[server].half_close_idle_timeout_secs`: reset, logged, not a truncation;
 //!   - the backend failed: what it had sent still goes to the client, then the tunnel is
 //!     closed without END, so the client sees a truncation; not counted here.
@@ -356,7 +356,9 @@ where
         half_close,
         ..RelayState::default()
     };
-    // Limit for a session with one finished direction, and the last byte that moved.
+    // Limit for a session with one finished direction, and when a direction finished or
+    // the last plain byte was read from or written to the backend. Tunnel bytes do not
+    // count: a key rotation is not activity.
     let idle_limit = std::time::Duration::from_secs(config.half_close_idle_timeout_secs);
     let mut last_progress = time::Instant::now();
     if half_close {
@@ -416,6 +418,7 @@ where
                     // are only opened with nothing pending for it.
                     debug!(%peer, "el cliente termino su sentido (END)");
                     stop_records = true;
+                    last_progress = time::Instant::now();
                     if !st.backend_lost {
                         // In this order: macOS refuses the option once both halves are shut.
                         let _ = abort::disarm(backend_w.as_ref());
@@ -489,10 +492,7 @@ where
             // ── Salida al cliente ───────────────────────────────────────────
             result = to_client.write_to(&mut client_w), if write_client => {
                 match result {
-                    Ok(()) if half_close => {
-                        drain_deadline = None;
-                        last_progress = time::Instant::now();
-                    }
+                    Ok(()) if half_close => drain_deadline = None,
                     Ok(()) => {}
                     Err(e) => {
                         debug!(%peer, "error escribiendo al cliente: {e}");
@@ -536,7 +536,7 @@ where
                             "conexion cerrada a mitad de un registro".into()
                         });
                     }
-                    Ok(_) => last_progress = time::Instant::now(),
+                    Ok(_) => {}
                     Err(e) => {
                         debug!(%peer, "error leyendo del cliente: {e}");
                         if !half_close {
@@ -616,7 +616,7 @@ where
                 st.expired = true;
             }
 
-            // ── Half-closed session in which no byte moves ──────────────────
+            // ── Half-closed session in which no data moves ──────────────────
             _ = time::sleep_until(last_progress + idle_limit), if idle => {
                 st.idle = true;
             }
@@ -635,7 +635,7 @@ where
         }
         Ending::Idle => {
             let secs = idle_limit.as_secs();
-            warn!(%peer, %listener, "sesion medio cerrada sin actividad: ningun byte en {secs}s, se corta");
+            warn!(%peer, %listener, "sesion medio cerrada sin actividad: ningun dato en {secs}s, se corta");
         }
         Ending::Closed | Ending::Protocol => info!(%peer, "sesion finalizada"),
         Ending::Failed(e) => result = Err(e),
@@ -660,7 +660,7 @@ enum Ending {
     Truncated(String),
     /// The client broke the record rules (already logged and counted).
     Protocol,
-    /// One direction had finished and no byte moved for the idle limit.
+    /// One direction had finished and no plain byte moved for the idle limit.
     Idle,
     /// A frame for the client could not be sealed.
     Failed(anyhow::Error),

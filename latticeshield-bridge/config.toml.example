@@ -12,8 +12,9 @@ backend_addr = "127.0.0.1:8080"
 # Maximum encrypted frame payload in bytes (1 KiB – 16 MiB)
 max_frame_size = 65536
 
-# When one direction of a session has finished (a half-close) and no byte moves in
-# either direction for this many seconds, the session is ended (0 disables; at most 86400)
+# When one direction of a session has finished (a half-close) and no byte of data moves
+# in either direction for this many seconds, the session is ended (0 disables; at most
+# 86400). Key rotations do not count as data.
 half_close_idle_timeout_secs = 600
 
 [crypto]

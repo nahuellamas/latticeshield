@@ -98,8 +98,9 @@ pub struct ClientSection {
     #[serde(default = "default_max_frame_size")]
     pub max_frame_size: usize,
     pub client_sk_path: Option<PathBuf>,
-    /// Seconds without a byte in either direction after which a session with one
-    /// finished direction is ended (END record; 0 disables, at most 86400).
+    /// Seconds without a byte of data in either direction (key rotations do not count)
+    /// after which a session with one finished direction is ended (END record; 0
+    /// disables, at most 86400).
     #[serde(default = "default_half_close_idle_timeout_secs")]
     pub half_close_idle_timeout_secs: u64,
     /// Protocol v2 suites offered to the bridge, in preference order.

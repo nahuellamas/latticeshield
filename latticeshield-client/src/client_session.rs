@@ -29,7 +29,7 @@
 //!     tunnel is tried, a TCP reset. After a retry the stream has a hole: it never ends
 //!     with an EOF, and the user's own end is never sent as an END;
 //!   - rejected, protocol error: the user connection is reset too;
-//!   - idle: one direction had finished and no byte moved in either for
+//!   - idle: one direction had finished and no plain byte moved in either for
 //!     `[client].half_close_idle_timeout_secs`: reset, no retry;
 //!   - the user failed: what it had sent still goes to the bridge, then the tunnel is
 //!     closed without END, so the bridge sees a truncation;
@@ -153,7 +153,7 @@ enum RelayOutcome {
     BridgeLeft(anyhow::Error),
     /// A side finished, but an earlier tunnel of this user was cut: its stream has a hole.
     CutEarlier,
-    /// One direction had finished and no byte moved for the idle limit.
+    /// One direction had finished and no plain byte moved for the idle limit.
     Idle,
     /// User app produced an I/O error (treat as terminal).
     #[allow(dead_code)]
@@ -350,7 +350,9 @@ async fn run_relay(
         ..RelayState::default()
     };
     let mut drain_deadline: Option<Instant> = None;
-    // Limit for a session with one finished direction, and the last byte that moved.
+    // Limit for a session with one finished direction, and when a direction finished or
+    // the last plain byte was read from or written to the user. Tunnel bytes do not count:
+    // a key rotation is not activity.
     let idle_limit = Duration::from_secs(config.half_close_idle_timeout_secs);
     let mut last_progress = Instant::now();
 
@@ -415,6 +417,7 @@ async fn run_relay(
                 }
                 Ok(FrameResult::End) => {
                     debug!(peer = %peer, "the bridge finished its direction (END)");
+                    last_progress = Instant::now();
                 }
                 Err(e) => {
                     warn!(peer = %peer, "protocol error from bridge: {e}");
@@ -507,7 +510,6 @@ async fn run_relay(
                     Ok(n) if n > 0 => {
                         to_bridge.advance(n);
                         drain_deadline = None;
-                        last_progress = Instant::now();
                     }
                     // What the bridge sent before, its END included, may still be unread.
                     Ok(_) => {
@@ -542,7 +544,6 @@ async fn run_relay(
                 let why = match result {
                     Ok(n) if n > 0 => {
                         pending.extend_from_slice(&read_buf[..n]);
-                        last_progress = Instant::now();
                         continue;
                     }
                     Ok(_) if !pending.is_empty() => {
@@ -729,7 +730,7 @@ pub async fn handle(
             }
             RelayOutcome::Idle => {
                 let secs = config.half_close_idle_timeout_secs;
-                warn!(peer = %peer, "half-closed session idle: no byte in {secs}s, closing it with a reset");
+                warn!(peer = %peer, "half-closed session idle: no data in {secs}s, closing it with a reset");
                 abort_user(&user, peer).await;
                 return Ok(());
             }

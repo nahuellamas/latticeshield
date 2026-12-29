@@ -672,13 +672,17 @@ impl Session {
 #[tokio::test]
 async fn a_half_closed_session_without_bytes_ends_at_the_idle_limit() {
     let mut s = Session::start_with(3, 1).await;
+    // Taken before the direction finishes, so the limit cannot have started earlier.
+    let finished = Instant::now();
     s.user.shutdown().await.unwrap();
     assert!(matches!(s.recv().await.1, Ok(FrameResult::End)));
-    let finished = Instant::now();
     let end = (vec![], Some(ErrorKind::ConnectionReset));
     assert_eq!(outcome(&mut s.user).await, end);
     let took = finished.elapsed();
-    assert!(took > Duration::from_millis(900) && took < Duration::from_secs(4));
+    assert!(
+        took >= Duration::from_secs(1) && took < Duration::from_secs(8),
+        "{took:?}"
+    );
     s.assert_idle_end().await;
 
     let mut s = Session::start_with(3, 1).await;
@@ -708,6 +712,53 @@ async fn bytes_in_either_direction_keep_a_half_closed_session_open() {
             }
         }
         if user_finished {
+            s.send_end().await;
+        } else {
+            s.user.shutdown().await.unwrap();
+        }
+        assert!(matches!(s.recv().await.1, Ok(FrameResult::End)));
+        s.assert_clean().await;
+    }
+}
+
+/// Key rotations are not activity: with the bridge rotating twice a second the session
+/// ends as if there were none.
+#[tokio::test]
+async fn rotations_do_not_keep_a_half_closed_session_open() {
+    let mut s = Session::start_with(3, 2).await;
+    // Taken before the direction finishes, so the limit cannot have started earlier.
+    let finished = Instant::now();
+    s.user.shutdown().await.unwrap();
+    assert!(matches!(s.recv().await.1, Ok(FrameResult::End)));
+    while !s.task.is_finished() && finished.elapsed() < LIMIT / 3 {
+        let rotation = s.est.channel.send_key_rotate(&mut s.bridge, &[7; 32]);
+        let _ = within(rotation).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let took = finished.elapsed();
+    assert!(
+        took >= Duration::from_secs(2) && took < Duration::from_secs(8),
+        "{took:?}"
+    );
+    let end = (vec![], Some(ErrorKind::ConnectionReset));
+    assert_eq!(outcome(&mut s.user).await, end);
+    s.assert_idle_end().await;
+}
+
+/// The limit counts from the moment a direction finishes, not from the last byte of a
+/// session that was open and silent before.
+#[tokio::test]
+async fn the_idle_limit_starts_when_a_direction_finishes() {
+    for user_finishes in [true, false] {
+        let mut s = Session::start_with(0, 2).await;
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        if user_finishes {
+            s.user.shutdown().await.unwrap();
+        } else {
+            s.send_end().await;
+        }
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        if user_finishes {
             s.send_end().await;
         } else {
             s.user.shutdown().await.unwrap();

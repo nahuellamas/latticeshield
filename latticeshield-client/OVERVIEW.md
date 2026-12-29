@@ -24,7 +24,7 @@ latticeshield-client is the companion to latticeshield-bridge — one runs on th
 - Your app sees a normal end of file only after the bridge's END was received and verified. In every other case its connection is reset, so a cut answer never looks like a complete one: the tunnel was cut, the bridge cannot be reached, the handshake or the client key was refused, a record was invalid, or the client itself stopped. Before a reset the client waits until your app's machine has every verified byte, for at most 10 seconds (Linux and macOS; elsewhere a fixed 0.1 seconds).
 - With `[reconnect].max_retries` above 0 a cut tunnel is replaced by a new one. If the cut one had carried data, the connection still ends with a reset, and the end of your app's data is not announced to the server: part of the stream is missing.
 - If the bridge finishes and leaves while your app still sends, your app keeps the whole answer and its normal end; what it sends is dropped for up to 5 seconds and the log says how many bytes were.
-- When one direction has finished and no byte moves in either one for `[client].half_close_idle_timeout_secs` (600 by default, 0 turns the limit off), the connection is reset and the log says `half-closed session idle`.
+- When one direction has finished and no byte of data moves in either one (key rotations do not count) for `[client].half_close_idle_timeout_secs` (600 by default, 0 turns the limit off), the connection is reset and the log says `half-closed session idle`.
 
 ## What Changed in This Release
 
