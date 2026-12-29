@@ -5,10 +5,15 @@
 //!   latticeshield keygen server <dir> [--algorithm ml-dsa-87|ml-dsa-65] [--force]  # default ml-dsa-87; server.sk + server.vk
 //!   latticeshield keygen client <dir> [--algorithm ml-dsa-87|ml-dsa-65] [--force]  # default ml-dsa-87; client.sk + client.vk
 //!   latticeshield keygen tls <dir> [--force]   # Generate tls.crt + tls.key
+//!   latticeshield keygen release <dir> [--force]  # ML-DSA-87 release.sk + release.vk
+//!   latticeshield release sign --sk <file> --tag <tag> <path> [--out <sig>] [--force]  # Sign a release file offline
+//!   latticeshield release verify --vk <file> --tag <tag> <path> [--sig <sig>]          # Check a release file
 //!   latticeshield vk-info <path>               # Show VK algorithm, size + SHA-384 fingerprint
 //!   latticeshield vk-share --admin-addr ...    # Request one-time VK download URL via PQC admin channel
 //!
 //! `keygen` refuses to overwrite existing files unless `--force`.
+
+mod release;
 
 use clap::{Parser, Subcommand};
 use colored::Colorize;
@@ -65,6 +70,11 @@ enum Commands {
     Keygen {
         #[command(subcommand)]
         target: KeygenTarget,
+    },
+    /// Sign a release file offline, or verify its signature
+    Release {
+        #[command(subcommand)]
+        action: ReleaseAction,
     },
     /// Show algorithm, raw size and SHA-384 fingerprint of a v2 verifying key file
     VkInfo {
@@ -123,11 +133,63 @@ enum KeygenTarget {
         #[arg(long)]
         force: bool,
     },
+    /// Generate the ML-DSA-87 keypair that signs releases — release.sk (0600) + release.vk (0644).
+    /// Run it on an offline machine and keep release.sk there
+    Release {
+        /// Directory to write keys into (created if absent)
+        #[arg(default_value = "./keys")]
+        dir: PathBuf,
+        /// Overwrite existing files (the previous key is lost)
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReleaseAction {
+    /// Sign the exact bytes of a file (at most 16 MiB) for one release tag with an
+    /// ML-DSA-87 release key
+    Sign {
+        /// Release signing key (release.sk)
+        #[arg(long)]
+        sk: PathBuf,
+        /// File to sign, such as checksums.txt
+        path: PathBuf,
+        /// Release tag the signature is valid for, such as v0.5.0 (1 to 64 characters of
+        /// A-Z, a-z, 0-9 and . _ + -, not starting with -)
+        #[arg(long)]
+        tag: String,
+        /// Signature file to write [default: <PATH>.sig]
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Overwrite an existing signature file (never a key file or the signed file)
+        #[arg(long)]
+        force: bool,
+    },
+    /// Verify the signature of a release file; exits 0 only when it is valid for that tag.
+    /// Compare the fingerprint it prints with the one the maintainer published
+    Verify {
+        /// Release verifying key (release.vk)
+        #[arg(long)]
+        vk: PathBuf,
+        /// Signed file, such as checksums.txt (at most 16 MiB)
+        path: PathBuf,
+        /// Release tag you expect, such as v0.5.0; a signature for another release is refused
+        #[arg(long)]
+        tag: String,
+        /// Signature file to read [default: <PATH>.sig]
+        #[arg(long)]
+        sig: Option<PathBuf>,
+    },
 }
 
 /// Called before generating anything: fails when one of `names` already exists in
-/// `dir`, unless `force`, so no `keygen` target destroys a key by accident.
-fn refuse_overwrite(dir: &Path, names: [&str; 2], force: bool) -> anyhow::Result<()> {
+/// `dir`, unless `force`, so no command destroys a key or a signature by accident.
+fn refuse_overwrite<P: AsRef<Path>, const N: usize>(
+    dir: &Path,
+    names: [P; N],
+    force: bool,
+) -> anyhow::Result<()> {
     let existing: Vec<_> = names
         .iter()
         .map(|n| dir.join(n))
@@ -418,7 +480,10 @@ fn print_banner() {
     println!("  keygen server <dir>    Generate server keys (--algorithm ml-dsa-87|ml-dsa-65, default ml-dsa-87)");
     println!("  keygen client <dir>    Generate client keys (--algorithm ml-dsa-87|ml-dsa-65, default ml-dsa-87)");
     println!("  keygen tls <dir>       Generate TLS certificate (rcgen)");
+    println!("  keygen release <dir>   Generate the offline release signing key (ML-DSA-87)");
     println!("                         keygen refuses to overwrite existing files unless --force");
+    println!("  release sign <path>    Sign a release file offline (--sk release.sk --tag <tag>)");
+    println!("  release verify <path>  Verify a release file (--vk release.vk --tag <tag>)");
     println!("  vk-info <path>         Show verifying key algorithm and fingerprint");
     println!("  vk-share               Request one-time VK URL via PQC admin channel");
     println!();
@@ -456,6 +521,20 @@ fn main() -> anyhow::Result<()> {
                 refuse_overwrite(&dir, ["tls.crt", "tls.key"], force)?;
                 latticeshield_bridge::tls::generate_self_signed(&dir)
             }
+            KeygenTarget::Release { dir, force } => {
+                refuse_overwrite(&dir, ["release.sk", "release.vk"], force)?;
+                release::keygen(&dir)
+            }
+        },
+        Some(Commands::Release { action }) => match action {
+            ReleaseAction::Sign {
+                sk,
+                path,
+                tag,
+                out,
+                force,
+            } => release::sign(&sk, &path, &tag, out, force),
+            ReleaseAction::Verify { vk, path, tag, sig } => release::verify(&vk, &path, &tag, sig),
         },
         Some(Commands::VkInfo { path }) => {
             let vk = latticeshield_client::identity::load_any_verifying_key(&path)?;
