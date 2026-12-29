@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 //! Keys, the OpenSSL-made log and scratch directories shared by the tests.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -96,6 +96,14 @@ pub fn signing_keys() -> Arc<SigningKeys> {
         Arc::new(SigningKeys::new(slh, ml_key()).unwrap())
     });
     keys.clone()
+}
+
+/// Writes a file only its owner can write, whatever the umask: the writer refuses others.
+#[cfg(unix)]
+pub fn write_private(path: &Path, bytes: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 /// Fresh scratch directory under the system temp dir, removed on drop.

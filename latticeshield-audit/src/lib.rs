@@ -16,6 +16,7 @@ pub mod keys;
 mod log;
 mod verify;
 
+pub use disk::sync_parent;
 pub use format::{
     Checkpoint, CHECKPOINT, CHECKPOINT_CONTEXT, GENESIS, MAX_LINE_LEN, ML_DSA_CONTEXT, RECOVERED,
 };

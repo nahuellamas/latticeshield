@@ -140,11 +140,8 @@ fn every_wrong_length_is_refused() {
         .map(|n| &s[..n])
         .chain([&extended[..], &doubled])
     {
-        // An untagged file of the earlier layout has exactly 4680 bytes; no tagged file
-        // is that short.
-        let error = if bad.len() == 4680 {
-            ReleaseSigError::Untagged
-        } else if bad.len() <= TAG_LEN_AT {
+        // Also at 4680 bytes, the length of an untagged file of the earlier layout.
+        let error = if bad.len() <= TAG_LEN_AT {
             ReleaseSigError::Truncated
         } else {
             ReleaseSigError::WrongLength {
@@ -163,6 +160,40 @@ fn every_wrong_length_is_refused() {
             expected: s.len() + 1,
             actual: s.len()
         })
+    );
+}
+
+/// A tagged file cut to the 4,680 bytes of the earlier layout is malformed for every tag
+/// length, never "the earlier format".
+#[test]
+fn a_tagged_file_of_any_tag_length_cut_to_4680_bytes_is_malformed() {
+    let (sk, vk) = sig::generate(MlDsa87, &mut OsRng);
+    for len in 1..=64 {
+        let tag = "v".repeat(len);
+        let whole = relsig::sign(&sk, &tag, FILE, &mut OsRng).unwrap();
+        assert_eq!(whole.len(), 4681 + len);
+        assert_eq!(
+            relsig::verify(&vk, &tag, FILE, &whole[..4680]),
+            Err(ReleaseSigError::WrongLength {
+                expected: 4681 + len,
+                actual: 4680
+            }),
+            "tag of {len} characters"
+        );
+    }
+}
+
+#[test]
+fn a_file_of_the_earlier_layout_is_reported_as_untagged() {
+    let (_, vk, s) = signed();
+    // No tag length and no tag: the signature follows the key id.
+    let mut untagged = [&s[..TAG_LEN_AT], &s[BODY_AT..]].concat();
+    // The first signature byte is random; as 0 it never reads as a tag length.
+    untagged[TAG_LEN_AT] = 0;
+    assert_eq!(untagged.len(), 4680);
+    assert_eq!(
+        relsig::verify(&vk, TAG, FILE, &untagged),
+        Err(ReleaseSigError::Untagged)
     );
 }
 

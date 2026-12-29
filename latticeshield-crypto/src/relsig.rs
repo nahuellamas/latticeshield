@@ -143,11 +143,14 @@ pub fn verify(
     if header[0] != ALGORITHM_ID {
         return Err(ReleaseSigError::UnsupportedAlgorithm(header[0]));
     }
-    if signature_file.len() == UNTAGGED_FILE_LEN {
-        return Err(ReleaseSigError::Untagged);
-    }
     let signer = &header[1..1 + KEY_ID_LEN];
     let tag_len = usize::from(header[1 + KEY_ID_LEN]);
+    // A tagged file cut to this length still starts with its tag. About 1 in 750 untagged
+    // files have signature bytes that read as one and are reported as malformed instead.
+    let has_tag = rest.get(..tag_len).is_some_and(is_tag);
+    if signature_file.len() == UNTAGGED_FILE_LEN && !has_tag {
+        return Err(ReleaseSigError::Untagged);
+    }
     let expected = HEADER_LEN + tag_len + SIGNATURE_LEN;
     let wrong_length = ReleaseSigError::WrongLength {
         expected,
