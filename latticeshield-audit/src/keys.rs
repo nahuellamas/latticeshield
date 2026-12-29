@@ -12,7 +12,6 @@
 //!
 //! The ML-DSA-87 key of a log is an `LSK2` file: use `latticeshield_crypto::keyfile`.
 
-use std::hash::{BuildHasher, RandomState};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -25,7 +24,7 @@ use slh_dsa::Sha2_256s;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::disk::{create_beside, sync_parent};
+use crate::disk::{create_beside, random_suffix, sync_parent};
 use crate::format::hex;
 
 pub const MAGIC: [u8; 4] = *b"LSA1";
@@ -200,12 +199,9 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), KeyIoError> 
         io_error(path)(e)
     })?;
     let (tmp, mut file) = create_beside(path, mode, || {
-        // 64 random bits: `RandomState` is the hasher the standard library seeds from the
-        // random generator of the operating system. This is a file name, not a secret.
-        let random = RandomState::new().hash_one(std::process::id());
         let mut tmp_name = std::ffi::OsString::from(".");
         tmp_name.push(name);
-        tmp_name.push(format!(".tmp-{random:016x}"));
+        tmp_name.push(format!(".tmp-{:016x}", random_suffix()));
         tmp_name
     })
     .map_err(io_error(path))?;

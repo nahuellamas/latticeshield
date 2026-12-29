@@ -12,7 +12,7 @@ use latticeshield_audit::keys::{SigningKeys, SlhSigningKey};
 use latticeshield_audit::{verify, AuditLog, Failure, FailureKind, LogError, Report, MAX_LINE_LEN};
 use latticeshield_crypto::sig;
 use latticeshield_crypto::suite::SignatureAlgorithm;
-use rand_core::OsRng;
+use rand_core::{CryptoRng, OsRng, RngCore};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha384};
 
@@ -41,10 +41,10 @@ fn check(path: &Path) -> Report {
     verify(&read(path)[..], &public_keys(), None).unwrap()
 }
 
-/// A scratch file with these bytes.
+/// A private scratch file with these bytes.
 fn file(d: &Scratch, name: &str, bytes: &[u8]) -> PathBuf {
     let p = d.path(name);
-    std::fs::write(&p, bytes).unwrap();
+    write_private(&p, bytes);
     p
 }
 
@@ -495,4 +495,54 @@ fn there_is_one_writer_and_the_file_is_private() {
     drop(open(&p).unwrap());
     let e = open(Path::new("/dev/null")).err().unwrap();
     assert!(e.to_string().ends_with("not a regular file"), "{e}");
+}
+
+/// A generator that first does something else: `open` asks for the log id after it saw
+/// that nothing is at the path and before it writes the first line.
+struct Meanwhile<F: FnMut()>(F);
+
+impl<F: FnMut()> RngCore for Meanwhile<F> {
+    fn next_u32(&mut self) -> u32 {
+        unimplemented!()
+    }
+    fn next_u64(&mut self) -> u64 {
+        unimplemented!()
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        (self.0)();
+        OsRng.fill_bytes(dest);
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+impl<F: FnMut()> CryptoRng for Meanwhile<F> {}
+
+#[test]
+fn a_log_that_another_writer_creates_meanwhile_is_not_started_again() {
+    for still_open in [true, false] {
+        let d = Scratch::new();
+        let p = d.path("audit.jsonl");
+        let mut other = None;
+        let mut rng = Meanwhile(|| {
+            let mut log = open(&p).unwrap();
+            log.append(TS, "theirs", &Map::new()).unwrap();
+            other = still_open.then_some(log);
+        });
+        let result = AuditLog::open(&p, signing_keys(), TS, &mut rng);
+        if still_open {
+            let e = result.err().expect("two writers");
+            assert!(
+                matches!(&e, LogError::Locked { path } if *path == p),
+                "{e:?}"
+            );
+        } else {
+            let mut log = result.unwrap();
+            assert_eq!(log.append(TS, "ours", &Map::new()).unwrap(), 3);
+        }
+        let r = check(&p);
+        assert_eq!((r.failure, r.lines), (None, 3 - u64::from(still_open)));
+        assert_eq!(d.entries(), ["audit.jsonl"]);
+    }
 }
