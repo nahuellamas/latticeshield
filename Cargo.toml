@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "latticeshield-crypto",
+    "latticeshield-audit",
     "latticeshield-bridge",
     "latticeshield-client",
     "latticeshield-cli",
@@ -26,6 +27,8 @@ ml-kem       = { version = "0.3.5", features = ["zeroize"] }
 # 0.0.12 fixes libcrux-secrets RUSTSEC-2026-0212 and libcrux-sha3 RUSTSEC-2026-0207/0208.
 # 0.0.9 fija el bug de use_hint en el backend AVX2 (GHSA-fhvh-vw7h-9xf3). Usamos backend portable.
 libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65", "mldsa87"] }
+# Audit log checkpoints only (latticeshield-audit); never independently audited, see its OVERVIEW.
+slh-dsa      = { version = "=0.2.0", default-features = false, features = ["zeroize"] }
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 # P-384 ECDH for v2 suite 0x0002 (uncompressed SEC1 keys, validated on parse).
 p384         = { version = "0.14", default-features = false, features = ["ecdh"] }
