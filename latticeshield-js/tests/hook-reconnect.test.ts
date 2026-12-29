@@ -22,6 +22,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
 const mount = (options: Partial<UsePQCSessionOptions> = {}): UsePQCSessionResult =>
@@ -187,6 +188,15 @@ describe('a failure', () => {
   it('fingerprint_mismatch is never retried', async () => {
     mount({ expectedFingerprint: '0'.repeat(96) });
     await expectNoReconnect('fingerprint_mismatch');
+  });
+
+  it('insecure_context is never retried', async () => {
+    vi.stubGlobal('crypto', {});
+    mount();
+    await expectNoReconnect('insecure_context');
+    expect(statuses()).toEqual(['connecting', 'error']);
+    expect(FakeWorker.all).toHaveLength(0);
+    expect(FakeWebSocket.all).toHaveLength(0);
   });
 
   it('invalid_pinned_key is never retried', async () => {
