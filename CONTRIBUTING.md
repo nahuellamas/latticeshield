@@ -5,7 +5,7 @@ Thank you for your interest in contributing. LatticeShield is a post-quantum cry
 ## Before You Start
 
 - **Security changes** — read [SECURITY.md](SECURITY.md) first. Do not open public issues or PRs for vulnerabilities.
-- **Large features** — open an issue first to discuss scope and approach. Don't spend days on a PR that won't be merged.
+- **Large features** — open an issue first to discuss scope and approach. Don't spend days on a PR that won't be merged. Removing the optional, lower-level suite `x25519-mlkem768` is open to discussion in such an issue.
 - **Bug fixes and small improvements** — go ahead and open a PR directly.
 
 ## Development Setup
@@ -59,7 +59,9 @@ Changes to `latticeshield-crypto` or any handshake/channel code require extra ca
 ## What We Won't Merge
 
 - Dependencies that introduce FFI or link against system crypto libraries.
-- Changes that weaken the hybrid construction (dropping either X25519 or ML-KEM-768).
+- Changes that weaken the hybrid construction (dropping either P-384 or ML-KEM-1024 in the default suite `p384-mlkem1024`, or either X25519 or ML-KEM-768 in the optional suite `x25519-mlkem768`).
+- Changes that lower the level of a suite's signature algorithm or hash (ML-DSA-87 and SHA-384 in `p384-mlkem1024`, ML-DSA-65 and SHA-256 in `x25519-mlkem768`).
+- Changes that add a suite, remove a suite or change which suite is the default without a design proposal in an issue first, and any change that lowers the level of the default suite.
 - New features without tests.
 - Code that passes CI but is clearly untested in practice.
 
