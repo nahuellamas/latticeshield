@@ -129,9 +129,10 @@ pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
         return None;
     }
-    s.as_bytes()
-        .chunks_exact(2)
-        .map(|p| Some(digit(p[0])? << 4 | digit(p[1])?))
+    let digits = s.as_bytes();
+    (0..digits.len())
+        .step_by(2)
+        .map(|i| Some(digit(digits[i])? << 4 | digit(digits[i + 1])?))
         .collect()
 }
 
@@ -160,4 +161,23 @@ pub(crate) fn genesis_data(log_id: &LogId, keys: &VerifyingKeys) -> GenesisData 
 /// checkpoint line.
 pub(crate) fn checkpoint_message(log_id: &LogId, seq: u64, head: &Head) -> Vec<u8> {
     [CHECKPOINT_CONTEXT, log_id, &seq.to_be_bytes(), head].concat()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unhex_reads_only_whole_lower_case_bytes() {
+        assert_eq!(unhex(""), Some(vec![]));
+        assert_eq!(unhex("00ff1a"), Some(vec![0x00, 0xff, 0x1a]));
+        // Odd length, upper case, the neighbours of the digit ranges, not ASCII: two
+        // bytes, so the length is even.
+        for bad in ["a", "abc", "A0", "0A", "/0", "0:", "`0", "0g", "é", "0é0"] {
+            assert_eq!(unhex(bad), None, "{bad:?}");
+        }
+        // Every byte value, and the longest value in a log: an SLH-DSA signature.
+        let longest: Vec<u8> = (0..=255).cycle().take(29_792).collect();
+        assert_eq!(unhex(&hex(&longest)), Some(longest));
+    }
 }
