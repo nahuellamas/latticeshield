@@ -5,7 +5,7 @@ Thank you for your interest in contributing. LatticeShield is a post-quantum cry
 ## Before You Start
 
 - **Security changes** — read [SECURITY.md](SECURITY.md) first. Do not open public issues or PRs for vulnerabilities.
-- **Large features** — open an issue first to discuss scope and approach. Don't spend days on a PR that won't be merged.
+- **Large features** — open an issue first to discuss scope and approach. Don't spend days on a PR that won't be merged. Removing the optional, lower-level suite `x25519-mlkem768` is open to discussion in such an issue.
 - **Bug fixes and small improvements** — go ahead and open a PR directly.
 
 ## Development Setup
@@ -53,13 +53,15 @@ Changes to `latticeshield-crypto` or any handshake/channel code require extra ca
 
 - Explain the cryptographic rationale in the PR description, not just the code change.
 - Reference the relevant NIST standard or academic paper if applicable.
-- Do not change wire format constants (`SERVER_HELLO_LEN`, `CLIENT_RESPONSE_LEN`, etc.) without a versioning plan.
-- Domain separation strings (e.g. `b"latticeshield-v1"`) are part of the security contract — changes are breaking.
+- Do not change the wire format without a versioning plan. In `latticeshield-crypto/src` it is defined by `wire.rs` (`PROTOCOL_VERSION`, handshake messages), `suite.rs` (suite ids and sizes) and `channel.rs` (record types and layout, e.g. `KEY_ROTATE_FRAME_LEN`). The same applies to the `LSK2` key file format in `keyfile.rs`.
+- Domain separation strings (e.g. `b"latticeshield-v2-server-hello"` in `sig.rs`, and the labels in `schedule.rs` and `channel.rs`) are part of the security contract — changes are breaking.
 
 ## What We Won't Merge
 
 - Dependencies that introduce FFI or link against system crypto libraries.
-- Changes that weaken the hybrid construction (dropping either X25519 or ML-KEM-768).
+- Changes that weaken the hybrid construction (dropping either P-384 or ML-KEM-1024 in the default suite `p384-mlkem1024`, or either X25519 or ML-KEM-768 in the optional suite `x25519-mlkem768`).
+- Changes that lower the level of a suite's signature algorithm or hash (ML-DSA-87 and SHA-384 in `p384-mlkem1024`, ML-DSA-65 and SHA-256 in `x25519-mlkem768`).
+- Changes that add a suite, remove a suite or change which suite is the default without a design proposal in an issue first, and any change that lowers the level of the default suite.
 - New features without tests.
 - Code that passes CI but is clearly untested in practice.
 

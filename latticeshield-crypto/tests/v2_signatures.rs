@@ -1,8 +1,9 @@
 //! Protocol v2 signatures (ML-DSA-65 and ML-DSA-87) through the public `sig` API.
 
 use latticeshield_crypto::sig::{
-    generate, sign, verify, SigError, Signature, SigningKey, VerifyingKey, CLIENT_AUTH_CONTEXT,
-    CLOUD_COMMAND_CONTEXT, MAX_CONTEXT_LEN, SEED_LEN, SERVER_HELLO_CONTEXT,
+    generate, sign, verify, SigError, Signature, SigningKey, VerifyingKey,
+    BRIDGE_HEARTBEAT_CONTEXT, CLIENT_AUTH_CONTEXT, CLOUD_COMMAND_CONTEXT, MAX_CONTEXT_LEN,
+    RELEASE_CONTEXT, SEED_LEN, SERVER_HELLO_CONTEXT,
 };
 use latticeshield_crypto::suite::{SignatureAlgorithm, SuiteId};
 use rand_core::{CryptoRng, OsRng, RngCore};
@@ -147,6 +148,35 @@ fn wrong_context_tampering_and_wrong_key_are_rejected() {
         assert_eq!(verify(&vk, MSG, SERVER_HELLO_CONTEXT, &tampered), bad);
         // The untampered signature still verifies.
         assert_eq!(verify(&vk, MSG, SERVER_HELLO_CONTEXT, &sig), Ok(()));
+    }
+}
+
+/// A release signature verifies under no other role, and no other role's
+/// signature verifies as a release signature.
+#[test]
+fn release_context_is_separate_from_every_other_role() {
+    assert_eq!(RELEASE_CONTEXT, b"latticeshield-v2-release");
+    let bad = Err(SigError::InvalidSignature);
+    for alg in ALGS {
+        let (sk, vk) = generate(alg, &mut OsRng);
+        let release = sign(&sk, MSG, RELEASE_CONTEXT, &mut OsRng).unwrap();
+        assert_eq!(verify(&vk, MSG, RELEASE_CONTEXT, &release), Ok(()));
+        for ctx in [
+            SERVER_HELLO_CONTEXT,
+            CLIENT_AUTH_CONTEXT,
+            CLOUD_COMMAND_CONTEXT,
+            BRIDGE_HEARTBEAT_CONTEXT,
+            b"",
+        ] {
+            assert_eq!(verify(&vk, MSG, ctx, &release), bad, "{alg:?} {ctx:?}");
+            let other = sign(&sk, MSG, ctx, &mut OsRng).unwrap();
+            assert_eq!(verify(&vk, MSG, ctx, &other), Ok(()), "{alg:?} {ctx:?}");
+            assert_eq!(
+                verify(&vk, MSG, RELEASE_CONTEXT, &other),
+                bad,
+                "{alg:?} {ctx:?}"
+            );
+        }
     }
 }
 

@@ -829,10 +829,11 @@ fn vk_share_no_acceptable_suite_names_the_settings_to_compare() {
 // ── T4.3h: key generation never destroys an existing key ────────────────────
 
 /// Every `keygen` target, with the two files it writes.
-const KEYGEN_TARGETS: [(&str, [&str; 2]); 3] = [
+const KEYGEN_TARGETS: [(&str, [&str; 2]); 4] = [
     ("server", ["server.sk", "server.vk"]),
     ("client", ["client.sk", "client.vk"]),
     ("tls", ["tls.crt", "tls.key"]),
+    ("release", ["release.sk", "release.vk"]),
 ];
 
 /// Name and content of every file in `dir`, sorted by name.

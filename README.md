@@ -6,7 +6,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/rust-1.75%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.75+">
-  <img src="https://img.shields.io/badge/tests-935_passing-brightgreen?style=for-the-badge" alt="935 tests passing">
+  <img src="https://img.shields.io/badge/tests-1070_passing-brightgreen?style=for-the-badge" alt="1070 tests passing">
   <img src="https://img.shields.io/badge/PQC_handshake-pure_Rust-blue?style=for-the-badge" alt="PQC handshake in pure Rust">
   <img src="https://img.shields.io/badge/PQC-ML--KEM--1024_%2B_ML--DSA--87-blueviolet?style=for-the-badge" alt="PQC: ML-KEM-1024 + ML-DSA-87">
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=for-the-badge" alt="Apache-2.0">
@@ -147,6 +147,26 @@ gh attestation verify latticeshield-x86_64-unknown-linux-gnu \
 | `LATTICESHIELD_INSTALL_DIR=<dir>` | Install directory (default `/usr/local/bin`) |
 
 An attestation proves where a binary was built, not that the code is trustworthy: anyone with write access to the repository can still publish an attested release.
+
+#### Verifying a release signature
+
+**No release is signed yet, and no release key has been published.** The CLI on `main` can check an ML-DSA-87 signature that the maintainer makes offline over `checksums.txt`; the CLI of release v0.4.0 does not have the command. Once a release carries a `checksums.txt.sig`, verify it like this:
+
+1. Download `checksums.txt`, `checksums.txt.sig` and the binary from the release, and get the release verifying key (`release.vk`) and its fingerprint from where the maintainer publishes them, which is not the release itself.
+2. Check the signature, with the tag you mean to install:
+
+   ```sh
+   latticeshield release verify --vk release.vk --tag <tag> checksums.txt
+   ```
+
+3. Compare the `SHA-384:` fingerprint it prints with the published one. If they differ, do not install: the signature was made with another key.
+4. Check the binary against the signed `checksums.txt` (on macOS, use `shasum -a 256 -c` instead of `sha256sum -c`):
+
+   ```sh
+   grep '  latticeshield-x86_64-unknown-linux-gnu$' checksums.txt | sha256sum -c
+   ```
+
+This check needs a `latticeshield` CLI you already trust, so it does not protect a first install; the GitHub attestation covers that case. `install.sh` does not check this signature. The maintainer steps are in [`RELEASING.md`](RELEASING.md).
 
 ### 2. Generate a keypair
 
@@ -455,6 +475,15 @@ latticeshield-bridge admin-keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65] [--for
 latticeshield keygen server <dir> [--force]   # server.sk (0600) + server.vk (0644)
 latticeshield keygen client <dir> [--force]   # client.sk (0600) + client.vk (0644)
 latticeshield keygen tls <dir> [--force]      # tls.crt + tls.key (self-signed, dev only)
+latticeshield keygen release <dir> [--force]  # release.sk (0600) + release.vk (0644), always ML-DSA-87; run it offline
+
+# Sign a release file offline for one release tag (maintainer steps: RELEASING.md)
+latticeshield release sign --sk <release.sk> --tag <tag> <file> [--out <sig>] [--force]
+# → <file>.sig; an existing file is replaced only with --force, a key file or the signed file never
+
+# Verify the signature of a release file
+latticeshield release verify --vk <release.vk> --tag <tag> <file> [--sig <sig>]
+# → Release tag + SHA-384 fingerprint of the key; exits 0 only when the signature is valid for that tag
 
 # Inspect a verifying key
 latticeshield vk-info ./keys/server.vk
@@ -508,49 +537,27 @@ while let Some(event) = rx.recv().await {
 
 ## Browser SDK (`@latticeshield/js`)
 
-> **Protocol note**: `@latticeshield/js` 0.4.0 speaks the previous protocol and cannot connect to a bridge built from `main`, which speaks protocol v2 only.
+> **Protocol note**: the published `@latticeshield/js` 0.4.0 speaks the previous protocol and cannot connect to a bridge built from `main`, which speaks protocol v2 only. A browser client needs the SDK from `main` and the WebAssembly module `latticeshield-wasm`, which is not distributed: [build both locally](#building-from-source) and make your bundler resolve the name `latticeshield-wasm` to `latticeshield-wasm/pkg/`.
 
-Browsers can connect to LatticeShield directly — no plugin, no native agent. The bridge WebSocket listener (`:8446`) speaks the same hybrid PQC handshake as the Rust client. All crypto runs inside a Web Worker backed by a WASM module so session keys never touch the main thread.
+This section describes the SDK on `main`. It connects a web page to the bridge WebSocket listener (`:8446`) — no plugin, no native agent — with the same protocol v2 handshake as the Rust client. The pinned bridge key decides the suite: ML-DSA-87 for `p384-mlkem1024`, ML-DSA-65 for `x25519-mlkem768`. The handshake and the encryption run in the WebAssembly module inside a Web Worker, so session keys never touch the main thread.
 
 > **Client authentication**: a browser presents no client key, and the WebSocket listener requires one by default. To accept browser clients, set `[websocket].require_client_auth = false` on purpose. That listener then accepts any client that completes the handshake, browser or not: the client still authenticates the bridge with the pinned bridge key, but the bridge does not authenticate the client. A non-empty `allowed_origins` keeps out web pages from other origins, not programs, which can send any `Origin` header.
-
-```sh
-npm install @latticeshield/js
-```
 
 ```ts
 import { PQCSession } from '@latticeshield/js';
 
 const session = new PQCSession({
-  bridgeUrl:      'wss://bridge.example.com:8446',
-  serverVkBytes:  SERVER_VK,   // Uint8Array(1952) — pin at build time
+  bridgeUrl:           'wss://bridge.example.com:8446',
+  serverVkFile:        SERVER_VK_FILE,    // Uint8Array with the server.vk file — pin at build time
+  expectedFingerprint: 'SHA-384:<hex>',   // optional, from `latticeshield vk-info`
 });
 
-await session.connect();
+session.on('message', (data) => console.log(data));   // subscribe before connecting
+const { suite, fingerprint } = await session.connect();   // rejects if it fails
 await session.send(new TextEncoder().encode('hello'));
-session.on('message', (data) => console.log(data));
 ```
 
-**React hook** with automatic exponential-backoff reconnect (1 s × 2ⁿ, cap 30 s, 3 retries):
-
-```ts
-import { usePQCSession } from '@latticeshield/js';
-
-const { status, send, lastMessage, error } = usePQCSession({
-  bridgeUrl:     'wss://bridge.example.com:8446',
-  serverVkBytes: SERVER_VK,
-});
-```
-
-**CSP requirements:**
-```http
-Content-Security-Policy:
-  script-src  'self' 'wasm-unsafe-eval';
-  worker-src  'self' blob:;
-  connect-src 'self' wss://bridge.example.com:8446;
-```
-
-The `serverVkBytes` must be pinned at build time — never fetched at runtime. See [`latticeshield-js/README.md`](latticeshield-js/README.md) for the full API reference, SRI hashing, and VK distribution guide.
+The page must be a secure context (HTTPS or `localhost`), and its Content Security Policy must allow the module, the worker and the bridge address. Pin `serverVkFile` at build time; if you must obtain it at runtime, pin `expectedFingerprint` instead. See [`latticeshield-js/README.md`](latticeshield-js/README.md) for the full API: options, events, error codes, the React hook `usePQCSession`, `fetchVK`, CSP and SRI.
 
 ---
 
@@ -686,7 +693,7 @@ CNSA 2.0 is the set of quantum-resistant algorithms that the NSA approves for US
 | Signatures: ML-DSA-87 | ML-DSA-87 for bridge and client authentication | [`sig.rs`](latticeshield-crypto/src/sig.rs) |
 | Symmetric encryption: AES with 256-bit keys | AES-256-GCM | [`channel.rs`](latticeshield-crypto/src/channel.rs) |
 | Hashing: SHA-384 or SHA-512 | SHA-384 for the transcript, HKDF and HMAC | [`wire.rs`](latticeshield-crypto/src/wire.rs), [`schedule.rs`](latticeshield-crypto/src/schedule.rs) |
-| Software and firmware signing: ML-DSA-87, LMS or XMSS | **Not implemented.** Releases carry SHA-256 checksums and a GitHub attestation, with no ML-DSA, LMS or XMSS signature | [`release.yml`](.github/workflows/release.yml) |
+| Software and firmware signing: ML-DSA-87, LMS or XMSS | **Tooling only.** The CLI can sign and verify release files with ML-DSA-87 ([`RELEASING.md`](RELEASING.md)). Published releases are not signed with it yet: they carry SHA-256 checksums and a GitHub attestation | [`relsig.rs`](latticeshield-crypto/src/relsig.rs), [`release.yml`](.github/workflows/release.yml) |
 
 The bridge accepts and the client offers only this suite unless you change `allowed_suites` or `suites`.
 
@@ -702,7 +709,7 @@ The [FAQ](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0_
 - **Not the backend connection.** The bridge forwards plain TCP to your backend.
 - **Not the control-plane connection.** It is off by default; commands and heartbeats are ML-DSA-signed (the initial registration is not), but the HTTP(S) transport is not the LatticeShield handshake.
 - **No hardware key protection or validated RNG.** The signing key is a 32-byte seed in an unencrypted file (mode 0600), and randomness comes from the operating system.
-- **Not the browser SDK.** `@latticeshield/js` 0.4.0 speaks the previous protocol (ML-KEM-768, ML-DSA-65), and the npm package does not include the WebAssembly module it needs.
+- **Not the published browser SDK.** `@latticeshield/js` 0.4.0 speaks the previous protocol (ML-KEM-768, ML-DSA-65). The SDK on `main` speaks protocol v2 through the same `latticeshield-crypto` implementation as the bridge, compiled to WebAssembly. That module is not distributed, in the npm package or elsewhere: you build it yourself.
 - **No signed audit log.** Events go to the process log and to metrics counters only.
 - **No SLH-DSA.** LatticeShield does not implement it, and it is [not part of CNSA 2.0](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF).
 - **Pre-1.0 cryptographic crates.** `ml-kem` 0.3.5, `libcrux-ml-dsa` 0.0.12, `p384` 0.14.0, `aes-gcm` 0.10.3, `hkdf` 0.12.4, `hmac` 0.12.1 and `sha2` 0.10.9. [`deny.toml`](deny.toml) documents two advisory exceptions, both for unmaintained crates: `rustls-pemfile` (loads TLS certificates) and `proc-macro-error2` (build time only).
@@ -756,11 +763,12 @@ latticeshield/
 ```sh
 # Requires Rust 1.75+
 cargo build --release -p latticeshield-bridge   # reverse proxy daemon
-cargo build --release -p latticeshield          # key management CLI
+cargo build --release -p latticeshield-cli      # key management CLI
 cargo build --release -p latticeshield-client   # server-side PQC client proxy
 
 # Build the browser WASM module (requires wasm-pack)
-wasm-pack build --target bundler latticeshield-wasm
+# --no-opt: without it the build fails with wasm-pack 0.14.0 and rustc 1.94.0, because the wasm-opt it downloads rejects the compiler's output
+wasm-pack build --target bundler --no-opt latticeshield-wasm
 
 # Build the JS SDK
 cd latticeshield-js && npm install && npm run build
@@ -771,19 +779,23 @@ cd latticeshield-js && npm install && npm run build
 ## Tests
 
 ```sh
-cargo test --workspace                    # 743 Rust tests (plus 5 ignored: 4 Docker-only and 1 extended sweep)
-cd latticeshield-js && npm test           # 192 TypeScript tests
+cargo test --workspace                    # 806 Rust tests (plus 7 ignored: 4 Docker-only and 3 extended sweeps)
+cd latticeshield-js && npm test           # 264 TypeScript unit tests
+npm run test:interop                      # 23 interop cases, also from latticeshield-js/
 ```
+
+The badge counts the Rust tests and the TypeScript unit tests, not the interop cases. Those run the SDK in Node, not in a browser, against a real bridge, and need the binaries and the WebAssembly module [built first](latticeshield-js/README.md#interop-tests).
 
 | Crate / Package | Tests | Coverage highlights |
 |---|---|---|
-| `latticeshield-bridge` | 414 (137 unit lib + 246 unit main + 31 integration) | Config validation, TCP/WebSocket/TLS/healthz integration, per-IP cap, admin channel |
-| `latticeshield-client` | 80 (53 unit + 27 integration) | Client proxy lifecycle, PQC handshake, config, auto-reconnect |
-| `latticeshield-crypto` | 192 (32 unit + 160 integration) | Handshake vectors, anti-replay, key rotation, signing domain separation |
-| `latticeshield-cli` | 30 | Key management CLI integration |
-| `latticeshield-wasm` | 5 (1 unit + 4 integration) | WASM↔Rust wire format parity |
+| `latticeshield-bridge` | 428 (139 unit lib + 250 unit main + 39 integration) | Config validation, TCP/WebSocket/TLS/healthz integration, per-IP cap, admin channel |
+| `latticeshield-client` | 81 (54 unit + 27 integration) | Client proxy lifecycle, PQC handshake, config, auto-reconnect |
+| `latticeshield-crypto` | 220 (33 unit + 187 integration) | Handshake vectors, anti-replay, key rotation, signing domain separation |
+| `latticeshield-cli` | 31 (1 unit + 30 integration) | Key management CLI integration |
+| `latticeshield-wasm` | 24 (1 unit + 23 integration) | Protocol v2 client session |
 | `latticeshield-integration-tests` | 22 (2 gRPC + 2 HTTP + 1 matrix + 6 TCP raw + 11 v2 stack) | Protocol reconnect classification, PQC ephemeral freshness invariant |
-| `latticeshield-js` | 192 | PQCSession lifecycle, VK copy, unexpected close, framing, nonce layout |
+| `latticeshield-js` | 264 unit | PQCSession lifecycle and options, send order, unexpected close, React hook, `fetchVK` |
+| `latticeshield-js` (interop) | 23 | Real bridge, both suites: echo, key rotation, refusals, killed bridge, `fetchVK` |
 
 ---
 

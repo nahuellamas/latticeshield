@@ -1985,6 +1985,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "latticeshield-audit"
+version = "0.4.0"
+dependencies = [
+ "latticeshield-crypto",
+ "libc",
+ "rand_core 0.6.4",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "slh-dsa",
+ "thiserror 1.0.69",
+ "zeroize",
+]
+
+[[package]]
 name = "latticeshield-bridge"
 version = "0.4.0"
 dependencies = [
@@ -2111,18 +2126,12 @@ name = "latticeshield-wasm"
 version = "0.4.0"
 dependencies = [
  "getrandom 0.2.17",
- "hkdf 0.12.4",
  "js-sys",
  "latticeshield-crypto",
- "libcrux-ml-dsa",
- "ml-kem",
- "rand_core 0.10.1",
  "rand_core 0.6.4",
  "sha2 0.10.9",
  "wasm-bindgen",
  "wasm-bindgen-test",
- "x25519-dalek",
- "zeroize",
 ]
 
 [[package]]
@@ -3739,6 +3748,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "signature"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
+dependencies = [
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "siphasher"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3755,6 +3773,26 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "slh-dsa"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0dd7976c8380341ee0de5d3f492465e8dd7d4f8a8d77819676346de9143313a8"
+dependencies = [
+ "const-oid",
+ "digest 0.11.3",
+ "hmac 0.13.0",
+ "hybrid-array",
+ "pkcs8",
+ "rand_core 0.10.1",
+ "sha2 0.11.0",
+ "shake",
+ "signature",
+ "typenum",
+ "zerocopy",
+ "zeroize",
+]
 
 [[package]]
 name = "smallvec"

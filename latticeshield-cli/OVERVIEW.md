@@ -11,16 +11,30 @@ This is the single command you run when setting up LatticeShield. Think of it as
 - Generates a TLS certificate (that means: a standard web security credential used by browsers and curl to verify the server) that covers both the regular web listener and the fast QUIC (that means: a modern connection protocol) listener.
 - Displays a fingerprint (that means: a short unique identifier derived from a key) for any key file, so you can confirm two parties are using the same key without sharing the key itself.
 - Contacts a running bridge to create a one-time download link for the server's digital ID card, making it easy to set up new client operators without manual file transfers.
+- Signs a release file such as `checksums.txt` on an offline machine, and lets anyone who has the published verifying key check that signature.
 - Shows a welcome screen with a guided list of available commands when run with no arguments.
 
 ## How It Fits Together
 
 latticeshield-cli is a thin front-door for the whole system. It does not run any server or handle any network connections during key generation — it only generates files or coordinates with a running bridge. Under the hood it calls the key generation functions from latticeshield-bridge and latticeshield-client, so the output is always compatible with those programs. The `vk-share` command is the only one that requires a running bridge — it contacts the bridge's management port to generate a download link, then prints that link so you can share it with the client operator.
 
+## Offline Release Signature
+
+- `latticeshield keygen release <dir>` creates `release.sk` (secret, mode 0600) and `release.vk` (public). They are always ML-DSA-87. Run it on an offline machine and keep `release.sk` there; no CI job needs it.
+- `latticeshield release sign --sk release.sk --tag v0.5.0 checksums.txt` writes `checksums.txt.sig` (`--out` names another file). It signs the release tag together with the exact bytes of the file, up to 16 MiB. It refuses to replace an existing file unless `--force`, and even then never writes over the signed file or any LatticeShield key file. The signature appears complete or not at all. If the command is killed while it writes, it can leave a hidden file named `.<name>.tmp-<pid>-<nanos>` next to the signature: it may already be a complete, valid signature, and it is safe to delete.
+- `latticeshield release verify --vk release.vk --tag v0.5.0 checksums.txt` reads `checksums.txt.sig` (`--sig` names another file). `--tag` is the release you mean to install, so an old checksums file with its old valid signature is refused when it is offered as a new release. It exits 0 and prints the tag and the signer's `SHA-384:` fingerprint when the signature is valid. Otherwise it exits 1 with one line that says why: signed by another key, signed for another release, an altered file or signature, a malformed signature file, or an unsupported algorithm.
+
+Any ML-DSA-87 key file can make a release signature: key files do not say what a key is for, and only the label inside the signature separates releases from other uses. So what makes a signature trustworthy is that the printed fingerprint equals the release key fingerprint the maintainer published somewhere other than the release itself.
+
+`release verify` needs a CLI you already trust, so it does not protect a first install. The GitHub attestation, which `install.sh` checks, covers that case.
+
+The signature file is binary: `LSS1`, the algorithm id (`0x02`, ML-DSA-87), the 48-byte SHA-384 fingerprint of the verifying-key file, one byte with the tag length, the tag (1 to 64 characters of `A-Z a-z 0-9 . _ + -`, not starting with `-`), and the 4,627-byte signature; 4,681 bytes plus the tag. The signature covers the tag length, the tag and the file.
+
 ## What Changed in This Release
 
+- New commands `keygen release`, `release sign` and `release verify` for offline release signatures.
 - The CLI is now available as a pre-built binary for Linux (x86_64 and arm64) and macOS (Intel and Apple Silicon). Install with `install.sh` — no Rust compiler needed.
 - The CLI binary no longer pulls in OpenSSL indirectly when making web requests. It now uses the same security library (rustls) as the rest of the project, keeping the dependency tree consistent and the binary free of C-library dependencies.
 
 ---
-*Last updated: 2026-03-26 — latticeshield-mes19-ci-release*
+*Last updated: 2026-12-28 — pqc-hardening-v2 (T8b)*

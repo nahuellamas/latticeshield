@@ -4,11 +4,35 @@ Browser SDK for the LatticeShield PQC bridge. Gives any browser application a
 post-quantum-safe encrypted channel to a backend service without writing any
 crypto code.
 
-- **Crypto runs in a Web Worker** — the main thread only sees plaintext.
-- **WASM-backed** — ML-KEM-768, ML-DSA-65, and AES-256-GCM via
-  `latticeshield-wasm` compiled from the same Rust codebase as the bridge.
+- **Crypto runs in a Web Worker** — keys stay inside the worker; the main thread
+  sees your data, ciphertext, the suite name and the bridge key fingerprint.
+- **WASM-backed** — protocol v2 with both suites, `p384-mlkem1024` (ML-DSA-87) and
+  `x25519-mlkem768` (ML-DSA-65), and AES-256-GCM, via `latticeshield-wasm`,
+  compiled from the same Rust codebase as the bridge. The algorithm of the pinned
+  bridge key decides which suite is offered.
 - **React-optional** — `PQCSession` is framework-agnostic; `usePQCSession` is
   a convenience hook for React 18+.
+
+## Before you start
+
+- **The WebAssembly module (`latticeshield-wasm`) is not distributed with this
+  package**, and the SDK cannot run without it: `connect()` then fails with
+  `wasm_unavailable`. The worker imports it by the bare name `latticeshield-wasm`,
+  which your bundler must resolve. See [Building the WASM module](#building-the-wasm-module).
+- **A browser presents no client key**, and the bridge requires one by default. The
+  bridge's WebSocket listener must be configured to accept that:
+
+  ```toml
+  [websocket]
+  require_client_auth = false
+  ```
+
+  Any browser that reaches that listener can then connect, so authenticate your
+  users in the application behind the bridge. With the setting on, `connect()` fails
+  with `client_key_required`.
+- **The page must be a secure context** (HTTPS, or `localhost`): the SDK checks the
+  pinned key file with Web Crypto, which browsers offer only there. Elsewhere `connect()`
+  fails with `insecure_context`.
 
 ---
 
@@ -17,20 +41,24 @@ crypto code.
 ```ts
 import { PQCSession } from '@latticeshield/js';
 
-// serverVkBytes is the 1952-byte ML-DSA-65 verifying key — pin this at
-// build time, never fetch it at runtime (see Security section below).
+// serverVkFile is the bridge's verifying-key file (server.vk, LSK2 format).
+// Pin it at build time (see Security section below).
 const session = new PQCSession({
   bridgeUrl: 'wss://bridge.example.com:8446',
-  serverVkBytes: MY_PINNED_VK_BYTES,   // Uint8Array, 1952 bytes
+  serverVkFile: MY_PINNED_VK_FILE,   // Uint8Array
 });
 
-await session.connect();      // performs PQC handshake — resolves when ready
-
-await session.send(new TextEncoder().encode('hello'));
-
+// Subscribe before connecting: a message nobody listens to is lost.
 session.on('message', (data) => {
   console.log('received:', new TextDecoder().decode(data));
 });
+session.on('error', (err) => console.error('session failed:', err.code, err.message));
+session.on('close', () => console.log('session closed'));
+
+const { suite, fingerprint } = await session.connect();   // rejects if it fails
+console.log(suite, fingerprint);   // 'p384-mlkem1024', 'SHA-384:…'
+
+await session.send(new TextEncoder().encode('hello'));
 
 session.close();
 ```
@@ -43,16 +71,16 @@ import { usePQCSession } from '@latticeshield/js';
 function App() {
   const { status, send, lastMessage, error } = usePQCSession({
     bridgeUrl: 'wss://bridge.example.com:8446',
-    serverVkBytes: MY_PINNED_VK_BYTES,
+    serverVkFile: MY_PINNED_VK_FILE,
     autoConnect: true,           // connect on mount (default)
-    maxReconnectAttempts: 3,     // exponential backoff (default)
+    maxReconnectAttempts: 3,     // default; 0 disables the automatic reconnect
   });
 
   return (
     <div>
       <p>Status: {status}</p>
       {lastMessage && <p>Last: {new TextDecoder().decode(lastMessage)}</p>}
-      {error && <p>Error: {error.message}</p>}
+      {error && <p>Error: {error.code}: {error.message}</p>}
       <button onClick={() => send(new TextEncoder().encode('ping'))}>
         Send
       </button>
@@ -73,33 +101,116 @@ does not start with `wss://`.
 | Method / Property | Description |
 |---|---|
 | `new PQCSession(options)` | Constructs a session — does not connect yet |
-| `connect(): Promise<void>` | Opens the WebSocket and performs the PQC handshake |
-| `send(data: Uint8Array): Promise<void>` | Encrypts and sends data; queues during key rotation |
-| `recv(): Promise<Uint8Array>` | Awaits the next decrypted message (sequential reads) |
-| `close(): void` | Closes the WebSocket and terminates the Worker |
-| `on(event, handler)` | Subscribe: `'message'`, `'error'`, `'close'`, `'keyrotate'` |
+| `connect(): Promise<PQCConnectionInfo>` | Opens the WebSocket and performs the PQC handshake. Resolves to `{ suite, fingerprint }`; rejects if it fails |
+| `send(data: Uint8Array): Promise<void>` | Encrypts and sends data. Overlapping calls are sent in call order. Anything but a `Uint8Array` (a `Buffer` is one, and so is a `Uint8Array` created in an iframe), and a `Uint8Array` whose buffer is detached, is refused with `invalid_option`, and the session goes on |
+| `recv(): Promise<Uint8Array>` | Awaits the next decrypted message (sequential reads); rejects if the session ends |
+| `close(): void` | Closes the WebSocket, releases the keys and terminates the Worker |
+| `on(event, handler)` | Subscribe: `'message'`, `'error'`, `'close'` |
 | `off(event, handler)` | Unsubscribe |
 | `once(event, handler)` | One-shot subscription |
+
+`suite` is `'p384-mlkem1024'` or `'x25519-mlkem768'`. `fingerprint` is the SHA-384
+fingerprint of the key the bridge proved to hold, in the format `verifyingKeyInfo`
+returns. The bridge's data is a byte stream: how it is divided into messages carries
+no meaning.
 
 #### `PQCSessionOptions`
 
 | Field | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `bridgeUrl` | `string` | yes | — | WebSocket URL — must start with `wss://` |
-| `serverVkBytes` | `Uint8Array` | yes | — | Pre-shared ML-DSA-65 verifying key (1952 bytes) |
-| `strict` | `boolean` | no | `false` | If `true`, `connect()` rejects on error instead of silently degrading |
+| `serverVkFile` | `Uint8Array` | yes | — | The bridge's verifying-key file (`LSK2` format, ML-DSA-65 or ML-DSA-87), as `fetchVK` returns it |
+| `expectedFingerprint` | `string` | no | not checked | SHA-384 fingerprint the key file must have: 96 hex digits, optional `SHA-384:` prefix. Checked before any connection is opened |
+| `maxFrameSize` | `number` | no | `65536` | Largest record payload in bytes, 1024 to 16777216. Set it to the bridge's `[server].max_frame_size`. It must not exceed it, or the bridge refuses large sends; if it is smaller, the session fails when the bridge sends a larger record |
+| `connectTimeoutMs` | `number` | no | `30000` | Milliseconds allowed from the call to `connect()` until the socket is open, the loading of the WebAssembly module included. 1 to 2147483647 |
+| `handshakeTimeoutMs` | `number` | no | `10000` | Milliseconds allowed for the handshake, counted from the moment the socket opens. 1 to 2147483647 |
 | `workerUrl` | `string` | no | auto-resolved | Custom URL to the Worker bundle (advanced) |
 
+#### Events
+
+| Event | Argument | When |
+|---|---|---|
+| `'message'` | `Uint8Array` | Decrypted data arrived |
+| `'error'` | `PQCSessionError` | The connection or the session failed |
+| `'close'` | — | The session ended without a failure: `close()` was called, or the socket closed after the session was established |
+
+Each connection ends with exactly one `'error'` or one `'close'`. After it nothing
+more is sent or delivered, and `send()` and `recv()` reject. To connect again, call
+`close()` first if the session failed, then `connect()`. Key rotation is answered
+inside the worker and has no event.
+
+What happens to data that arrived before the end depends on how the session ended:
+
+- **The socket closed, or the module reported a failure** (a damaged record, for
+  example): the data the module verified before that point is delivered first.
+- **The application called `close()`, or the SDK itself failed the session** (a
+  timeout, a message that is not binary, a crashed worker): data still being
+  processed is discarded.
+
+If the worker crashes, it is terminated at once, which discards the session's memory
+with the keys in it; the keys are not wiped first, as they are in every other case
+once the session has started.
+
+#### Error codes
+
+Failures are `PQCSessionError` objects with a stable `code` and a `message` for
+people. Operations cut short by a close reject with `SessionClosedError` (code
+`SESSION_CLOSED`). The constructor throws a `PQCSessionError` with code
+`invalid_option` for a value it cannot use.
+
+| Code | What to do |
+|---|---|
+| `invalid_option` | Correct the option, or the argument of `send()`, that the message names. If it says the buffer is detached, the bytes were transferred away (for example by `postMessage`): pass an array that still holds them |
+| `insecure_context` | Web Crypto is not available: serve the page over HTTPS or from `localhost` |
+| `fingerprint_mismatch` | Do not connect. The pinned key file is not the one you expected: get the right file or fingerprint from the operator |
+| `pinned_key_mismatch` | Do not connect. The WebAssembly module checked the bridge against another key than the one you supplied: check where the module and the worker come from |
+| `invalid_pinned_key` | Pass the whole `LSK2` verifying-key file (`server.vk`), not a raw key or a signing key |
+| `invalid_max_frame_size` | The WebAssembly module refused `maxFrameSize`: check that the module and this package are compatible versions |
+| `wasm_unavailable` | Provide the `latticeshield-wasm` module and check that your bundler and CSP allow it |
+| `worker_error` | Check `workerUrl`, the `worker-src` directive and the browser console |
+| `connect_timeout` | The module did not load or the socket did not open in time: check the network, that the module can be fetched, and the bridge address, then retry or raise `connectTimeoutMs` |
+| `handshake_timeout` | Check that the URL is a LatticeShield bridge, then retry or raise `handshakeTimeoutMs` |
+| `socket_closed` | The socket closed before the session was established. Check the address, the TLS certificate and the bridge log, then retry |
+| `server_auth_failed` | Do not retry blindly. The bridge does not hold the pinned key, or the handshake was changed on the way: verify the key with the operator |
+| `client_key_required`, `bridge_client_auth_required` | Set `[websocket].require_client_auth = false` on the bridge |
+| `bridge_no_acceptable_suite` | Allow the suite of the pinned key's algorithm in the bridge's `allowed_suites` |
+| `bridge_unsupported_version` | Use an SDK and a bridge that speak the same protocol version |
+| `bridge_authentication_failed` | The bridge rejected the client's authentication: check its client authentication settings and its log |
+| `bridge_malformed_message`, `bridge_unknown_error` | Check the bridge log and that both sides are compatible versions |
+| `protocol_violation` | A damaged, replayed, missing or oversized record, or a message that is not binary, arrived. Check that `maxFrameSize` matches the bridge, then connect again |
+| `not_established` | Wait for `connect()` to resolve before `send()`. The session goes on |
+| `session_dead` | The session had already failed: connect again |
+| `internal_error` | Not expected: connect again, and report it |
+
+The `bridge_*` codes come from a message that is not authenticated: use them to
+diagnose, not as proof of what the bridge said.
+
 ### `usePQCSession`
+
+Takes every `PQCSessionOptions` field plus:
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `autoConnect` | `boolean` | `true` | Connect on mount |
+| `maxReconnectAttempts` | `number` | `3` | 0 disables the automatic reconnect. Any positive value allows one reconnect each time an established session drops; how large it is makes no difference |
 
 | Field returned | Type | Description |
 |---|---|---|
 | `status` | `PQCSessionStatus` | `'idle'` \| `'connecting'` \| `'ready'` \| `'error'` \| `'closed'` |
 | `send` | `(data: Uint8Array) => Promise<void>` | Send encrypted data |
 | `lastMessage` | `Uint8Array \| null` | Most recent decrypted message |
-| `error` | `Error \| null` | Last error, if any |
+| `error` | `PQCSessionError \| null` | Last error, if any |
 | `connect` | `() => void` | Manually trigger connect |
-| `disconnect` | `() => void` | Close and disable auto-reconnect |
+| `disconnect` | `() => void` | Close, and cancel a pending automatic reconnect |
+
+**When the hook reconnects.** It opens a new session by itself in one case only: the
+socket of an established session closed. It does so once, one second later, unless
+`maxReconnectAttempts` is 0. It never reconnects after a failure, whatever its code,
+and that includes a failure of the reconnection itself: `status` is then `'error'` and
+your application decides whether to call `connect()`. An authentication or pinning
+failure must not be retried blindly. Your own `connect()` (which replaces an open
+session), `disconnect()` and unmounting never trigger a reconnect, and they cancel a
+pending one.
 
 ### `fetchVK(baseUrl, token, expectedFingerprint?)`
 
@@ -134,31 +245,35 @@ The promise rejects, without returning any bytes, when the token is unknown
 (404), expired or already used (410), when the response is larger than 16384
 bytes (the largest valid one is 5349), when the key file is malformed, when the
 response's `algorithm` or `fingerprint` disagrees with the file, or when the
-file does not match `expectedFingerprint`.
+file does not match `expectedFingerprint`. Without Web Crypto it rejects with a
+`PQCSessionError` of code `insecure_context` before the request is sent.
 
-> **Not usable with `PQCSession`.** The current session accepts only a raw
-> 1952-byte ML-DSA-65 key as `serverVkBytes`. Neither the `LSK2` file nor any
-> ML-DSA-87 key works with it until the session moves to protocol v2.
+The file is what `PQCSession` takes as `serverVkFile`.
 
 ### `verifyingKeyInfo(file)`
 
 Checks an `LSK2` verifying-key file and resolves to `{ algorithm, fingerprint }`,
 both computed from the bytes: `algorithm` is `'ML-DSA-65'` or `'ML-DSA-87'`, and
 `fingerprint` is `SHA-384:` plus 96 lowercase hex digits over the whole file, as
-printed by `latticeshield vk-info`. Rejects if the argument is not a `Uint8Array`
-or the file is malformed.
+printed by `latticeshield vk-info`. Rejects if the argument is not a `Uint8Array`,
+its buffer is detached or the file is malformed, and with a `PQCSessionError` of
+code `insecure_context` when Web Crypto is not available.
 
 ---
 
 ## Building the WASM module
 
-`@latticeshield/js` imports from the `latticeshield-wasm` crate's build output.
-You must compile it before building the npm package.
+The module is not distributed with `@latticeshield/js`. These steps build it from the
+`latticeshield-wasm` crate of the LatticeShield repository.
+
+`--no-opt` skips the size optimization of the module with `wasm-opt`. Without it the build
+fails with wasm-pack 0.14.0 and rustc 1.94.0: the `wasm-opt` that wasm-pack downloads
+(version 117) rejects the bulk memory operations the compiler produces.
 
 ### Target: `web` (standalone, no bundler required)
 
 ```sh
-wasm-pack build --target web latticeshield-wasm
+wasm-pack build --target web --no-opt latticeshield-wasm
 ```
 
 Outputs to `latticeshield-wasm/pkg/`. Use this target when loading the WASM
@@ -168,7 +283,7 @@ does not go through a bundler.
 ### Target: `bundler` (Vite / webpack)
 
 ```sh
-wasm-pack build --target bundler latticeshield-wasm
+wasm-pack build --target bundler --no-opt latticeshield-wasm
 ```
 
 Also outputs to `latticeshield-wasm/pkg/`. Use this target when importing from
@@ -178,13 +293,39 @@ the WASM module inside a Vite or webpack build — the bundler handles the
 **When in doubt, use `--target bundler` for Vite projects and `--target web`
 for anything that loads modules directly in the browser.**
 
-The `latticeshield-js` package imports from `../latticeshield-wasm/pkg/` at
-build time. Run `wasm-pack` before `npm run build`:
+The worker imports the bare name `latticeshield-wasm`: make your bundler resolve it to
+`latticeshield-wasm/pkg/`, for example with an alias. `npm run build` compiles only
+the TypeScript and does not need the module.
+
+---
+
+## Interop tests
+
+`npm test` runs the unit tests, with a fake socket and a fake module. `npm run
+test:interop` runs this package's session and worker with the built WASM module and
+Node's own WebSocket against a real `latticeshield-bridge` process, with keys and
+certificate from the real `keygen` commands and a local echo server as the backend. It
+covers, for both suites: connection, echo, key rotation during a transfer, overlapping
+sends, every refusal (wrong key, wrong fingerprint, client key required, suite not
+allowed), a bridge killed during a transfer, and `fetchVK` with a one-time token. It also
+covers the refusal of a page whose `Origin` the bridge does not allow.
+
+It needs Node 22.19 or later and builds nothing itself. From the root of the repository:
 
 ```sh
-wasm-pack build --target bundler latticeshield-wasm
-cd latticeshield-js && npm run build   # outputs to dist/
+cargo build --locked -p latticeshield-bridge -p latticeshield-cli
+wasm-pack build latticeshield-wasm --target web --no-opt --out-dir ../target/interop/latticeshield-wasm
+cd latticeshield-js && npm run test:interop
 ```
+
+The run stops and names these commands when a binary or the package is missing or older
+than its sources; a change to only a `Cargo.toml` or `Cargo.lock` is not noticed.
+`--no-opt` is explained in [Building the WASM module](#building-the-wasm-module).
+
+It does not cover a real browser: how a page or a bundler loads the worker and the module
+(in the tests the worker runs in a Node thread and the module is read from disk), the
+`Origin` a browser sends (the tests set it), Content Security Policy, the differences
+between Chrome, Firefox and Safari, or the React hook.
 
 ---
 
@@ -220,7 +361,9 @@ Content-Security-Policy:
   worker-src  'self' blob:;
 ```
 
-Add `worker-src 'self' blob:` because `PQCSession` spawns an inline Web Worker.
+Add `worker-src 'self' blob:` because `PQCSession` loads its Web Worker from a URL:
+`'self'` covers the built-in worker served by your own origin, and `blob:` is needed only
+if your bundler turns it into a blob or `workerUrl` is one.
 Adjust `connect-src` to match your bridge host and port.
 
 ---
@@ -260,39 +403,27 @@ pinned hash — even if the CDN is compromised.
 
 ### Server verifying key must be pinned at build time
 
-`serverVkBytes` is the bridge's 1952-byte ML-DSA-65 public key. It
-**must not** be fetched at runtime — a network fetch could be intercepted and
-a different key substituted, defeating the handshake verification entirely.
-Embed the key as a base64 constant in your application bundle, or bake it in
-at CI time.
+`serverVkFile` is the bridge's verifying-key file, and it is what proves the bridge's
+identity. A key fetched at runtime and used as it comes could have been substituted,
+which defeats that proof. Embed the file as a base64 constant in your application
+bundle, or bake it in at CI time.
 
 ```ts
-// Good: embedded at build time
-const VK = Uint8Array.from(atob('AAEC...'), c => c.charCodeAt(0));
+// Good: embedded at build time (base64 of server.vk)
+const VK_FILE = Uint8Array.from(atob('TFNLMg...'), c => c.charCodeAt(0));
 
-// Bad: runtime fetch — never do this
-const VK = await fetch('/api/server-vk').then(r => r.arrayBuffer());
+// Bad: runtime fetch without a check
+const VK_FILE = await fetchVK(baseUrl, token);
 ```
+
+If you must obtain the file at runtime, pin its fingerprint instead: embed the value
+the operator gives you (`latticeshield vk-info`) and pass it as `expectedFingerprint`
+to `PQCSession`, which then refuses any other key before it opens a connection.
 
 ### wss:// only
 
 Plain `ws://` is rejected at construction time. Sending the PQC handshake over
 an unencrypted WebSocket would expose the session setup to a network observer.
-
----
-
-## Wire format constants
-
-These are re-exported from the package for advanced use:
-
-| Constant | Value | Description |
-|---|---|---|
-| `FRAME_DATA` | `0x01` | DATA frame tag byte |
-| `FRAME_KEY_ROTATE` | `0x02` | KEY_ROTATE frame tag byte |
-| `SERVER_HELLO_SIGNED_LEN` | `4557` | Signed ServerHello size (bytes) |
-| `CLIENT_RESPONSE_LEN` | `1120` | ClientResponse size (bytes) |
-| `KEY_ROTATE_FRAME_LEN` | `61` | KEY_ROTATE frame size (bytes) |
-| `VERIFYING_KEY_LEN` | `1952` | ML-DSA-65 verifying key size (bytes) |
 
 ---
 

@@ -2,7 +2,8 @@
  * usePQCSession.ts — React hook for PQCSession.
  *
  * Manages the PQCSession lifecycle (connect on mount, close on unmount).
- * Implements exponential backoff reconnect (max 3 attempts, default).
+ * Opens a new session by itself only when the socket of an established one closed: not
+ * after a failure, and not after the application's own connect() or disconnect().
  *
  * NOTE: This file uses React. It must be imported only in React applications.
  * The react peer dependency is optional — non-React callers use PQCSession directly.
@@ -15,20 +16,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { PQCSession } from '../session.js';
-import type { PQCSessionStatus, PQCSessionOptions } from '../types.js';
+import type { PQCSessionError, PQCSessionStatus, PQCSessionOptions } from '../types.js';
 
-export interface UsePQCSessionOptions {
-  /** WebSocket URL — must start with wss:// */
-  bridgeUrl: string;
-  /** Pre-shared ML-DSA-65 verifying key bytes (1952B, EC-1) */
-  serverVkBytes: Uint8Array;
-  /** If true, reject instead of silently failing (EC-4, default: false) */
-  strict?: boolean;
+/** Between the drop of an established session and the automatic reconnect. */
+const RECONNECT_DELAY_MS = 1000;
+
+export interface UsePQCSessionOptions extends PQCSessionOptions {
   /** Automatically connect on mount (default: true) */
   autoConnect?: boolean;
-  /** URL to the Worker bundle (optional — uses default build output) */
-  workerUrl?: string;
-  /** Maximum reconnect attempts before giving up (default: 3) */
+  /**
+   * 0 disables the automatic reconnect. Any positive value (default: 3) allows one
+   * reconnect, after a fixed delay of one second, each time an established session drops;
+   * a reconnect that fails is not retried. How large the value is makes no difference.
+   */
   maxReconnectAttempts?: number;
 }
 
@@ -36,27 +36,28 @@ export interface UsePQCSessionResult {
   status: PQCSessionStatus;
   send: (data: Uint8Array) => Promise<void>;
   lastMessage: Uint8Array | null;
-  error: Error | null;
+  error: PQCSessionError | null;
   connect: () => void;
   disconnect: () => void;
 }
 
 export function usePQCSession(options: UsePQCSessionOptions): UsePQCSessionResult {
+  const { autoConnect = true, maxReconnectAttempts = 3, ...sessionOptions } = options;
   const {
     bridgeUrl,
-    serverVkBytes,
-    strict = false,
-    autoConnect = true,
+    serverVkFile,
+    expectedFingerprint,
+    maxFrameSize,
+    connectTimeoutMs,
+    handshakeTimeoutMs,
     workerUrl,
-    maxReconnectAttempts = 3,
-  } = options;
+  } = sessionOptions;
 
   const [status, setStatus] = useState<PQCSessionStatus>('idle');
   const [lastMessage, setLastMessage] = useState<Uint8Array | null>(null);
-  const [error, setError] = useState<Error | null>(null);
+  const [error, setError] = useState<PQCSessionError | null>(null);
 
   const sessionRef = useRef<PQCSession | null>(null);
-  const reconnectAttempts = useRef(0);
   const isMounted = useRef(true);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -67,77 +68,80 @@ export function usePQCSession(options: UsePQCSessionOptions): UsePQCSessionResul
     }
   };
 
+  /**
+   * Ends the current session on purpose. It stops being the current one first, so the
+   * handlers below ignore what it reports from here on, its 'close' included.
+   */
+  const dropSession = (): void => {
+    clearReconnectTimer();
+    const session = sessionRef.current;
+    sessionRef.current = null;
+    session?.close();
+  };
+
   const doConnect = useCallback((): void => {
     if (!isMounted.current) return;
 
-    // Close any existing session
-    sessionRef.current?.close();
-    sessionRef.current = null;
+    dropSession();
 
     setStatus('connecting');
     setError(null);
 
     let session: PQCSession;
     try {
-      // Build options object — omit workerUrl if undefined (exactOptionalPropertyTypes)
-      const sessionOpts: PQCSessionOptions = workerUrl !== undefined
-        ? { bridgeUrl, serverVkBytes, strict, workerUrl }
-        : { bridgeUrl, serverVkBytes, strict };
-      session = new PQCSession(sessionOpts);
+      session = new PQCSession(sessionOptions);
     } catch (e) {
-      const err = e instanceof Error ? e : new Error(String(e));
       setStatus('error');
-      setError(err);
+      setError(e as PQCSessionError); // the only thing the constructor throws
       return;
     }
 
     sessionRef.current = session;
 
     session.on('message', (data) => {
-      if (isMounted.current) setLastMessage(data);
+      if (sessionRef.current === session) setLastMessage(data);
     });
 
     session.on('close', () => {
-      if (!isMounted.current) return;
-      setStatus('disconnected');
+      if (sessionRef.current !== session) return;
+      setStatus('closed');
 
-      // Attempt reconnect with exponential backoff
-      if (reconnectAttempts.current < maxReconnectAttempts) {
-        const delay = Math.min(1000 * 2 ** reconnectAttempts.current, 30_000);
-        reconnectAttempts.current += 1;
-
-        reconnectTimerRef.current = setTimeout(() => {
-          if (isMounted.current) doConnect();
-        }, delay);
+      if (maxReconnectAttempts > 0) {
+        reconnectTimerRef.current = setTimeout(doConnect, RECONNECT_DELAY_MS);
       }
     });
 
-    session.on('error', (err) => {
-      if (!isMounted.current) return;
+    // A failure is never followed by an automatic reconnect: most need a person, and
+    // retrying after an authentication or pinning failure would hide an attack.
+    session.on('error', (err: PQCSessionError) => {
+      if (sessionRef.current !== session) return;
       setError(err);
       setStatus('error');
     });
 
     session.connect().then(() => {
-      if (isMounted.current) {
-        setStatus('connected');
-        reconnectAttempts.current = 0;
-      }
-    }).catch((err: unknown) => {
-      if (!isMounted.current) return;
-      const error = err instanceof Error ? err : new Error(String(err));
-      setError(error);
-      setStatus('error');
+      if (sessionRef.current !== session) return;
+      setStatus('ready');
+    }).catch(() => {
+      // Reported by the 'error' event, or closed on purpose.
     });
-  }, [bridgeUrl, serverVkBytes, strict, workerUrl, maxReconnectAttempts]);
+    // `sessionOptions` is a new object on every render, so the list names its fields
+    // instead: every option of PQCSessionOptions must be here, or a change to it is lost.
+  }, [
+    bridgeUrl,
+    serverVkFile,
+    expectedFingerprint,
+    maxFrameSize,
+    connectTimeoutMs,
+    handshakeTimeoutMs,
+    workerUrl,
+    maxReconnectAttempts,
+  ]);
 
   const disconnect = useCallback((): void => {
-    clearReconnectTimer();
-    reconnectAttempts.current = maxReconnectAttempts; // prevent auto-reconnect
-    sessionRef.current?.close();
-    sessionRef.current = null;
-    setStatus('disconnected');
-  }, [maxReconnectAttempts]);
+    dropSession();
+    setStatus('closed');
+  }, []);
 
   const send = useCallback(async (data: Uint8Array): Promise<void> => {
     if (!sessionRef.current) {
@@ -149,7 +153,6 @@ export function usePQCSession(options: UsePQCSessionOptions): UsePQCSessionResul
   // Mount/unmount lifecycle
   useEffect(() => {
     isMounted.current = true;
-    reconnectAttempts.current = 0;
 
     if (autoConnect) {
       doConnect();
@@ -157,9 +160,7 @@ export function usePQCSession(options: UsePQCSessionOptions): UsePQCSessionResul
 
     return (): void => {
       isMounted.current = false;
-      clearReconnectTimer();
-      sessionRef.current?.close();
-      sessionRef.current = null;
+      dropSession();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
