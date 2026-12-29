@@ -138,6 +138,7 @@ fn ctx_for(
     SessionContext {
         handshake: Arc::new(crate::session::server_config(cfg, identity, client).unwrap()),
         listener: "tcp",
+        half_close: true,
         metrics_state: MetricsState::new(),
         rotate_tx: test_rotate_tx(),
     }
@@ -1357,44 +1358,6 @@ async fn dropped_or_reordered_record_closes_the_session() {
     }
 }
 
-/// Un END del cliente termina la sesion como error de protocolo y cuenta un error de
-/// canal, igual que un tipo de frame desconocido.
-#[tokio::test]
-async fn end_record_closes_the_session_like_an_unknown_frame_type() {
-    for end in [true, false] {
-        let identity = test_identity();
-        let backend_addr = spawn_echo_backend().await;
-        let cfg = test_config(backend_addr);
-        let ctx = ctx_for(&identity, None, &cfg);
-        let ms = Arc::clone(&ctx.metrics_state);
-        let (bridge_addr, task) = spawn_bridge_session(ctx, cfg).await;
-
-        let mut client = TcpStream::connect(bridge_addr).await.unwrap();
-        let mut est = v2_connect(&mut client, &identity.verifying_key, None).await;
-        est.channel.write_frame(&mut client, b"one").await.unwrap();
-        let echoed = data_of(read_with_deadline(&mut est, &mut client).await.unwrap());
-        assert_eq!(echoed, b"one");
-        if end {
-            est.channel.send_end(&mut client).await.unwrap();
-        } else {
-            client.write_all(&[0x05]).await.unwrap();
-        }
-        join_with_deadline(task).await.unwrap();
-        let mut rest = [0u8; 64];
-        let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut rest))
-            .await
-            .unwrap()
-            .unwrap_or(0);
-        assert_eq!(n, 0, "end={end}: nada mas llega al cliente");
-        assert_eq!(
-            ms.channel_errors_total
-                .load(std::sync::atomic::Ordering::Relaxed),
-            1,
-            "end={end}"
-        );
-    }
-}
-
 // ── Tests de canal admin PQC (Mes 13) ─────────────────────────────────────────
 
 use crate::admin::{AdminCommand, AdminResponse, CommandFrame};
@@ -2062,3 +2025,5 @@ async fn peer_closing_without_data_is_logged_once_below_warning() {
     let text = logs.text();
     assert!(!text.contains("WARN") && !text.contains("ERROR"), "{text}");
 }
+
+mod half_close;

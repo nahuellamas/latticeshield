@@ -310,9 +310,7 @@ impl ClientSession {
                             }
                         }
                         FrameResult::End => {
-                            return Err(SessionError::violation(
-                                "invalid frame: unexpected END record",
-                            ))
+                            return Err(SessionError::violation(FrameError::unexpected_end()))
                         }
                     }
                     *got_record = true;

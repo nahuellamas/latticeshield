@@ -152,6 +152,7 @@ async fn spawn_capped_listener(
             let ctx = SessionContext {
                 handshake: Arc::clone(&handshake),
                 listener: "tcp",
+                half_close: true,
                 metrics_state: MetricsState::new(),
                 rotate_tx: Arc::clone(&rotate_tx),
             };

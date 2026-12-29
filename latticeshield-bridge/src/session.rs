@@ -20,6 +20,27 @@
 //! pendiente al cliente no se lee del backend. Memoria por sentido: ~un frame maximo.
 //! Cierre: cuando un lado cierra, lo pendiente para el otro se entrega dentro de
 //! [`DRAIN_TIMEOUT`] y la sesion termina.
+//!
+//! Half-close ([`SessionContext::half_close`], the TCP listener). The relay has the same
+//! shape as the native client's (`client_session::run_relay`); here the plain side is the
+//! backend. Each direction ends on its own:
+//!   - backend EOF: every byte read, then one END for the client ("local finished");
+//!   - END from the client: every byte before it, then the write half of the backend
+//!     connection is shut ("peer finished"). Any later byte is a protocol error.
+//!
+//! How a session ends ([`Ending`]):
+//!   - clean: END sent and flushed, END received and delivered;
+//!   - truncated: the tunnel ended (EOF, also inside a record, or an I/O error) before the
+//!     client's END. The backend gets what was verified and then a TCP reset, never an EOF
+//!     it could take for the end of the stream;
+//!   - protocol error: the backend connection is reset too;
+//!   - the backend failed: what it had sent still goes to the client, then the tunnel is
+//!     closed without END, so the client sees a truncation;
+//!   - the client left after its END: its stream was complete, ours is abandoned.
+//!
+//! A finished direction does not rotate and owes no rotation answer; the other one goes
+//! on, rotations included.
+//!
 //! Las lecturas del cliente pasan por [`RecordReader`]: la rama del `select!` solo
 //! hace un `read` (cancel-safe) a un buffer y el canal descifra un registro completo
 //! ya en memoria, asi que una rama ganadora nunca pierde bytes de un registro.
@@ -64,6 +85,11 @@ pub struct SessionContext {
     pub handshake: Arc<ServerConfig>,
     /// Nombre del listener en los logs de la sesion (`tcp`, `ws`); no decide nada.
     pub listener: &'static str,
+    /// Whether this listener uses the END record: the end of each direction travels
+    /// through the tunnel, and a tunnel that ends without the peer's END is a
+    /// truncation. `false`: the first close ends the session, no END is ever sent and
+    /// a received one is a protocol error.
+    pub half_close: bool,
     pub metrics_state: Arc<MetricsState>,
     pub rotate_tx: Arc<watch::Sender<u64>>,
 }
@@ -320,6 +346,12 @@ where
     // Cliente cerro (EOF o frame vacio) / backend cerro; `stop_records` = no procesar mas.
     let (mut client_done, mut stop_records, mut backend_done) = (false, false, false);
     let mut drain_deadline: Option<time::Instant> = None;
+    // Half-close only. `client_lost` / `backend_lost`: a write (or a backend read) failed,
+    // so nothing more is written there; `client_shut`: our side of the tunnel is closed
+    // because the backend failed; `tunnel_end`: why the tunnel ended.
+    let half_close = ctx.half_close;
+    let (mut client_lost, mut backend_lost, mut client_shut) = (false, false, false);
+    let mut tunnel_end = String::from("conexion cerrada");
 
     // Watch receiver para rotacion manual (admin Rotate / comando del cloud)
     let mut rotate_rx = ctx.rotate_tx.subscribe();
@@ -330,7 +362,7 @@ where
     key_rotation_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     key_rotation_timer.tick().await; // consume el tick inicial
 
-    'relay: loop {
+    let ending = 'relay: loop {
         // ── Cliente → backend: registros completos, solo con el backend al dia ──
         while !stop_records && !to_backend.pending() && to_client.len() <= to_client_limit {
             let result = match records.next_record() {
@@ -338,71 +370,141 @@ where
                 Ok(None) => break,
                 Err(e) => Err(e),
             };
+            let result = match result {
+                Ok(FrameResult::End) if !half_close => Err(FrameError::unexpected_end()),
+                result => result,
+            };
             match result {
                 Ok(FrameResult::Data(data)) => {
-                    if data.is_empty() {
+                    if data.is_empty() && !half_close {
                         debug!(%peer, "frame vacio — cerrando sesion");
                         client_done = true;
                         stop_records = true;
                         break;
                     }
-                    to_backend.buf = data;
+                    if !backend_lost {
+                        to_backend.buf = data;
+                    }
                 }
                 Ok(FrameResult::KeyRotate(_)) => {
                     debug!(%peer, "el cliente roto su clave de envio");
-                    if channel.send_epoch_behind() {
-                        rotate_into(&mut channel, &mut to_client, &ctx.metrics_state, peer).await?;
+                    if channel.send_epoch_behind() && !client_shut {
+                        if let Err(e) =
+                            rotate_into(&mut channel, &mut to_client, &ctx.metrics_state, peer)
+                                .await
+                        {
+                            break 'relay Ending::Failed(e);
+                        }
                         bytes_this_epoch = 0;
                     }
                 }
                 Ok(FrameResult::End) => {
-                    warn!(%peer, "error leyendo frame del cliente: invalid frame: unexpected END record");
-                    count_channel_error(&ctx.metrics_state);
-                    break 'relay;
+                    // Everything before the END is already in the backend's socket: records
+                    // are only opened with nothing pending for it.
+                    debug!(%peer, "el cliente termino su sentido (END)");
+                    stop_records = true;
+                    if !backend_lost {
+                        let _ = backend_w.shutdown().await;
+                    }
                 }
                 Err(e) => {
                     warn!(%peer, "error leyendo frame del cliente: {e}");
                     count_channel_error(&ctx.metrics_state);
-                    break 'relay;
+                    break 'relay Ending::Protocol;
                 }
             }
+        }
+        if channel.recv_finished() && !records.buf.is_empty() {
+            warn!(%peer, "error leyendo frame del cliente: {}", FrameError::RecvFinished);
+            count_channel_error(&ctx.metrics_state);
+            break 'relay Ending::Protocol;
         }
 
         // ── Rotacion del bridge: un KEY_ROTATE cuando la salida al cliente esta libre ──
         if rotate_pending && !to_client.pending() && !backend_done {
-            rotate_into(&mut channel, &mut to_client, &ctx.metrics_state, peer).await?;
+            if let Err(e) =
+                rotate_into(&mut channel, &mut to_client, &ctx.metrics_state, peer).await
+            {
+                break 'relay Ending::Failed(e);
+            }
             bytes_this_epoch = 0;
             rotate_pending = false;
         }
 
         // ── Cierre: lo pendiente para el otro lado se entrega antes de terminar ──
-        if client_done && !to_backend.pending() && (stop_records || !records.has_record()) {
-            break 'relay;
-        }
-        if backend_done && !to_client.pending() {
-            break 'relay;
-        }
-        if (client_done || backend_done) && drain_deadline.is_none() {
+        let client_delivered =
+            client_done && !to_backend.pending() && (stop_records || !records.has_record());
+        let closing = if !half_close {
+            if client_delivered || (backend_done && !to_client.pending()) {
+                break 'relay Ending::Closed;
+            }
+            client_done || backend_done
+        } else {
+            let both_finished = channel.send_finished() && channel.recv_finished();
+            // Nothing is written once the tunnel ended: with no byte left, our END went out
+            // before, and the client closes as soon as it has it, maybe before our flush.
+            let sent = !to_client.pending() || (client_done && to_client.len() == 0);
+            if both_finished && sent && !backend_lost {
+                break 'relay Ending::Clean;
+            }
+            if backend_lost && backend_done && !to_client.pending() && !client_shut {
+                // The client reads what the backend sent and then the end of the tunnel.
+                // Its records are still read (and dropped) until it closes: closing with
+                // unread bytes would reset the connection and lose that data.
+                client_shut = true;
+                let _ = client_w.shutdown().await;
+            }
+            if backend_lost && (client_done || (client_shut && channel.recv_finished())) {
+                break 'relay Ending::Closed;
+            }
+            if client_delivered {
+                if channel.recv_finished() {
+                    debug!(%peer, "el cliente cerro el tunel antes de recibir el END del backend");
+                    break 'relay Ending::Closed;
+                }
+                break 'relay Ending::Truncated(tunnel_end);
+            }
+            client_done || client_lost || backend_lost || both_finished
+        };
+        if closing && drain_deadline.is_none() {
             drain_deadline = Some(time::Instant::now() + DRAIN_TIMEOUT);
         }
 
         // Cada rama es cancel-safe: un `read`, un `write` (que registra cuantos bytes
         // salieron), un `flush`, un tick o un `changed`. Los frames se cifran a memoria
         // fuera del `select!`, asi que ninguna rama perdedora corta un frame.
+        let write_client = to_client.pending() && !client_lost && !(half_close && client_done);
         tokio::select! {
             // ── Salida al cliente ───────────────────────────────────────────
-            result = to_client.write_to(&mut client_w), if to_client.pending() => {
-                if let Err(e) = result {
-                    debug!(%peer, "error escribiendo al cliente: {e}");
-                    break 'relay;
+            result = to_client.write_to(&mut client_w), if write_client => {
+                match result {
+                    Ok(()) if half_close => drain_deadline = None,
+                    Ok(()) => {}
+                    Err(e) => {
+                        debug!(%peer, "error escribiendo al cliente: {e}");
+                        if !half_close {
+                            break 'relay Ending::Closed;
+                        }
+                        // What the client sent before, its END included, may still be unread.
+                        client_lost = true;
+                    }
                 }
             }
 
             // ── Salida al backend ───────────────────────────────────────────
             result = to_backend.write_to(&mut backend_w), if to_backend.pending() => {
-                if let Err(e) = result {
-                    warn!(%peer, "error escribiendo al backend: {e}");
-                    break 'relay;
+                match result {
+                    Ok(()) if half_close => drain_deadline = None,
+                    Ok(()) => {}
+                    Err(e) => {
+                        warn!(%peer, "error escribiendo al backend: {e}");
+                        if !half_close {
+                            break 'relay Ending::Closed;
+                        }
+                        // What the backend sent before may still be unread.
+                        backend_lost = true;
+                        to_backend = Outgoing::default();
+                    }
                 }
             }
 
@@ -412,11 +514,18 @@ where
                     Ok(0) => {
                         debug!(%peer, "el cliente cerro la conexion");
                         client_done = true;
+                        if !records.buf.is_empty() {
+                            tunnel_end = "conexion cerrada a mitad de un registro".into();
+                        }
                     }
                     Ok(_) => {}
                     Err(e) => {
                         debug!(%peer, "error leyendo del cliente: {e}");
-                        break 'relay;
+                        if !half_close {
+                            break 'relay Ending::Closed;
+                        }
+                        client_done = true;
+                        tunnel_end = e.to_string();
                     }
                 }
             }
@@ -429,12 +538,25 @@ where
                     Ok(0) => {
                         debug!(%peer, "backend cerro la conexion");
                         backend_done = true;
+                        // After a failed write an EOF proves nothing: the error was already
+                        // reported there, so the stream is not known to be complete.
+                        if half_close && !backend_lost {
+                            if let Err(e) = channel.seal_end(&mut to_client.buf) {
+                                break 'relay Ending::Failed(
+                                    anyhow::Error::new(e).context("cifrar END al cliente"),
+                                );
+                            }
+                            to_client.needs_flush = true;
+                        }
                     }
                     Ok(n) => {
-                        channel
+                        let sealed = channel
                             .write_frame(&mut to_client.buf, &backend_buf[..n])
                             .await
-                            .context("cifrar frame al cliente")?;
+                            .context("cifrar frame al cliente");
+                        if let Err(e) = sealed {
+                            break 'relay Ending::Failed(e);
+                        }
                         to_client.needs_flush = true;
                         ctx.metrics_state.bytes_transmitted_total.fetch_add(n as u64, Ordering::Relaxed);
                         metrics::counter!(crate::metrics::BYTES_TRANSMITTED).increment(n as u64);
@@ -446,7 +568,12 @@ where
                     }
                     Err(e) => {
                         warn!(%peer, "error leyendo del backend: {e}");
-                        break 'relay;
+                        if !half_close {
+                            break 'relay Ending::Closed;
+                        }
+                        backend_lost = true;
+                        backend_done = true;
+                        to_backend = Outgoing::default();
                     }
                 }
             }
@@ -467,17 +594,66 @@ where
                 if drain_deadline.is_some() =>
             {
                 debug!(%peer, "cierre: no se pudo entregar lo pendiente a tiempo");
-                break 'relay;
+                if !half_close || channel.recv_finished() || backend_lost {
+                    break 'relay Ending::Closed;
+                }
+                break 'relay Ending::Truncated(tunnel_end);
             }
         }
-    }
+    };
 
-    info!(%peer, "sesion finalizada");
-    Ok(())
+    let aborted = half_close && !matches!(ending, Ending::Clean | Ending::Closed);
+    let mut result = Ok(());
+    match ending {
+        Ending::Clean => {
+            info!(%peer, %listener, "sesion finalizada: los dos sentidos terminaron con END")
+        }
+        Ending::Truncated(why) => {
+            count_truncated_session(&ctx.metrics_state);
+            warn!(%peer, %listener, "sesion truncada: el tunel termino antes del END del cliente ({why})");
+        }
+        Ending::Closed | Ending::Protocol => info!(%peer, "sesion finalizada"),
+        Ending::Failed(e) => result = Err(e),
+    }
+    if aborted {
+        // Closed with a TCP reset instead of a FIN when `backend` drops.
+        time::sleep(ABORT_GRACE).await;
+        if let Err(e) = backend.set_zero_linger() {
+            debug!(%peer, "no se pudo abortar la conexion al backend: {e}");
+        }
+    }
+    result
+}
+
+/// Time for the kernel to deliver what was written before a connection is reset. A reset
+/// discards the bytes still in flight, and macOS can lose a reset sent while there are
+/// any: the backend would then wait for ever.
+const ABORT_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How the relay of a session ended (see the module docs).
+enum Ending {
+    /// Both directions finished with END.
+    Clean,
+    /// The tunnel ended before the client's END, for this reason.
+    Truncated(String),
+    /// The client broke the record rules (already logged and counted).
+    Protocol,
+    /// A frame for the client could not be sealed.
+    Failed(anyhow::Error),
+    /// Any other close: a listener without half-close, a failed backend, or a client that
+    /// left after its END.
+    Closed,
 }
 
 /// Tiempo maximo para entregar lo pendiente a un peer despues de que el otro cerro.
 const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn count_truncated_session(metrics_state: &MetricsState) {
+    metrics_state
+        .truncated_sessions_total
+        .fetch_add(1, Ordering::Relaxed);
+    metrics::counter!(crate::metrics::TRUNCATED_SESSIONS).increment(1);
+}
 
 fn count_channel_error(metrics_state: &MetricsState) {
     metrics_state

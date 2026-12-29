@@ -14,13 +14,31 @@ This is the server-side gateway — like a security guard at the entrance of a b
 - Issues one-time secure download links so new client operators can safely obtain the server's digital ID card without manual file transfers.
 - Accepts a one-time onboarding code (that means: a short secret issued by the management server) during first registration so only authorized bridges can join the fleet.
 - Communicates with the management server using quantum-resistant encryption (that means: even a future quantum computer cannot read the traffic between the bridge and the cloud).
+- Carries the end of each direction of a connection, not only its bytes. When a program finishes sending but still wants to read the answer (a "half-close"), the other side sees exactly that, and the answer arrives whole.
+- Tells a connection that finished from one that was cut. If the tunnel is broken before the client said it was done, your service gets an error instead of a normal end, the log says the session was truncated, and a counter goes up.
 - Executes operational commands from the management server, such as rotating encryption keys across all active client sessions.
 
 ## How It Fits Together
 
 latticeshield-bridge is the server half of the system. It depends on latticeshield-crypto for all security math and exposes a library interface (that means: a set of functions other programs can call) used by latticeshield-cli to generate keys without starting the full server. latticeshield-client connects to it from the user's machine to establish an encrypted tunnel (that means: a private channel through which data flows safely). The backend service sits behind the bridge and never sees raw internet traffic. The bridge also phones home (that means: sends periodic status updates) to a cloud management server to report its health and receive operational instructions — this connection is now protected with the same quantum-resistant math used between client and bridge.
 
+## How a Session Ends
+
+On the TCP listener (the one the LatticeShield agent uses) each direction of a session ends on its own, with the authenticated END record of the encrypted channel:
+
+- When the backend finishes sending, the bridge sends everything it read and then one END. When an END arrives from the client, the bridge gives the backend everything that came before it and then closes only its sending side of that connection. The other direction keeps working in both cases, key rotations included.
+- Clean end: both directions finished with END. The log says `sesion finalizada: los dos sentidos terminaron con END` with the listener name, and nothing is counted.
+- Truncation: the tunnel ended before the client's END. The backend gets the bytes that were verified and then a connection reset (never a normal end of file), the log says `sesion truncada` with the listener name, and `latticeshield_truncated_sessions_total` goes up by one.
+- Protocol error (a record after the END, a bad or missing record): the backend connection is reset too, and `latticeshield_channel_errors_total` goes up by one, as before.
+- Backend error: what the backend had sent still goes to the client, and then the tunnel closes without an END, so the client reports a truncation. The bridge does not count it. A backend that is cut with a normal close cannot be told apart from one that finished.
+
+A direction that finished starts no key rotation and answers none. After a side closes, what is still pending for the other one has 10 seconds without progress to be delivered. There is no idle timeout: a session stays open while one of its directions is open.
+
+The WebSocket listener does not use END yet: there the first side that closes ends the session, and an END is a protocol error. The admin listener does not use it either.
+
 ## What Changed in This Release
+
+- The TCP listener carries half-closes and reports truncated sessions (see "How a Session Ends"). Bridge and agent must both be from this version: with an older agent every session is reported as truncated.
 
 - The bridge now checks that every WebSocket origin entry in the config is a real URL with a scheme. If any entry is malformed the bridge refuses to start and tells you exactly which entry is wrong — you find out immediately on restart, not during the first real connection.
 - Two origins that point to the same place are now always treated as the same: for example, `https://app.example.com` and `https://app.example.com:443` are equivalent. Before this change they would be treated as different, silently rejecting valid connections.
@@ -30,4 +48,4 @@ latticeshield-bridge is the server half of the system. It depends on latticeshie
 - The bridge now logs the protocol it speaks (`protocol = "v2"`) at startup alongside the version number, so operators can confirm which cryptographic protocol version is running.
 
 ---
-*Last updated: 2026-05-13 — latticeshield-mes24-security-hardening*
+*Last updated: 2026-12-28 — pqc-hardening-v2 (T4.3g2)*
