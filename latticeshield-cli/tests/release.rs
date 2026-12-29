@@ -8,8 +8,12 @@ use std::path::{Path, PathBuf};
 use tempfile::{tempdir, TempDir};
 
 /// A hung CLI is killed.
-const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const CHECKSUMS: &[u8] = b"aa11  bin-linux \r\nbb22  mac\n";
+const TAG: &str = "v0.5.0";
+/// Header up to and with the tag, then the signature.
+const BODY_AT: usize = 54 + TAG.len();
+const SIGNATURE_LEN: usize = BODY_AT + 4627;
 const LIMIT: usize = 16 * 1024 * 1024;
 
 /// Exit code, stdout and stderr of the CLI run in `dir`.
@@ -27,17 +31,20 @@ fn run(dir: &Path, args: &[&str]) -> (i32, String, String) {
     )
 }
 
-/// Name, mode and content of every file in `dir`, sorted by name.
+/// Name, mode and content of everything under `dir`, sorted by name.
 fn snapshot(dir: &Path) -> Vec<(PathBuf, u32, Vec<u8>)> {
-    let mut files: Vec<_> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|e| {
-            let path = e.unwrap().path();
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            let content = std::fs::read(&path).unwrap();
-            (path, mode, content)
-        })
-        .collect();
+    let mut files = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let path = e.unwrap().path();
+        let meta = std::fs::metadata(&path).unwrap();
+        let content = if meta.is_dir() {
+            files.extend(snapshot(&path));
+            Vec::new()
+        } else {
+            std::fs::read(&path).unwrap()
+        };
+        files.push((path, meta.permissions().mode() & 0o777, content));
+    }
     files.sort();
     files
 }
@@ -57,8 +64,24 @@ fn fp(dir: &Path, vk: &str) -> String {
     keyfile::fingerprint(&keyfile::load_verifying_key(&dir.join(vk)).unwrap())
 }
 
-const SIGN: [&str; 5] = ["release", "sign", "--sk", "release.sk", "checksums.txt"];
-const VERIFY: [&str; 5] = ["release", "verify", "--vk", "release.vk", "checksums.txt"];
+const SIGN: [&str; 7] = [
+    "release",
+    "sign",
+    "--sk",
+    "release.sk",
+    "checksums.txt",
+    "--tag",
+    TAG,
+];
+const VERIFY: [&str; 7] = [
+    "release",
+    "verify",
+    "--vk",
+    "release.vk",
+    "checksums.txt",
+    "--tag",
+    TAG,
+];
 
 /// A directory with a release key pair and `checksums.txt`.
 fn with_key() -> TempDir {
@@ -143,11 +166,11 @@ fn round_trip_with_only_the_public_files() {
     assert_eq!(
         stdout,
         format!(
-            "Signed:      checksums.txt\nSignature:   checksums.txt.sig\nFingerprint: SHA-384:{id}\n"
+            "Signed:      checksums.txt\nSignature:   checksums.txt.sig\nRelease:     v0.5.0\nFingerprint: SHA-384:{id}\n"
         )
     );
     let sig_path = d.path().join("checksums.txt.sig");
-    assert_eq!(std::fs::read(&sig_path).unwrap().len(), 4680);
+    assert_eq!(std::fs::read(&sig_path).unwrap().len(), SIGNATURE_LEN);
     let after = snapshot(d.path());
     assert_eq!(after.len(), 4);
     assert!(before.iter().all(|f| after.contains(f)), "a file changed");
@@ -158,7 +181,7 @@ fn round_trip_with_only_the_public_files() {
     }
     let good = |sig: &str| {
         format!(
-            "Valid release signature\nFile:        checksums.txt\nSignature:   {sig}\nFingerprint: SHA-384:{id}\n"
+            "Valid release signature\nFile:        checksums.txt\nSignature:   {sig}\nRelease:     v0.5.0\nFingerprint: SHA-384:{id}\n"
         )
     };
     assert_eq!(
@@ -209,7 +232,10 @@ fn a_flip_in_a_signature_byte_is_refused() {
     let d = with_signature();
     let path = d.path().join("checksums.txt.sig");
     let original = std::fs::read(&path).unwrap();
-    for i in (53..original.len()).step_by(211).chain([4679]) {
+    for i in (BODY_AT..SIGNATURE_LEN)
+        .step_by(211)
+        .chain([SIGNATURE_LEN - 1])
+    {
         let mut v = original.clone();
         v[i] ^= 1 << (i % 8);
         std::fs::write(&path, v).unwrap();
@@ -223,23 +249,40 @@ fn a_malformed_signature_file_is_refused() {
     let path = d.path().join("checksums.txt.sig");
     let original = std::fs::read(&path).unwrap();
     let extended = [&original[..], b"\n"].concat();
+    let doubled = original.repeat(2);
     for v in [
-        &original[..0],
-        &original[..4],
-        &original[..52],
-        &original[..4679],
+        &original[..54],
+        &original[..BODY_AT],
+        &original[..SIGNATURE_LEN - 1],
         &extended,
+        &doubled,
     ] {
         std::fs::write(&path, v).unwrap();
         refused(
             d.path(),
             &VERIFY,
             &format!(
-                "checksums.txt.sig: malformed release signature file: {} bytes, expected 4680",
+                "checksums.txt.sig: malformed release signature file: {} bytes, expected {SIGNATURE_LEN}",
                 v.len()
             ),
         );
     }
+    for n in [0, 4, 53] {
+        std::fs::write(&path, &original[..n]).unwrap();
+        refused(
+            d.path(),
+            &VERIFY,
+            "checksums.txt.sig: malformed release signature file: shorter than its header",
+        );
+    }
+    let mut bad_tag = original.clone();
+    bad_tag[54] = 0x1b;
+    std::fs::write(&path, bad_tag).unwrap();
+    refused(
+        d.path(),
+        &VERIFY,
+        "checksums.txt.sig: malformed release signature file: it holds an invalid release tag",
+    );
     std::fs::write(&path, [b"LSK2", &original[4..]].concat()).unwrap();
     refused(
         d.path(),
@@ -268,11 +311,63 @@ fn a_signature_by_another_key_names_both_keys() {
         fp(d.path(), "release.vk"),
         fp(d.path(), "other.vk")
     );
-    let args = ["release", "verify", "--vk", "other.vk", "checksums.txt"];
+    let args = [
+        "release",
+        "verify",
+        "--vk",
+        "other.vk",
+        "checksums.txt",
+        "--tag",
+        TAG,
+    ];
     refused(d.path(), &args, &message);
     // Not reported as a tampered file even when the file changed too.
     std::fs::write(d.path().join("checksums.txt"), b"changed").unwrap();
     refused(d.path(), &args, &message);
+}
+
+/// An old checksums file with its old valid signature is not a new release.
+#[test]
+fn a_signature_for_another_release_is_refused() {
+    let d = with_signature();
+    let next = [&VERIFY[..6], &["v0.6.0"]].concat();
+    refused(
+        d.path(),
+        &next,
+        "checksums.txt.sig: signed for release v0.5.0, expected v0.6.0",
+    );
+    let path = d.path().join("checksums.txt.sig");
+    let mut edited = std::fs::read(&path).unwrap();
+    edited[54..BODY_AT].copy_from_slice(b"v0.6.0");
+    std::fs::write(&path, edited).unwrap();
+    refused(d.path(), &next, TAMPERED);
+}
+
+#[test]
+fn the_tag_is_required_and_checked() {
+    let d = with_key();
+    let before = snapshot(d.path());
+    for args in [&SIGN[..5], &VERIFY[..5]] {
+        let (code, stdout, stderr) = run(d.path(), args);
+        assert_eq!((code, stdout.as_str()), (2, ""));
+        assert!(stderr.contains("--tag <TAG>"), "{stderr}");
+    }
+    assert!(snapshot(d.path()) == before);
+
+    let d = with_signature();
+    let long = "a".repeat(65);
+    for tag in ["", "v1 ", "v1/2", "vé", &long] {
+        for args in [
+            [&SIGN[..6], &[tag, "--out", "new.sig"]].concat(),
+            [&VERIFY[..6], &[tag]].concat(),
+        ] {
+            refused(
+                d.path(),
+                &args,
+                "--tag: a release tag is 1 to 64 characters of A-Z, a-z, 0-9 and . _ + -",
+            );
+        }
+    }
 }
 
 #[test]
@@ -291,12 +386,22 @@ fn an_ml_dsa_65_key_is_refused() {
             "checksums.txt",
             "--out",
             "new.sig",
+            "--tag",
+            TAG,
         ],
         &format!("small.sk: {why}"),
     );
     refused(
         d.path(),
-        &["release", "verify", "--vk", "small.vk", "checksums.txt"],
+        &[
+            "release",
+            "verify",
+            "--vk",
+            "small.vk",
+            "checksums.txt",
+            "--tag",
+            TAG,
+        ],
         &format!("small.vk: {why}"),
     );
 }
@@ -305,7 +410,7 @@ fn an_ml_dsa_65_key_is_refused() {
 fn unusable_key_files_are_refused() {
     let d = with_key();
     std::fs::write(d.path().join("raw"), b"not a key file").unwrap();
-    let sign = |sk| ["release", "sign", "--sk", sk, "checksums.txt"];
+    let sign = |sk| ["release", "sign", "--sk", sk, "checksums.txt", "--tag", TAG];
     refused(
         d.path(),
         &sign("release.vk"),
@@ -318,7 +423,15 @@ fn unusable_key_files_are_refused() {
     );
     refused(
         d.path(),
-        &["release", "verify", "--vk", "raw", "checksums.txt"],
+        &[
+            "release",
+            "verify",
+            "--vk",
+            "raw",
+            "checksums.txt",
+            "--tag",
+            TAG,
+        ],
         "raw: not a LatticeShield v2 key file (missing header); regenerate the key",
     );
     let sk = d.path().join("release.sk");
@@ -365,7 +478,10 @@ fn sign_refuses_to_overwrite_without_force() {
     let (code, stdout, stderr) = run(d.path(), &[&custom[..], &["--force"]].concat());
     assert_eq!((code, stderr.as_str()), (0, ""));
     assert!(stdout.contains("Signature:   custom\n"), "{stdout}");
-    assert_eq!(std::fs::read(d.path().join("custom")).unwrap().len(), 4680);
+    assert_eq!(
+        std::fs::read(d.path().join("custom")).unwrap().len(),
+        SIGNATURE_LEN
+    );
     assert!(old == std::fs::read(d.path().join("checksums.txt.sig")).unwrap());
     let verify = [&VERIFY[..], &["--sig", "custom"]].concat();
     assert_eq!(run(d.path(), &verify).0, 0);
@@ -376,11 +492,16 @@ fn sign_refuses_to_overwrite_without_force() {
 fn force_never_overwrites_the_inputs() {
     let d = with_key();
     std::os::unix::fs::symlink("release.sk", d.path().join("link")).unwrap();
+    for (input, link) in [("release.sk", "hard-sk"), ("checksums.txt", "hard-file")] {
+        std::fs::hard_link(d.path().join(input), d.path().join(link)).unwrap();
+    }
     for (out, input) in [
         ("release.sk", "release.sk"),
         ("./release.sk", "release.sk"),
         ("link", "release.sk"),
         ("checksums.txt", "checksums.txt"),
+        ("hard-sk", "release.sk"),
+        ("hard-file", "checksums.txt"),
     ] {
         refused(
             d.path(),
@@ -388,6 +509,127 @@ fn force_never_overwrites_the_inputs() {
             &format!("--out {out} is the input {input}; nothing was written"),
         );
     }
+}
+
+#[test]
+fn force_never_overwrites_a_key_file() {
+    let d = with_key();
+    for (key, copy) in [("release.sk", "other.sk"), ("release.vk", "other.vk")] {
+        std::fs::copy(d.path().join(key), d.path().join(copy)).unwrap();
+        refused(
+            d.path(),
+            &[&SIGN[..], &["--force", "--out", copy]].concat(),
+            &format!(
+                "refusing to overwrite {copy}: it is a LatticeShield key file; nothing was written"
+            ),
+        );
+    }
+}
+
+/// `--force` puts a new file in place: it never writes into the old one, so a write
+/// that fails half way cannot damage it.
+#[test]
+fn force_replaces_the_old_signature_instead_of_writing_into_it() {
+    let d = with_signature();
+    let (sig, link) = (d.path().join("checksums.txt.sig"), d.path().join("link"));
+    std::fs::hard_link(&sig, &link).unwrap();
+    let old = std::fs::read(&sig).unwrap();
+    assert_eq!(run(d.path(), &[&SIGN[..], &["--force"]].concat()).0, 0);
+    assert!(std::fs::read(&link).unwrap() == old, "written in place");
+    assert!(std::fs::read(&sig).unwrap() != old, "not replaced");
+    assert_eq!(snapshot(d.path()).len(), 5, "a temporary file was left");
+}
+
+/// `refused` compares the whole tree: no signature and no temporary file is left.
+#[test]
+fn a_failed_write_leaves_everything_as_it_was() {
+    let d = with_signature();
+    let ro = d.path().join("ro");
+    std::fs::create_dir(&ro).unwrap();
+    std::fs::create_dir(d.path().join("dir")).unwrap();
+    std::fs::copy(d.path().join("checksums.txt.sig"), ro.join("old.sig")).unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+    for (out, why) in [
+        ("dir", "Is a directory (os error 21)"),
+        ("missing/new.sig", "No such file or directory (os error 2)"),
+        ("ro/new.sig", "Permission denied (os error 13)"),
+        ("ro/old.sig", "Permission denied (os error 13)"),
+    ] {
+        refused(
+            d.path(),
+            &[&SIGN[..], &["--force", "--out", out]].concat(),
+            &format!("writing {out}: {why}"),
+        );
+    }
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A FIFO is refused at once, with or without a writer; a symlink to a regular file
+/// is followed.
+#[test]
+fn only_regular_files_are_read() {
+    let d = with_signature();
+    let other = tempdir().unwrap();
+    let fifo = other.path().join("fifo");
+    let made = Command::new("mkfifo").arg(&fifo).output().unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let fifo = fifo.to_str().unwrap();
+    let message = format!("{fifo}: not a regular file");
+    let check = || {
+        for args in [
+            [&SIGN[..4], &[fifo, "--out", "new.sig"], &SIGN[5..]].concat(),
+            [
+                &VERIFY[..4],
+                &[fifo, "--sig", "checksums.txt.sig"],
+                &VERIFY[5..],
+            ]
+            .concat(),
+            [&VERIFY[..], &["--sig", fifo]].concat(),
+        ] {
+            refused(d.path(), &args, &message);
+        }
+    };
+    check();
+    // Opening for reading and writing does not wait for a reader.
+    let writer = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fifo)
+        .unwrap();
+    check();
+    drop(writer);
+
+    for name in ["checksums.txt", "checksums.txt.sig"] {
+        std::fs::rename(d.path().join(name), other.path().join(name)).unwrap();
+        std::os::unix::fs::symlink(other.path().join(name), d.path().join(name)).unwrap();
+    }
+    let (code, _, stderr) = run(d.path(), &VERIFY);
+    assert_eq!(code, 0, "{stderr}");
+}
+
+#[test]
+fn two_signatures_of_one_file_differ_and_both_verify() {
+    let d = with_signature();
+    let second = [&SIGN[..], &["--out", "second.sig"]].concat();
+    assert_eq!(run(d.path(), &second).0, 0);
+    let read = |n: &str| std::fs::read(d.path().join(n)).unwrap();
+    let (a, b) = (read("checksums.txt.sig"), read("second.sig"));
+    let header = a.len() - 4627;
+    assert_eq!(a[..header], b[..header]);
+    assert!(a[header..] != b[header..]);
+    assert_eq!(run(d.path(), &VERIFY).0, 0);
+    let verify = [&VERIFY[..], &["--sig", "second.sig"]].concat();
+    assert_eq!(run(d.path(), &verify).0, 0);
+}
+
+#[test]
+fn a_signature_of_another_file_is_refused_as_tampered() {
+    let d = with_signature();
+    std::fs::write(d.path().join("other.txt"), b"other\n").unwrap();
+    let sign_other = [&SIGN[..4], &["other.txt"], &SIGN[5..]].concat();
+    assert_eq!(run(d.path(), &sign_other).0, 0);
+    let args = [&VERIFY[..], &["--sig", "other.txt.sig"]].concat();
+    refused(d.path(), &args, TAMPERED);
 }
 
 /// No command prints the seed or writes it to another file.
@@ -401,7 +643,15 @@ fn the_signing_key_never_leaves_its_file() {
         d.path().join("first.sig"),
     )
     .unwrap();
-    let as_vk = ["release", "verify", "--vk", "release.sk", "checksums.txt"];
+    let as_vk = [
+        "release",
+        "verify",
+        "--vk",
+        "release.sk",
+        "checksums.txt",
+        "--tag",
+        TAG,
+    ];
     for (args, exit) in [(&SIGN, 0), (&SIGN, 1), (&VERIFY, 0), (&as_vk, 1)] {
         let (code, stdout, stderr) = run(d.path(), args);
         assert_eq!(code, exit, "{args:?}: {stderr}");
@@ -425,6 +675,7 @@ fn help_describes_the_commands() {
             &["release", "sign", "--help"],
             &[
                 "--sk <SK>",
+                "--tag <TAG>",
                 "--out <OUT>",
                 "--force",
                 "16 MiB",
@@ -433,7 +684,13 @@ fn help_describes_the_commands() {
         ),
         (
             &["release", "verify", "--help"],
-            &["--vk <VK>", "--sig <SIG>", "<PATH>.sig", "fingerprint"],
+            &[
+                "--vk <VK>",
+                "--tag <TAG>",
+                "--sig <SIG>",
+                "<PATH>.sig",
+                "fingerprint",
+            ],
         ),
     ] {
         let (code, stdout, _) = run(d.path(), args);
