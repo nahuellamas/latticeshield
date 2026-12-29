@@ -15,6 +15,7 @@ import {
   serverHello, settle, until, wasm, watch,
 } from './support/harness.js';
 import type { Run } from './support/harness.js';
+import { DETACHED } from './support/detached.js';
 
 vi.mock('latticeshield-wasm', async () => (await import('./support/harness.js')).wasmModule);
 
@@ -22,6 +23,12 @@ beforeEach(install);
 afterEach(() => {
   vi.useRealTimers();
 });
+
+/**
+ * Bytes of a raw ML-DSA-65 verifying key. A pinned file has the 6-byte LSK2 header before
+ * them, so an array of this length passes the constructor and fails in connect().
+ */
+const ML_DSA_65_KEY_LEN = 1952;
 
 const sessionError = (code: string, message: string): unknown =>
   expect.objectContaining({ name: 'PQCSessionError', code, message });
@@ -54,7 +61,7 @@ async function expectInert(run: Run): Promise<void> {
 // ── wss:// enforcement (EC-14) ────────────────────────────────────────────────
 
 describe('PQCSession constructor — wss:// enforcement (EC-14)', () => {
-  const vk = new Uint8Array(1952);
+  const vk = new Uint8Array(ML_DSA_65_KEY_LEN);
 
   it('throws immediately for ws:// URL', () => {
     expect(() => new PQCSession({ bridgeUrl: 'ws://localhost:8446', serverVkFile: vk }))
@@ -86,7 +93,7 @@ describe('PQCSession constructor — wss:// enforcement (EC-14)', () => {
 // ── Event emitter ─────────────────────────────────────────────────────────────
 
 describe('PQCSession event emitter', () => {
-  const vk = new Uint8Array(1952);
+  const vk = new Uint8Array(ML_DSA_65_KEY_LEN);
 
   it('on/off: registers and removes listener', () => {
     const session = new PQCSession({ bridgeUrl: 'wss://localhost:8446', serverVkFile: vk });
@@ -139,7 +146,12 @@ const NOT_BYTES: [string, unknown][] = [
   ['a plain array', [1, 2]],
   ['an ArrayBuffer', new ArrayBuffer(3)],
   ['a Uint16Array', Uint16Array.of(1, 258)],
+  ['a Uint8ClampedArray', Uint8ClampedArray.of(1, 2)],
+  ['an Int8Array', Int8Array.of(1, 2)],
+  ['a SharedArrayBuffer', new SharedArrayBuffer(3)],
   ['an object that calls itself a Uint8Array', { [Symbol.toStringTag]: 'Uint8Array' }],
+  ['an object with the Uint8Array prototype', Object.create(Uint8Array.prototype)],
+  ['a Proxy of a Uint8Array', new Proxy(Uint8Array.of(1, 2), {})],
   ...[
     'new Uint16Array([1, 258])', 'new ArrayBuffer(3)', 'new DataView(new ArrayBuffer(3))', '[1, 2]',
   ].map((code): [string, unknown] => [`${code} from another realm`, runInNewContext(code)]),
@@ -148,6 +160,22 @@ const NOT_BYTES: [string, unknown][] = [
 /** The same bytes in a `Uint8Array` of another realm, as an iframe would hand over. */
 const inAnotherRealm = (bytes: Uint8Array): Uint8Array =>
   runInNewContext('Uint8Array.from(bytes)', { bytes: [...bytes] }) as Uint8Array;
+
+/** `bytes` in every kind of `Uint8Array` a caller may hold, each on memory of its own. */
+const HELD_AS: [string, (bytes: Uint8Array) => Uint8Array][] = [
+  ['a plain Uint8Array', (bytes) => Uint8Array.from(bytes)],
+  ['a Uint8Array.subarray', (bytes) => Uint8Array.of(9, ...bytes, 9, 9).subarray(1, -2)],
+  ['a Buffer on a larger ArrayBuffer', (bytes) =>
+    Buffer.from(Uint8Array.of(9, ...bytes, 9, 9).buffer, 1, bytes.length)],
+  ['a small pooled Buffer', (bytes) => Buffer.from([...bytes])],
+  ['a Uint8Array subclass of another realm', (bytes) =>
+    runInNewContext('new (class Bytes extends Uint8Array {})(bytes)', { bytes: [...bytes] }) as Uint8Array],
+  ['a Uint8Array on a SharedArrayBuffer', (bytes) => {
+    const view = new Uint8Array(new SharedArrayBuffer(bytes.length + 2), 1, bytes.length);
+    view.set(bytes);
+    return view;
+  }],
+];
 
 // ── Rule 1: options ───────────────────────────────────────────────────────────
 
@@ -192,6 +220,25 @@ describe('options', () => {
     expect([...session.pinnedKey]).toEqual([...KEY_FILE]);
   });
 
+  it.each(HELD_AS)('posts an exact copy of a key file held as %s', async (_kind, make) => {
+    const callerFile = make(KEY_FILE);
+    const all = new Uint8Array(callerFile.buffer);
+    const before = Uint8Array.from(all);
+    const post = vi.spyOn(FakeWorker.prototype, 'postMessage');
+    const { worker } = await dial({ serverVkFile: callerFile });
+
+    const [posted] = post.mock.calls[0]! as [{ type: string; pinnedKey: Uint8Array }];
+    post.mockRestore();
+    expect(posted.type).toBe('START');
+    expect(Object.getPrototypeOf(posted.pinnedKey)).toBe(Uint8Array.prototype);
+    expect(posted.pinnedKey.buffer).toBeInstanceOf(ArrayBuffer);
+    expect(posted.pinnedKey.buffer).not.toBe(callerFile.buffer);
+    const { pinnedKey } = worker.received[0] as { pinnedKey: Uint8Array };
+    expect(pinnedKey).toEqual(KEY_FILE);
+    expect(pinnedKey.buffer.byteLength).toBe(KEY_FILE.length); // and nothing around it
+    expect(all).toEqual(before);
+  });
+
   it('hands maxFrameSize to the wasm session', async () => {
     const { wasm: session } = await dial({ maxFrameSize: 4096 });
     expect(session.maxFrameSize).toBe(4096);
@@ -219,7 +266,7 @@ describe('options', () => {
   it.each([{}, { expectedFingerprint: KEY_HEX }])(
     'refuses a malformed key file before starting anything (%o)',
     async (options) => {
-      const session = makeSession({ serverVkFile: new Uint8Array(1952), ...options });
+      const session = makeSession({ serverVkFile: new Uint8Array(ML_DSA_65_KEY_LEN), ...options });
       const seen = watch(session);
       const message = 'verifying key file: missing LSK2 header';
       await expect(session.connect()).rejects.toEqual(sessionError('invalid_pinned_key', message));
@@ -230,10 +277,18 @@ describe('options', () => {
     },
   );
 
-  it.each([{}, { expectedFingerprint: KEY_HEX }, { serverVkFile: new Uint8Array(1952) }])(
-    'reports a page without Web Crypto as such before starting anything (%#)',
-    async (options) => {
-      vi.stubGlobal('crypto', {}); // a page outside a secure context has no crypto.subtle
+  it.each(
+    [{}, { expectedFingerprint: KEY_HEX }, { serverVkFile: new Uint8Array(ML_DSA_65_KEY_LEN) }]
+      .flatMap((options) => [
+        { missing: 'crypto.subtle', crypto: {}, options }, // outside a secure context
+        { missing: 'crypto.subtle (null)', crypto: { subtle: null }, options },
+        { missing: 'crypto', crypto: undefined, options },
+      ]),
+  )(
+    'reports a page without $missing as such before starting anything (%#)',
+    async ({ crypto, options }) => {
+      vi.stubGlobal('crypto', crypto);
+      if (crypto === undefined) Reflect.deleteProperty(globalThis, 'crypto'); // no such global
       try {
         const session = makeSession(options);
         const seen = watch(session);
@@ -280,6 +335,17 @@ describe('options', () => {
     expect(() => makeSession({ serverVkFile: value as never })).toThrow(
       sessionError('invalid_option', 'serverVkFile must be a Uint8Array') as Error,
     );
+    expect(FakeWorker.all).toHaveLength(0);
+    expect(FakeWebSocket.all).toHaveLength(0);
+  });
+
+  it.each(DETACHED)('refuses a detached serverVkFile %s', async (_kind, make, around) => {
+    const serverVkFile = make(KEY_FILE);
+    await around(() => {
+      expect(() => makeSession({ serverVkFile })).toThrow(
+        sessionError('invalid_option', 'serverVkFile is a Uint8Array whose buffer is detached') as Error,
+      );
+    });
     expect(FakeWorker.all).toHaveLength(0);
     expect(FakeWebSocket.all).toHaveLength(0);
   });
@@ -472,24 +538,23 @@ describe('send', () => {
     expect([...buffer]).toEqual([9, 1, 2, 9]);
   });
 
-  it.each([
-    ['a plain Uint8Array', () => Uint8Array.of(1, 2, 3, 4, 5)],
-    ['a Uint8Array.subarray', () => Uint8Array.of(9, 1, 2, 3, 4, 5, 9, 9).subarray(1, 6)],
-    ['a Buffer on a larger ArrayBuffer', () =>
-      Buffer.from(Uint8Array.of(9, 1, 2, 3, 4, 5, 9, 9).buffer, 1, 5)],
-    ['a small pooled Buffer', () => Buffer.from([1, 2, 3, 4, 5])],
-  ])('posts the bytes of %s and leaves its memory untouched', async (_kind, make) => {
+  it.each(HELD_AS)('posts an exact copy of %s and leaves its memory untouched', async (_kind, make) => {
     const run = await establish();
-    const view = make();
+    const view = make(Uint8Array.of(1, 2, 3, 4, 5));
     const memory = view.buffer;
     const all = new Uint8Array(memory); // another view, which the caller did not pass
-    const before = all.slice();
+    const before = Uint8Array.from(all);
+    const post = vi.spyOn(run.worker, 'postMessage');
 
     await run.session.send(view);
 
+    const [posted] = post.mock.calls[0]! as [{ data: Uint8Array }];
+    expect(Object.getPrototypeOf(posted.data)).toBe(Uint8Array.prototype);
+    expect(posted.data.buffer).toBeInstanceOf(ArrayBuffer);
     const seal = run.worker.received.at(-1) as { type: string; data: Uint8Array };
     expect(seal.type).toBe('SEAL');
     expect([...seal.data]).toEqual([1, 2, 3, 4, 5]);
+    expect(seal.data.buffer.byteLength).toBe(5); // and nothing around it
     expect([...view]).toEqual([1, 2, 3, 4, 5]);
     expect(memory.byteLength).toBe(before.length);
     expect(all).toEqual(before);
@@ -523,6 +588,29 @@ describe('send', () => {
 
     await run.session.send(Uint8Array.of(7));
     expect(run.ws.sent).toEqual([record(1, 7)]);
+  });
+
+  it.each(DETACHED)('refuses a detached array %s without posting it, and goes on', async (_kind, make, around) => {
+    const run = await establish();
+    const posted = run.worker.received.length;
+    const detached = make(Uint8Array.of(1, 2));
+    await around(() =>
+      expect(run.session.send(detached)).rejects.toEqual(
+        sessionError('invalid_option', 'send() was given a Uint8Array whose buffer is detached'),
+      ));
+    await settle();
+    expect(run.worker.received).toHaveLength(posted);
+    expect(run.ws.sent).toEqual([]);
+    expect(run.seen).toEqual([]);
+
+    await run.session.send(Uint8Array.of(7));
+    expect(run.ws.sent).toEqual([record(1, 7)]);
+    // The first ID of the session: the refused call registered no pending send.
+    expect(run.worker.received.at(-1)).toMatchObject({ type: 'SEAL', id: 'op-0' });
+
+    run.session.close();
+    expect(run.seen).toEqual([['close']]);
+    await expectInert(run);
   });
 
   it('writes nothing for empty data', async () => {

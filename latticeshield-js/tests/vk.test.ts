@@ -13,6 +13,7 @@ import { runInNewContext } from 'node:vm';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { PQCSessionError } from '../src/types.js';
 import { fetchVK, verifyingKeyInfo } from '../src/vk.js';
+import { DETACHED } from './support/detached.js';
 
 // The React hook is part of the entry point, but react is an optional peer dependency.
 vi.mock('../src/hooks/usePQCSession.js', () => ({ usePQCSession: vi.fn() }));
@@ -189,9 +190,9 @@ describe('fetchVK', () => {
     expect(mock).not.toHaveBeenCalled();
   });
 
-  it('rejects without Web Crypto before the request, which would use up the token', async () => {
+  it.each([{}, { subtle: null }])('rejects without Web Crypto before the request, which would use up the token (%o)', async (crypto) => {
     const mock = mockFetch(200, bridgeBody(FILE_65, 'ML-DSA-65'));
-    vi.stubGlobal('crypto', {});
+    vi.stubGlobal('crypto', crypto);
     const failure = await fetchIt().catch((e: unknown) => e);
     expect(failure).toBeInstanceOf(PQCSessionError);
     expect(failure).toMatchObject({ code: 'insecure_context', message: NO_WEB_CRYPTO });
@@ -467,8 +468,27 @@ describe('verifyingKeyInfo', () => {
     });
   });
 
+  it('hashes a private copy of an array on a SharedArrayBuffer', async () => {
+    const shared = new Uint8Array(new SharedArrayBuffer(FILE_65.length + 2), 1, FILE_65.length);
+    shared.set(FILE_65);
+    const info = verifyingKeyInfo(shared);
+    expect(toHex(shared)).toBe(toHex(FILE_65));
+    shared.fill(0); // another thread may write at any time
+    expect(await info).toEqual({ algorithm: 'ML-DSA-65', fingerprint: `SHA-384:${HEX_65}` });
+  });
+
+  it.each(DETACHED)('rejects a detached array %s', async (_kind, make, around) => {
+    const file = make(FILE_65);
+    await around(() =>
+      expectRejection(
+        verifyingKeyInfo(file),
+        'verifying key file: the Uint8Array has a detached buffer',
+      ));
+  });
+
   it.each([
     ['crypto.subtle', {}],
+    ['crypto.subtle (null)', { subtle: null }],
     ['a crypto object', undefined],
   ])('rejects with insecure_context without %s', async (_missing, crypto) => {
     vi.stubGlobal('crypto', crypto);

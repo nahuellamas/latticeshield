@@ -22,7 +22,9 @@ import type {
   WorkerOutMessage,
 } from './types.js';
 import { PQCSessionError, SessionClosedError } from './types.js';
-import { isFingerprint, isUint8Array, normalizeFingerprint, verifyingKeyInfo } from './vk.js';
+import {
+  isDetached, isFingerprint, isUint8Array, normalizeFingerprint, verifyingKeyInfo,
+} from './vk.js';
 
 /** The default of the bridge's `[server].max_frame_size`. */
 const DEFAULT_MAX_FRAME_SIZE = 65536;
@@ -112,6 +114,11 @@ export class PQCSession {
     if (!isUint8Array(options.serverVkFile)) {
       throw new PQCSessionError('invalid_option', 'serverVkFile must be a Uint8Array');
     }
+    if (isDetached(options.serverVkFile)) {
+      throw new PQCSessionError(
+        'invalid_option', 'serverVkFile is a Uint8Array whose buffer is detached',
+      );
+    }
     if (options.expectedFingerprint !== undefined && !isFingerprint(options.expectedFingerprint)) {
       throw new PQCSessionError(
         'invalid_option',
@@ -179,9 +186,9 @@ export class PQCSession {
    * the order they were made. Resolves once the bytes are handed to the socket.
    *
    * Rejects with code 'not_established' before connect() resolved and with code
-   * 'invalid_option' when `data` is not a `Uint8Array` (the session goes on in both
-   * cases), with the failure after the session failed, and with a `SessionClosedError`
-   * after it was closed.
+   * 'invalid_option' when `data` is not a `Uint8Array` or its buffer is detached (the
+   * session goes on in both cases), with the failure after the session failed, and with a
+   * `SessionClosedError` after it was closed.
    */
   async send(data: Uint8Array): Promise<void> {
     const conn = this.conn;
@@ -194,13 +201,18 @@ export class PQCSession {
     if (!isUint8Array(data)) {
       throw new PQCSessionError('invalid_option', 'send() takes a Uint8Array');
     }
+    if (isDetached(data)) {
+      throw new PQCSessionError(
+        'invalid_option', 'send() was given a Uint8Array whose buffer is detached',
+      );
+    }
+    // A copy: transferring the caller's buffer would detach it. Not slice(): a Buffer
+    // returns a view on the caller's memory. Before the entry below: it may throw.
+    const copy = new Uint8Array(data);
 
     return new Promise((resolve, reject) => {
       const id = `op-${this.opIdCounter++}`;
       conn.sends.set(id, { resolve, reject });
-      // A copy: transferring the caller's buffer would detach it. Not slice(): a Buffer
-      // returns a view on the caller's memory.
-      const copy = new Uint8Array(data);
       this.postToWorker(conn, { type: 'SEAL', id, data: copy }, [copy.buffer]);
     });
   }

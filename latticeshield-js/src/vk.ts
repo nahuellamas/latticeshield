@@ -54,10 +54,23 @@ const typedArrayName = Object.getOwnPropertyDescriptor(
 export const isUint8Array = (value: unknown): value is Uint8Array =>
   typedArrayName.call(value) === 'Uint8Array';
 
+/**
+ * Whether the buffer of `view` was transferred away. A detached buffer refuses every new
+ * view, also an empty one; `ArrayBuffer.prototype.detached` is too recent to rely on.
+ */
+export function isDetached(view: Uint8Array): boolean {
+  try {
+    new Uint8Array(view.buffer, 0, 0);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 /** Browsers offer `crypto.subtle` only to pages in a secure context. */
 function webCrypto(): SubtleCrypto {
   const subtle = globalThis.crypto?.subtle;
-  if (subtle === undefined) {
+  if (subtle == null) {
     throw new PQCSessionError(
       'insecure_context',
       'Web Crypto (crypto.subtle) is not available: ' +
@@ -72,42 +85,47 @@ function webCrypto(): SubtleCrypto {
  * both computed from the bytes. The fingerprint is `SHA-384:<96 lowercase hex>`
  * over the whole file, the same value `latticeshield vk-info` prints.
  *
- * Rejects when the bytes are not a well-formed verifying-key file, and with a
- * `PQCSessionError` of code `insecure_context` when Web Crypto is not available.
+ * Rejects when the bytes are not a well-formed verifying-key file or their buffer is
+ * detached, and with a `PQCSessionError` of code `insecure_context` when Web Crypto is
+ * not available.
  */
 export async function verifyingKeyInfo(file: Uint8Array): Promise<VerifyingKeyInfo> {
   const subtle = webCrypto();
   if (!isUint8Array(file)) {
     throw new Error('verifying key file: must be a Uint8Array');
   }
-  if (file.length < HEADER_LEN) {
+  if (isDetached(file)) {
+    throw new Error('verifying key file: the Uint8Array has a detached buffer');
+  }
+  // A copy: the digest takes no shared memory, which could also change after the checks.
+  const bytes = new Uint8Array(file);
+  if (bytes.length < HEADER_LEN) {
     throw new Error('verifying key file: shorter than its 6-byte header');
   }
-  if (MAGIC.some((byte, i) => file[i] !== byte)) {
+  if (MAGIC.some((byte, i) => bytes[i] !== byte)) {
     throw new Error('verifying key file: missing LSK2 header');
   }
-  const kind = file[4]!;
+  const kind = bytes[4]!;
   if (kind !== KIND_VERIFYING) {
     throw new Error(
       `verifying key file: expected kind 0x02 (verifying key), got 0x${toHex(Uint8Array.of(kind))}`,
     );
   }
-  const algorithmId = file[5]!;
+  const algorithmId = bytes[5]!;
   const algorithm = ALGORITHMS[algorithmId];
   if (algorithm === undefined) {
     throw new Error(
       `verifying key file: unknown algorithm id 0x${toHex(Uint8Array.of(algorithmId))}`,
     );
   }
-  const keyLen = file.length - HEADER_LEN;
+  const keyLen = bytes.length - HEADER_LEN;
   if (keyLen !== algorithm.keyLen) {
     throw new Error(
       `verifying key file: ${algorithm.name} key must be ${algorithm.keyLen} bytes, got ${keyLen}`,
     );
   }
 
-  // Cast: crypto.subtle expects an ArrayBuffer-backed view
-  const digest = await subtle.digest('SHA-384', file as Uint8Array<ArrayBuffer>);
+  const digest = await subtle.digest('SHA-384', bytes);
   return {
     algorithm: algorithm.name,
     fingerprint: FINGERPRINT_PREFIX + toHex(new Uint8Array(digest)),

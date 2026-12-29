@@ -102,7 +102,7 @@ does not start with `wss://`.
 |---|---|
 | `new PQCSession(options)` | Constructs a session — does not connect yet |
 | `connect(): Promise<PQCConnectionInfo>` | Opens the WebSocket and performs the PQC handshake. Resolves to `{ suite, fingerprint }`; rejects if it fails |
-| `send(data: Uint8Array): Promise<void>` | Encrypts and sends data. Overlapping calls are sent in call order. Anything but a `Uint8Array` (a `Buffer` is one, and so is a `Uint8Array` created in an iframe) is refused with `invalid_option`, and the session goes on |
+| `send(data: Uint8Array): Promise<void>` | Encrypts and sends data. Overlapping calls are sent in call order. Anything but a `Uint8Array` (a `Buffer` is one, and so is a `Uint8Array` created in an iframe), and a `Uint8Array` whose buffer is detached, is refused with `invalid_option`, and the session goes on |
 | `recv(): Promise<Uint8Array>` | Awaits the next decrypted message (sequential reads); rejects if the session ends |
 | `close(): void` | Closes the WebSocket, releases the keys and terminates the Worker |
 | `on(event, handler)` | Subscribe: `'message'`, `'error'`, `'close'` |
@@ -160,7 +160,7 @@ people. Operations cut short by a close reject with `SessionClosedError` (code
 
 | Code | What to do |
 |---|---|
-| `invalid_option` | Correct the option, or the argument of `send()`, that the message names |
+| `invalid_option` | Correct the option, or the argument of `send()`, that the message names. If it says the buffer is detached, the bytes were transferred away (for example by `postMessage`): pass an array that still holds them |
 | `insecure_context` | Web Crypto is not available: serve the page over HTTPS or from `localhost` |
 | `fingerprint_mismatch` | Do not connect. The pinned key file is not the one you expected: get the right file or fingerprint from the operator |
 | `pinned_key_mismatch` | Do not connect. The WebAssembly module checked the bridge against another key than the one you supplied: check where the module and the worker come from |
@@ -255,9 +255,9 @@ The file is what `PQCSession` takes as `serverVkFile`.
 Checks an `LSK2` verifying-key file and resolves to `{ algorithm, fingerprint }`,
 both computed from the bytes: `algorithm` is `'ML-DSA-65'` or `'ML-DSA-87'`, and
 `fingerprint` is `SHA-384:` plus 96 lowercase hex digits over the whole file, as
-printed by `latticeshield vk-info`. Rejects if the argument is not a `Uint8Array`
-or the file is malformed, and with a `PQCSessionError` of code `insecure_context` when Web
-Crypto is not available.
+printed by `latticeshield vk-info`. Rejects if the argument is not a `Uint8Array`,
+its buffer is detached or the file is malformed, and with a `PQCSessionError` of
+code `insecure_context` when Web Crypto is not available.
 
 ---
 
