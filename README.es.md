@@ -148,6 +148,26 @@ gh attestation verify latticeshield-x86_64-unknown-linux-gnu \
 
 Una attestation prueba dónde se compiló un binario, no que el código sea confiable: cualquiera con permiso de escritura en el repositorio puede igual publicar un release con attestation.
 
+#### Verificar la firma de un release
+
+**Todavía no hay ningún release firmado, y no se publicó ninguna clave de release.** El CLI de `main` puede chequear una firma ML-DSA-87 que el mantenedor hace offline sobre `checksums.txt`; el CLI del release v0.4.0 no tiene el comando. Cuando un release traiga un `checksums.txt.sig`, verificalo así:
+
+1. Descargá `checksums.txt`, `checksums.txt.sig` y el binario del release, y conseguí la clave pública de release (`release.vk`) y su fingerprint de donde los publique el mantenedor, que no es el release mismo.
+2. Chequeá la firma, con el tag que querés instalar:
+
+   ```sh
+   latticeshield release verify --vk release.vk --tag <tag> checksums.txt
+   ```
+
+3. Compará el fingerprint `SHA-384:` que imprime con el publicado. Si no coinciden, no instales: la firma se hizo con otra clave.
+4. Chequeá el binario contra el `checksums.txt` firmado (en macOS, usá `shasum -a 256 -c` en lugar de `sha256sum -c`):
+
+   ```sh
+   grep '  latticeshield-x86_64-unknown-linux-gnu$' checksums.txt | sha256sum -c
+   ```
+
+Este chequeo necesita un CLI `latticeshield` en el que ya confíes, así que no protege una primera instalación; ese caso lo cubre la attestation de GitHub. `install.sh` no chequea esta firma. Los pasos del mantenedor están en [`RELEASING.md`](RELEASING.md) (en inglés).
+
 ### 2. Generar el par de claves
 
 ```sh
@@ -455,6 +475,15 @@ latticeshield-bridge admin-keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65] [--for
 latticeshield keygen server <dir> [--force]   # server.sk (0600) + server.vk (0644)
 latticeshield keygen client <dir> [--force]   # client.sk (0600) + client.vk (0644)
 latticeshield keygen tls <dir> [--force]      # tls.crt + tls.key (autofirmado, solo dev)
+latticeshield keygen release <dir> [--force]  # release.sk (0600) + release.vk (0644), siempre ML-DSA-87; correlo offline
+
+# Firmar offline un archivo de release para un tag (pasos del mantenedor: RELEASING.md)
+latticeshield release sign --sk <release.sk> --tag <tag> <archivo> [--out <sig>] [--force]
+# → <archivo>.sig; un archivo existente se reemplaza solo con --force, un archivo de clave o el archivo firmado nunca
+
+# Verificar la firma de un archivo de release
+latticeshield release verify --vk <release.vk> --tag <tag> <archivo> [--sig <sig>]
+# → Tag del release + fingerprint SHA-384 de la clave; termina con código 0 solo si la firma es válida para ese tag
 
 # Inspeccionar una clave pública
 latticeshield vk-info ./keys/server.vk
@@ -664,7 +693,7 @@ CNSA 2.0 es el conjunto de algoritmos resistentes a la computación cuántica qu
 | Firmas: ML-DSA-87 | ML-DSA-87 para autenticar al bridge y al cliente | [`sig.rs`](latticeshield-crypto/src/sig.rs) |
 | Cifrado simétrico: AES con claves de 256 bits | AES-256-GCM | [`channel.rs`](latticeshield-crypto/src/channel.rs) |
 | Hashing: SHA-384 o SHA-512 | SHA-384 para el transcript, HKDF y HMAC | [`wire.rs`](latticeshield-crypto/src/wire.rs), [`schedule.rs`](latticeshield-crypto/src/schedule.rs) |
-| Firma de software y firmware: ML-DSA-87, LMS o XMSS | **No implementado.** Los releases llevan checksums SHA-256 y una attestation de GitHub, sin firma ML-DSA, LMS ni XMSS | [`release.yml`](.github/workflows/release.yml) |
+| Firma de software y firmware: ML-DSA-87, LMS o XMSS | **Solo la herramienta.** El CLI puede firmar y verificar archivos de release con ML-DSA-87 ([`RELEASING.md`](RELEASING.md)). Los releases publicados todavía no se firman con ella: llevan checksums SHA-256 y una attestation de GitHub | [`relsig.rs`](latticeshield-crypto/src/relsig.rs), [`release.yml`](.github/workflows/release.yml) |
 
 El bridge acepta y el cliente ofrece solo esta suite, salvo que cambies `allowed_suites` o `suites`.
 
