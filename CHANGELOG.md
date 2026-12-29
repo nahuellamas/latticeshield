@@ -86,6 +86,12 @@ All notable changes to LatticeShield will be documented in this file.
 - `@latticeshield/js` gained `PQCSessionError`, with a stable `code` for each
   failure, and a check that the WebAssembly module verified the bridge against
   the key the application supplied (`pinned_key_mismatch` otherwise).
+- The `latticeshield` CLI gained `keygen release`, `release sign` and `release
+  verify`: a detached ML-DSA-87 signature of a release file, such as
+  `checksums.txt`, for one release tag (`LSS1` file format, signing context
+  `latticeshield-v2-release`). A signature made for another tag is refused. The
+  signing key is meant to stay on an offline machine; CI does not use it. No
+  release is signed with it yet. The maintainer steps are in `RELEASING.md`.
 
 ### Changed
 
@@ -194,6 +200,13 @@ All notable changes to LatticeShield will be documented in this file.
   reconnects in a loop after `connect()` on an open session. It reconnects by
   itself only when the socket of an established session closed, never after a
   failure.
+- `@latticeshield/js`: a `Uint8Array` whose buffer is detached is refused with a
+  message that names the cause: by `send()` (the session goes on) and the
+  `PQCSession` constructor with `invalid_option`, and by `verifyingKeyInfo`.
+- `@latticeshield/js`: `verifyingKeyInfo` accepts a `Uint8Array` backed by a
+  `SharedArrayBuffer`.
+- `@latticeshield/js`: a `crypto.subtle` that is `null`, not only `undefined`,
+  is reported as `insecure_context`.
 
 ### CI / Release
 

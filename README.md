@@ -148,6 +148,26 @@ gh attestation verify latticeshield-x86_64-unknown-linux-gnu \
 
 An attestation proves where a binary was built, not that the code is trustworthy: anyone with write access to the repository can still publish an attested release.
 
+#### Verifying a release signature
+
+**No release is signed yet, and no release key has been published.** The CLI on `main` can check an ML-DSA-87 signature that the maintainer makes offline over `checksums.txt`; the CLI of release v0.4.0 does not have the command. Once a release carries a `checksums.txt.sig`, verify it like this:
+
+1. Download `checksums.txt`, `checksums.txt.sig` and the binary from the release, and get the release verifying key (`release.vk`) and its fingerprint from where the maintainer publishes them, which is not the release itself.
+2. Check the signature, with the tag you mean to install:
+
+   ```sh
+   latticeshield release verify --vk release.vk --tag <tag> checksums.txt
+   ```
+
+3. Compare the `SHA-384:` fingerprint it prints with the published one. If they differ, do not install: the signature was made with another key.
+4. Check the binary against the signed `checksums.txt` (on macOS, use `shasum -a 256 -c` instead of `sha256sum -c`):
+
+   ```sh
+   grep '  latticeshield-x86_64-unknown-linux-gnu$' checksums.txt | sha256sum -c
+   ```
+
+This check needs a `latticeshield` CLI you already trust, so it does not protect a first install; the GitHub attestation covers that case. `install.sh` does not check this signature. The maintainer steps are in [`RELEASING.md`](RELEASING.md).
+
 ### 2. Generate a keypair
 
 ```sh
@@ -455,6 +475,15 @@ latticeshield-bridge admin-keygen <dir> [--algorithm ml-dsa-87|ml-dsa-65] [--for
 latticeshield keygen server <dir> [--force]   # server.sk (0600) + server.vk (0644)
 latticeshield keygen client <dir> [--force]   # client.sk (0600) + client.vk (0644)
 latticeshield keygen tls <dir> [--force]      # tls.crt + tls.key (self-signed, dev only)
+latticeshield keygen release <dir> [--force]  # release.sk (0600) + release.vk (0644), always ML-DSA-87; run it offline
+
+# Sign a release file offline for one release tag (maintainer steps: RELEASING.md)
+latticeshield release sign --sk <release.sk> --tag <tag> <file> [--out <sig>] [--force]
+# → <file>.sig; an existing file is replaced only with --force, a key file or the signed file never
+
+# Verify the signature of a release file
+latticeshield release verify --vk <release.vk> --tag <tag> <file> [--sig <sig>]
+# → Release tag + SHA-384 fingerprint of the key; exits 0 only when the signature is valid for that tag
 
 # Inspect a verifying key
 latticeshield vk-info ./keys/server.vk
@@ -664,7 +693,7 @@ CNSA 2.0 is the set of quantum-resistant algorithms that the NSA approves for US
 | Signatures: ML-DSA-87 | ML-DSA-87 for bridge and client authentication | [`sig.rs`](latticeshield-crypto/src/sig.rs) |
 | Symmetric encryption: AES with 256-bit keys | AES-256-GCM | [`channel.rs`](latticeshield-crypto/src/channel.rs) |
 | Hashing: SHA-384 or SHA-512 | SHA-384 for the transcript, HKDF and HMAC | [`wire.rs`](latticeshield-crypto/src/wire.rs), [`schedule.rs`](latticeshield-crypto/src/schedule.rs) |
-| Software and firmware signing: ML-DSA-87, LMS or XMSS | **Not implemented.** Releases carry SHA-256 checksums and a GitHub attestation, with no ML-DSA, LMS or XMSS signature | [`release.yml`](.github/workflows/release.yml) |
+| Software and firmware signing: ML-DSA-87, LMS or XMSS | **Tooling only.** The CLI can sign and verify release files with ML-DSA-87 ([`RELEASING.md`](RELEASING.md)). Published releases are not signed with it yet: they carry SHA-256 checksums and a GitHub attestation | [`relsig.rs`](latticeshield-crypto/src/relsig.rs), [`release.yml`](.github/workflows/release.yml) |
 
 The bridge accepts and the client offers only this suite unless you change `allowed_suites` or `suites`.
 
