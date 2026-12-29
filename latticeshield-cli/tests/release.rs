@@ -253,6 +253,8 @@ fn a_malformed_signature_file_is_refused() {
     for v in [
         &original[..54],
         &original[..BODY_AT],
+        // The length of a file of the earlier, untagged layout.
+        &original[..4680],
         &original[..SIGNATURE_LEN - 1],
         &extended,
         &doubled,
@@ -276,7 +278,10 @@ fn a_malformed_signature_file_is_refused() {
         );
     }
     // The layout before the tag was added: no tag length and no tag.
-    let untagged = [&original[..53], &original[BODY_AT..]].concat();
+    let mut untagged = [&original[..53], &original[BODY_AT..]].concat();
+    // Signature bytes that happen to read as a tag length and a tag would look like a
+    // cut tagged file.
+    untagged[53] = 0;
     assert_eq!(untagged.len(), 4680);
     std::fs::write(&path, untagged).unwrap();
     refused(
@@ -534,6 +539,42 @@ fn force_never_overwrites_a_key_file() {
             ),
         );
     }
+}
+
+#[test]
+fn force_never_overwrites_an_audit_key_file() {
+    let d = with_key();
+    assert_eq!(run(d.path(), &["keygen", "audit", "."]).0, 0);
+    for key in ["audit-slh.sk", "audit-slh.vk"] {
+        refused(
+            d.path(),
+            &[&SIGN[..], &["--force", "--out", key]].concat(),
+            &format!(
+                "refusing to overwrite {key}: it is a LatticeShield key file; nothing was written"
+            ),
+        );
+    }
+}
+
+/// Only a link that leads nowhere is reported as one: other failures keep their cause.
+#[test]
+fn a_symlink_that_cannot_be_resolved_is_reported_with_the_cause() {
+    let d = with_key();
+    std::os::unix::fs::symlink("loop", d.path().join("loop")).unwrap();
+    let cause = d.path().join("loop").canonicalize().unwrap_err();
+    assert_ne!(cause.kind(), std::io::ErrorKind::NotFound);
+    let args = [&SIGN[..], &["--force", "--out", "loop"]].concat();
+    let (code, stdout, stderr) = run(d.path(), &args);
+    assert_eq!(
+        stderr,
+        format!("Error: refusing to overwrite loop: {cause}; nothing was written\n")
+    );
+    assert_eq!((code, stdout.as_str()), (1, ""));
+    assert_eq!(
+        std::fs::read_link(d.path().join("loop")).unwrap(),
+        Path::new("loop")
+    );
+    assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 4);
 }
 
 /// `--force` puts a new file in place: it never writes into the old one, so a write

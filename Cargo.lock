@@ -2044,6 +2044,7 @@ dependencies = [
  "assert_cmd",
  "clap",
  "colored",
+ "latticeshield-audit",
  "latticeshield-bridge",
  "latticeshield-client",
  "latticeshield-crypto",
