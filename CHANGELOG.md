@@ -91,7 +91,22 @@ All notable changes to LatticeShield will be documented in this file.
   `checksums.txt`, for one release tag (`LSS1` file format, signing context
   `latticeshield-v2-release`). A signature made for another tag is refused. The
   signing key is meant to stay on an offline machine; CI does not use it. No
-  release is signed with it yet. The maintainer steps are in `RELEASING.md`.
+  release is signed with it yet. `release sign` never replaces an existing file
+  without `--force`, and does not need `--force` to write a new signature on a
+  filesystem without hard links (FAT, exFAT). The maintainer steps are in
+  `RELEASING.md`.
+- New crate `latticeshield-audit`, a library for a tamper-evident audit log:
+  append-only JSON Lines chained with SHA-384, checkpoints signed with both
+  SLH-DSA-SHA2-256s and ML-DSA-87, and a verifier that needs only the two
+  verifying keys and can compare the log with a checkpoint kept elsewhere. The
+  writer is Unix only, allows one writer at a time, and refuses a damaged log;
+  an incomplete last line or an empty file is repaired only by an explicit
+  recovery, which the log records. The bridge does not write an audit log yet.
+- The `latticeshield` CLI gained `keygen audit`, which creates the SLH-DSA and
+  ML-DSA-87 key pairs of an audit log, and `audit verify`, which checks a log
+  and exits 0 only when it is valid and has a checkpoint. `--expect-log-id`,
+  `--expect-seq` and `--expect-head`, always together, name a checkpoint the log
+  must contain. `vk-info` also reads the SLH-DSA verifying key of an audit log.
 
 ### Changed
 
