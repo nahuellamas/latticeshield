@@ -11,16 +11,26 @@ This is the single command you run when setting up LatticeShield. Think of it as
 - Generates a TLS certificate (that means: a standard web security credential used by browsers and curl to verify the server) that covers both the regular web listener and the fast QUIC (that means: a modern connection protocol) listener.
 - Displays a fingerprint (that means: a short unique identifier derived from a key) for any key file, so you can confirm two parties are using the same key without sharing the key itself.
 - Contacts a running bridge to create a one-time download link for the server's digital ID card, making it easy to set up new client operators without manual file transfers.
+- Signs a release file such as `checksums.txt` on an offline machine, and lets anyone who has the published verifying key check that signature.
 - Shows a welcome screen with a guided list of available commands when run with no arguments.
 
 ## How It Fits Together
 
 latticeshield-cli is a thin front-door for the whole system. It does not run any server or handle any network connections during key generation — it only generates files or coordinates with a running bridge. Under the hood it calls the key generation functions from latticeshield-bridge and latticeshield-client, so the output is always compatible with those programs. The `vk-share` command is the only one that requires a running bridge — it contacts the bridge's management port to generate a download link, then prints that link so you can share it with the client operator.
 
+## Offline Release Signature
+
+- `latticeshield keygen release <dir>` creates `release.sk` (secret, mode 0600) and `release.vk` (public). They are always ML-DSA-87. Run it on an offline machine and keep `release.sk` there; no CI job needs it.
+- `latticeshield release sign --sk release.sk checksums.txt` writes `checksums.txt.sig` (`--out` names another file). It signs the exact bytes of the file, up to 16 MiB. It refuses to replace an existing signature unless `--force`, and never writes over the key or the signed file.
+- `latticeshield release verify --vk release.vk checksums.txt` reads `checksums.txt.sig` (`--sig` names another file). It exits 0 and prints the signer's `SHA-384:` fingerprint when the signature is valid. Otherwise it exits 1 with one line that says why: signed by another key, an altered file or signature, a malformed signature file, or an unsupported algorithm.
+
+A valid signature is only as trustworthy as the verifying key: compare the printed fingerprint with the one the maintainer published somewhere other than the release itself. The signature file is binary, 4,680 bytes: `LSS1`, the algorithm id (`0x02`, ML-DSA-87), the 48-byte SHA-384 fingerprint of the verifying-key file, and the 4,627-byte signature.
+
 ## What Changed in This Release
 
+- New commands `keygen release`, `release sign` and `release verify` for offline release signatures.
 - The CLI is now available as a pre-built binary for Linux (x86_64 and arm64) and macOS (Intel and Apple Silicon). Install with `install.sh` — no Rust compiler needed.
 - The CLI binary no longer pulls in OpenSSL indirectly when making web requests. It now uses the same security library (rustls) as the rest of the project, keeping the dependency tree consistent and the binary free of C-library dependencies.
 
 ---
-*Last updated: 2026-03-26 — latticeshield-mes19-ci-release*
+*Last updated: 2026-12-28 — pqc-hardening-v2 (T8b)*

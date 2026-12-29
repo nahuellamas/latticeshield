@@ -24,6 +24,8 @@ pub const CLIENT_AUTH_CONTEXT: &[u8] = b"latticeshield-v2-client-auth";
 pub const CLOUD_COMMAND_CONTEXT: &[u8] = b"latticeshield-v2-cloud-command";
 /// Context of the bridge-to-cloud heartbeat signature.
 pub const BRIDGE_HEARTBEAT_CONTEXT: &[u8] = b"latticeshield-v2-bridge-heartbeat";
+/// Context of the offline signature over a release file; only [`crate::relsig`] uses it.
+pub const RELEASE_CONTEXT: &[u8] = b"latticeshield-v2-release";
 /// Length of the FIPS 204 key generation seed, the stored form of a signing key.
 pub const SEED_LEN: usize = KEY_GENERATION_RANDOMNESS_SIZE;
 /// Longest context FIPS 204 allows.
