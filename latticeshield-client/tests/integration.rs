@@ -139,6 +139,7 @@ fn client_config(
         client_sk_path: sk_path.map(Path::to_path_buf),
         suites: suites.to_vec(),
         max_frame_size: MAX_FRAME,
+        half_close_idle_timeout_secs: 600,
         log_level: "info".to_string(),
         pool: PoolConfig::default(),
         reconnect: ReconnectConfig::default(),
@@ -189,18 +190,8 @@ async fn start_client(
     (user, task)
 }
 
-/// No tunnel was opened: handle returned Ok and the user side got EOF with no data.
-async fn assert_closed_without_data(mut user: TcpStream, task: JoinHandle<anyhow::Result<()>>) {
-    task.await
-        .unwrap()
-        .expect("handle returns Ok on a session error");
-    let mut rest = Vec::new();
-    user.read_to_end(&mut rest).await.unwrap();
-    assert!(rest.is_empty(), "no data may reach the user: {rest:?}");
-}
-
-/// The tunnel ended without the bridge's END: handle returned Ok and the user side got a
-/// reset with no data.
+/// The user connection ended without the bridge's END, before or after a tunnel was open:
+/// handle returned Ok and the user side got a reset with no data.
 async fn assert_reset_without_data(mut user: TcpStream, task: JoinHandle<anyhow::Result<()>>) {
     task.await
         .unwrap()
@@ -456,7 +447,7 @@ async fn rejected_client_key_is_not_retried() {
         let mut config = client_config(bridge.addr, &suites, Some(&sk_path));
         retries(&mut config, 3);
         let (user, task) = start_client(config, hs).await;
-        assert_closed_without_data(user, task).await;
+        assert_reset_without_data(user, task).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(
             bridge.connections(),
@@ -488,7 +479,7 @@ async fn wrong_pinned_key_is_an_auth_error_not_retried() {
         let mut config = client_config(bridge.addr, &suites, None);
         retries(&mut config, 3);
         let (user, task) = start_client(config, hs).await;
-        assert_closed_without_data(user, task).await;
+        assert_reset_without_data(user, task).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(
             bridge.connections(),
@@ -520,7 +511,7 @@ async fn no_acceptable_suite_is_not_retried() {
         let mut config = client_config(bridge.addr, &suites, None);
         retries(&mut config, 3);
         let (user, task) = start_client(config, hs).await;
-        assert_closed_without_data(user, task).await;
+        assert_reset_without_data(user, task).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(bridge.connections(), 1, "negotiation failures never retry");
     })
@@ -545,7 +536,7 @@ async fn garbage_server_hello_is_a_retried_transport_error() {
         let mut config = client_config(bridge.addr, &suites, None);
         retries(&mut config, 2);
         let (user, task) = start_client(config, hs).await;
-        assert_closed_without_data(user, task).await;
+        assert_reset_without_data(user, task).await;
         assert_eq!(bridge.connections(), 3, "one attempt plus two retries");
     })
     .await;
@@ -568,7 +559,7 @@ async fn close_mid_handshake_is_a_retried_transport_error() {
         let mut config = client_config(bridge.addr, &suites, None);
         retries(&mut config, 2);
         let (user, task) = start_client(config, hs).await;
-        assert_closed_without_data(user, task).await;
+        assert_reset_without_data(user, task).await;
         assert_eq!(bridge.connections(), 3, "one attempt plus two retries");
     })
     .await;
@@ -590,7 +581,7 @@ async fn stalled_handshake_times_out() {
         let hs = identity::load_handshake_config(&suites, &vk_path, None).unwrap();
         let started = Instant::now();
         let (user, task) = start_client(client_config(bridge.addr, &suites, None), hs).await;
-        assert_closed_without_data(user, task).await;
+        assert_reset_without_data(user, task).await;
         let elapsed = started.elapsed();
         assert!(
             elapsed >= HANDSHAKE_TIMEOUT && elapsed < HANDSHAKE_TIMEOUT + Duration::from_secs(5),

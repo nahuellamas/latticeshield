@@ -18,8 +18,17 @@ This is the user-side agent — like a personal bodyguard that rides along with 
 
 latticeshield-client is the companion to latticeshield-bridge — one runs on the user's machine, the other on the server. The client depends on latticeshield-crypto for all the encryption math. latticeshield-cli can generate the key files that the client needs to prove its identity. The client also exposes a library interface (that means: functions other programs can call) used by latticeshield-cli for key generation and fingerprinting (that means: producing a short identifier from a key so you can confirm you have the right one).
 
+## How a Connection Ends
+
+- When your app finishes sending but still reads (a "half-close"), the server sees exactly that, and the answer arrives whole. The end of each direction travels as an authenticated END record.
+- Your app sees a normal end of file only after the bridge's END was received and verified. In every other case its connection is reset, so a cut answer never looks like a complete one: the tunnel was cut, the bridge cannot be reached, the handshake or the client key was refused, a record was invalid, or the client itself stopped. Before a reset the client waits until your app's machine has every verified byte, for at most 10 seconds (Linux and macOS; elsewhere a fixed 0.1 seconds).
+- With `[reconnect].max_retries` above 0 a cut tunnel is replaced by a new one. If the cut one had carried data, the connection still ends with a reset, and the end of your app's data is not announced to the server: part of the stream is missing.
+- If the bridge finishes and leaves while your app still sends, your app keeps the whole answer and its normal end; what it sends is dropped for up to 5 seconds and the log says how many bytes were.
+- When one direction has finished and no byte moves in either one for `[client].half_close_idle_timeout_secs` (600 by default, 0 turns the limit off), the connection is reset and the log says `half-closed session idle`.
+
 ## What Changed in This Release
 
+- Half-closes are carried through the tunnel and cut connections are reported as errors (see "How a Connection Ends"). Bridge and client must both be from this version.
 - Added a connection pool that keeps a configurable number of ready-made connections to the server in the background. Requests skip the connection setup step and start faster, especially under load.
 - The pool cleans itself up automatically — connections that have been sitting idle too long are quietly replaced so your app never receives a dead line.
 - Added a new optional `[pool]` section to the configuration file. Leaving it out is fine — the pool runs with sensible defaults (4 maximum connections, 30-second idle limit, 2 pre-warmed connections).
@@ -27,4 +36,4 @@ latticeshield-client is the companion to latticeshield-bridge — one runs on th
 - Removed outdated setup subcommands (`client-keygen`, `vk-info`) that were replaced by the `latticeshield` command in the previous release.
 
 ---
-*Last updated: 2026-03-16 — latticeshield-mes11-pool*
+*Last updated: 2026-12-28 — pqc-hardening-v2 (T4.3g2)*

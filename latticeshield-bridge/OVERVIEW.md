@@ -28,11 +28,14 @@ On the TCP listener (the one the LatticeShield agent uses) each direction of a s
 
 - When the backend finishes sending, the bridge sends everything it read and then one END. When an END arrives from the client, the bridge gives the backend everything that came before it and then closes only its sending side of that connection. The other direction keeps working in both cases, key rotations included.
 - Clean end: both directions finished with END. The log says `sesion finalizada: los dos sentidos terminaron con END` with the listener name, and nothing is counted.
-- Truncation: the tunnel ended before the client's END. The backend gets the bytes that were verified and then a connection reset (never a normal end of file), the log says `sesion truncada` with the listener name, and `latticeshield_truncated_sessions_total` goes up by one.
+- Truncation: the tunnel ended before both ENDs were exchanged (the client's received, the bridge's own written). The log says `sesion truncada` with the listener name and the cause, and `latticeshield_truncated_sessions_total` goes up by one.
 - Protocol error (a record after the END, a bad or missing record): the backend connection is reset too, and `latticeshield_channel_errors_total` goes up by one, as before.
 - Backend error: what the backend had sent still goes to the client, and then the tunnel closes without an END, so the client reports a truncation. The bridge does not count it. A backend that is cut with a normal close cannot be told apart from one that finished.
+- Idle: one direction had finished and no byte moved in either direction for `[server].half_close_idle_timeout_secs` (600 by default, 0 turns the limit off). The log says `sesion medio cerrada sin actividad`; nothing is counted. A write that the other side does not accept is not movement; a key rotation is.
 
-A direction that finished starts no key rotation and answers none. After a side closes, what is still pending for the other one has 10 seconds without progress to be delivered. There is no idle timeout: a session stays open while one of its directions is open.
+The backend sees a normal end of file only after the client's END. In every other case, also when the bridge itself stops, its connection is reset. Before a reset the bridge waits until the backend's machine has every verified byte, for at most 10 seconds (Linux and macOS; elsewhere a fixed 0.1 seconds): a backend that takes longer can lose the end of the data, never the error. If the bridge process stops there is no such wait.
+
+A direction that finished starts no key rotation and answers none. After a side fails, what is still pending for the other one has 10 seconds without progress to be delivered. There is no limit for a session whose two directions are open.
 
 The WebSocket listener does not use END yet: there the first side that closes ends the session, and an END is a protocol error. The admin listener does not use it either.
 

@@ -68,6 +68,7 @@ fn make_config(backend_port: u16) -> ValidConfig {
         metrics_addr: "127.0.0.1:9000".parse().unwrap(),
         max_frame_size: 65536,
         handshake_timeout_secs: 10,
+        half_close_idle_timeout_secs: 600,
         max_connections_per_ip: 50,
         signing_key_path: dummy_path.clone(),
         allowed_suites: DEFAULT_ALLOWED_SUITES.to_vec(),

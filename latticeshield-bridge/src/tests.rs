@@ -49,6 +49,7 @@ fn test_config(backend_addr: std::net::SocketAddr) -> ValidConfig {
         metrics_addr: "127.0.0.1:0".parse().unwrap(),
         max_frame_size: MAX_FRAME,
         handshake_timeout_secs: 10,
+        half_close_idle_timeout_secs: 600,
         max_connections_per_ip: 50,
         signing_key_path: std::path::PathBuf::from("./keys/server.sk"),
         allowed_suites: DEFAULT_ALLOWED_SUITES.to_vec(),

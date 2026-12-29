@@ -377,6 +377,7 @@ fn make_client_config(
         client_sk_path: None,
         suites: DEFAULT_ALLOWED_SUITES.to_vec(),
         max_frame_size: 65536,
+        half_close_idle_timeout_secs: 600,
         log_level: "error".to_string(),
         pool: PoolConfig {
             max_size: 4,

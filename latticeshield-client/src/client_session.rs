@@ -26,12 +26,18 @@
 //!   - clean: END sent, END received and delivered;
 //!   - truncated (`BridgeError`): the tunnel ended (EOF, also inside a record, or an I/O
 //!     error) before the bridge's END. The user gets what was verified and, unless a new
-//!     tunnel is tried, a TCP reset, never an EOF it could take for the end of the
-//!     stream. After a retry the stream has a hole, so it never ends with an EOF either;
-//!   - protocol error: the user connection is reset too;
+//!     tunnel is tried, a TCP reset. After a retry the stream has a hole: it never ends
+//!     with an EOF, and the user's own end is never sent as an END;
+//!   - rejected, protocol error: the user connection is reset too;
+//!   - idle: one direction had finished and no byte moved in either for
+//!     `[client].half_close_idle_timeout_secs`: reset, no retry;
 //!   - the user failed: what it had sent still goes to the bridge, then the tunnel is
 //!     closed without END, so the bridge sees a truncation;
 //!   - the bridge left after its END: its stream was complete, ours is abandoned.
+//!
+//! The user gets an EOF only after the bridge's END: until then its socket is armed to
+//! close with a reset ([`crate::abort`]), also before there is a tunnel and when the
+//! session is dropped.
 //!
 //! A finished direction owes no rotation answer; the other one goes on, rotations
 //! included.
@@ -59,6 +65,7 @@ use latticeshield_crypto::transport::{self, TransportError};
 use latticeshield_crypto::wire::{ErrorFrame, ErrorReason, FrameHeader, MessageType, HEADER_LEN};
 use latticeshield_crypto::{EncryptedChannel, FrameError, FrameResult};
 
+use crate::abort;
 use crate::config::{ReconnectConfig, ValidClientConfig};
 use crate::pool::ConnectionPool;
 
@@ -71,11 +78,6 @@ const READ_CHUNK: usize = 16 * 1024;
 
 /// Bound without progress on handing over what is still queued once a side closed.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Time for the kernel to deliver what was written before a connection is reset. A reset
-/// discards the bytes still in flight, and macOS can lose a reset sent while there are
-/// any: the user's program would then wait for ever.
-const ABORT_GRACE: Duration = Duration::from_millis(100);
 
 // ── Public event type ──────────────────────────────────────────────────────────
 
@@ -143,13 +145,16 @@ fn classify(e: TransportError) -> HandshakeError {
 }
 
 /// Outcome of a relay cycle. Drives reconnect vs. exit decision.
+#[derive(Debug)]
 enum RelayOutcome {
     /// Both directions finished with END.
     Clean,
     /// The bridge finished with END and left before the user did.
     BridgeLeft(anyhow::Error),
-    /// The bridge finished with END, but an earlier tunnel of this user was cut.
+    /// A side finished, but an earlier tunnel of this user was cut: its stream has a hole.
     CutEarlier,
+    /// One direction had finished and no byte moved for the idle limit.
+    Idle,
     /// User app produced an I/O error (treat as terminal).
     #[allow(dead_code)]
     UserError(anyhow::Error),
@@ -240,6 +245,73 @@ impl Outbox {
     }
 }
 
+/// What the relay knows about both directions; [`relay_outcome`] decides from it. "Lost"
+/// and "error": a write (or a user read) failed, so nothing more is written there.
+#[derive(Default)]
+struct RelayState {
+    /// An earlier tunnel was cut after it relayed data.
+    cut: bool,
+    rejection: Option<HandshakeError>,
+    protocol_error: Option<anyhow::Error>,
+    /// The bridge's END was received.
+    end_received: bool,
+    /// Everything before the bridge's END is in the user's socket.
+    delivered: bool,
+    /// The user's EOF was read.
+    user_finished: bool,
+    /// Our END was written to the tunnel.
+    end_written: bool,
+    /// The tunnel ended (EOF, a read error, or a frame we could not seal).
+    tunnel_end: Option<anyhow::Error>,
+    bridge_error: Option<anyhow::Error>,
+    user_lost: Option<anyhow::Error>,
+    /// Our side of the tunnel was closed because the user failed.
+    bridge_shut: bool,
+    /// What was pending at a close could not be delivered in [`FLUSH_TIMEOUT`].
+    expired: bool,
+    /// The half-close idle limit passed.
+    idle: bool,
+}
+
+/// Whether the relay is over and how, in order of precedence.
+fn relay_outcome(st: &mut RelayState) -> Option<RelayOutcome> {
+    if let Some(e) = st.rejection.take() {
+        return Some(RelayOutcome::Rejected(e));
+    }
+    if let Some(e) = st.protocol_error.take() {
+        return Some(RelayOutcome::Protocol(e));
+    }
+    if st.idle {
+        return Some(RelayOutcome::Idle);
+    }
+    if st.user_lost.is_some() {
+        let over = st.tunnel_end.is_some() || (st.bridge_shut && st.end_received) || st.expired;
+        return if over {
+            st.user_lost.take().map(RelayOutcome::UserError)
+        } else {
+            None
+        };
+    }
+    if st.cut && (st.user_finished || st.delivered) {
+        return Some(RelayOutcome::CutEarlier);
+    }
+    if st.end_written && st.delivered {
+        return Some(RelayOutcome::Clean);
+    }
+    let tunnel_over = st.tunnel_end.is_some() || st.expired;
+    if tunnel_over && (st.delivered || !st.end_received) {
+        // A failed write comes first: it is the cause, the end of the reads follows it.
+        let cause = st.bridge_error.take().or(st.tunnel_end.take());
+        let cause = cause.unwrap_or_else(|| anyhow::anyhow!("the tunnel ended"));
+        return Some(if st.end_received {
+            RelayOutcome::BridgeLeft(cause)
+        } else {
+            RelayOutcome::BridgeError(cause)
+        });
+    }
+    None
+}
+
 /// Bidirectional relay between user and bridge using the established encrypted channel.
 ///
 /// Every frame for the bridge is sealed into an in-memory [`Outbox`] first
@@ -273,16 +345,14 @@ async fn run_relay(
     let mut to_bridge = Outbox::default();
     let mut got_record = false;
     let user_backlog_limit = config.max_frame_size;
-    // The bridge's END was delivered: the user's write half is shut.
-    let mut user_shut = false;
-    // A write (or a user read) failed, so nothing more is written there.
-    let mut user_lost: Option<anyhow::Error> = None;
-    let mut bridge_lost = false;
-    // Our side of the tunnel is closed because the user failed.
-    let mut bridge_shut = false;
-    // The tunnel ended, for this reason.
-    let mut tunnel_end: Option<anyhow::Error> = None;
+    let mut st = RelayState {
+        cut,
+        ..RelayState::default()
+    };
     let mut drain_deadline: Option<Instant> = None;
+    // Limit for a session with one finished direction, and the last byte that moved.
+    let idle_limit = Duration::from_secs(config.half_close_idle_timeout_secs);
+    let mut last_progress = Instant::now();
 
     loop {
         // ── bridge → user: decode complete buffered records ───────────────────
@@ -291,22 +361,23 @@ async fn run_relay(
                 match peer_error_frame(&pending) {
                     None => break,
                     Some(Ok((_, reason))) => {
-                        return match classify_reason(reason) {
+                        match classify_reason(reason) {
                             e @ (HandshakeError::Auth(_) | HandshakeError::Negotiation(_)) => {
                                 warn!(peer = %peer, "bridge rejected the session: {e}");
-                                RelayOutcome::Rejected(e)
+                                st.rejection = Some(e);
                             }
                             e => {
                                 warn!(peer = %peer, "bridge closed the session: {e}");
-                                RelayOutcome::BridgeError(e.into())
+                                st.tunnel_end = Some(e.into());
                             }
-                        };
+                        }
+                        break;
                     }
                     Some(Err(())) => {
                         warn!(peer = %peer, "protocol error from bridge: invalid error frame");
-                        return RelayOutcome::Protocol(anyhow::anyhow!(
-                            "invalid error frame from bridge"
-                        ));
+                        st.protocol_error =
+                            Some(anyhow::anyhow!("invalid error frame from bridge"));
+                        break;
                     }
                 }
             }
@@ -315,7 +386,8 @@ async fn run_relay(
                 Ok(None) => break,
                 Err(e) => {
                     warn!(peer = %peer, "protocol error from bridge: {e}");
-                    return RelayOutcome::Protocol(e.into());
+                    st.protocol_error = Some(e.into());
+                    break;
                 }
             };
             let result = channel.read_frame(&mut &pending[..n]).await;
@@ -324,19 +396,20 @@ async fn run_relay(
             match result {
                 Ok(FrameResult::Data(data)) => {
                     *relayed |= !data.is_empty();
-                    if user_lost.is_none() {
+                    if st.user_lost.is_none() {
                         to_user.buf.extend_from_slice(&data);
                     }
                 }
                 Ok(FrameResult::KeyRotate(_)) => {
                     // The receive direction is already re-keyed; answer once. Not after
                     // our write half was shut: nothing may be written to the bridge then.
-                    if channel.send_epoch_behind() && !bridge_shut {
+                    if channel.send_epoch_behind() && !st.bridge_shut {
                         let mut salt = [0u8; 32];
                         OsRng.fill_bytes(&mut salt);
                         if let Err(e) = channel.send_key_rotate(&mut to_bridge.buf, &salt).await {
                             warn!(peer = %peer, "key rotation to bridge failed: {e}");
-                            return RelayOutcome::BridgeError(e);
+                            st.tunnel_end = Some(e);
+                            break;
                         }
                     }
                 }
@@ -345,62 +418,54 @@ async fn run_relay(
                 }
                 Err(e) => {
                     warn!(peer = %peer, "protocol error from bridge: {e}");
-                    return RelayOutcome::Protocol(e.into());
+                    st.protocol_error = Some(e.into());
+                    break;
                 }
             }
         }
         if channel.recv_finished() && !pending.is_empty() {
             let e = FrameError::RecvFinished;
             warn!(peer = %peer, "protocol error from bridge: {e}");
-            return RelayOutcome::Protocol(e.into());
-        }
-
-        // The bridge's END, once everything before it is in the user's socket.
-        let delivered = channel.recv_finished() && to_user.is_empty() && user_lost.is_none();
-        if delivered && !user_shut {
-            if cut {
-                return RelayOutcome::CutEarlier;
-            }
-            user_shut = true;
-            let _ = user_w.shutdown().await;
+            st.protocol_error = Some(e.into());
         }
 
         // ── closing ───────────────────────────────────────────────────────────
-        let both_finished = channel.send_finished() && channel.recv_finished();
+        st.end_received = channel.recv_finished();
+        st.user_finished = *user_eof;
         // Nothing is written once the tunnel ended, so an empty queue means that our END went
         // out before: the bridge closes as soon as it has it, maybe while the user reads.
-        if both_finished && user_shut && to_bridge.is_empty() {
-            return RelayOutcome::Clean;
+        st.end_written = channel.send_finished() && to_bridge.is_empty();
+        let delivered = st.end_received && to_user.is_empty() && st.user_lost.is_none();
+        if delivered && !st.delivered && !st.cut && st.protocol_error.is_none() {
+            // The bridge's END: the only way to an EOF for the user.
+            // In this order: macOS refuses the option once both halves are shut.
+            let _ = abort::disarm(user_w.as_ref());
+            let _ = user_w.shutdown().await;
         }
-        if user_lost.is_some() && *user_eof && to_bridge.is_empty() && !bridge_shut {
+        st.delivered |= delivered;
+        if st.user_lost.is_some() && *user_eof && to_bridge.is_empty() && !st.bridge_shut {
             // The bridge reads what the user sent and then the end of the tunnel. Its
             // records are still read (and dropped) until it closes: closing with unread
             // bytes would reset the connection and lose that data.
-            bridge_shut = true;
+            st.bridge_shut = true;
             let _ = bridge_w.shutdown().await;
         }
-        if tunnel_end.is_some() || (bridge_shut && channel.recv_finished()) {
-            if let Some(e) = user_lost.take() {
-                return RelayOutcome::UserError(e);
-            }
+        if let Some(outcome) = relay_outcome(&mut st) {
+            return outcome;
         }
-        if user_shut || !channel.recv_finished() {
-            if let Some(e) = tunnel_end.take() {
-                return if user_shut {
-                    RelayOutcome::BridgeLeft(e)
-                } else {
-                    RelayOutcome::BridgeError(e)
-                };
-            }
-        }
-        let closing = tunnel_end.is_some() || bridge_lost || user_lost.is_some() || both_finished;
+        // Without the bridge's END a failed side ends the relay soon. With it the reply is
+        // complete, and the user may take it as slowly as the idle limit allows.
+        let closing = st.user_lost.is_some() || (st.bridge_error.is_some() && !st.end_received);
         if closing && drain_deadline.is_none() {
             drain_deadline = Some(Instant::now() + FLUSH_TIMEOUT);
         }
+        let one_finished = channel.send_finished() || channel.recv_finished();
+        let idle = one_finished && !closing && !idle_limit.is_zero();
 
-        let read_user = !*user_eof && to_bridge.is_empty() && tunnel_end.is_none();
-        let write_bridge = !to_bridge.is_empty() && !bridge_lost && tunnel_end.is_none();
-        let read_bridge = tunnel_end.is_none() && to_user.pending().len() < user_backlog_limit;
+        let tunnel_open = st.tunnel_end.is_none();
+        let read_user = !*user_eof && to_bridge.is_empty() && tunnel_open;
+        let write_bridge = !to_bridge.is_empty() && st.bridge_error.is_none() && tunnel_open;
+        let read_bridge = tunnel_open && to_user.pending().len() < user_backlog_limit;
 
         // Every branch future is cancel-safe: `read` and `write` either complete
         // with a count or transfer nothing. Socket writes never happen in a body.
@@ -409,26 +474,29 @@ async fn run_relay(
                 match result {
                     Ok(0) => {
                         *user_eof = true;
+                        last_progress = Instant::now();
                         // After a failed write an EOF proves nothing: the error was already
-                        // reported there, so the stream is not known to be complete.
-                        if user_lost.is_none() {
+                        // reported there, so the stream is not known to be complete. Nor is
+                        // it when an earlier tunnel was cut: this one has only its tail.
+                        if st.user_lost.is_none() && !st.cut {
                             if let Err(e) = channel.seal_end(&mut to_bridge.buf) {
                                 warn!(peer = %peer, "seal END for bridge failed: {e}");
-                                return RelayOutcome::BridgeError(e.into());
+                                st.tunnel_end = Some(e.into());
                             }
                         }
                     }
                     Ok(n) => {
                         *relayed = true;
+                        last_progress = Instant::now();
                         if let Err(e) = channel.write_frame(&mut to_bridge.buf, &user_buf[..n]).await {
                             warn!(peer = %peer, "seal frame for bridge failed: {e}");
-                            return RelayOutcome::BridgeError(e.into());
+                            st.tunnel_end = Some(e.into());
                         }
                     }
                     Err(e) => {
                         warn!(peer = %peer, "read from user failed: {e}");
                         *user_eof = true;
-                        user_lost = Some(e.into());
+                        st.user_lost = Some(e.into());
                         *to_user = Outbox::default();
                     }
                 }
@@ -439,15 +507,16 @@ async fn run_relay(
                     Ok(n) if n > 0 => {
                         to_bridge.advance(n);
                         drain_deadline = None;
+                        last_progress = Instant::now();
                     }
                     // What the bridge sent before, its END included, may still be unread.
                     Ok(_) => {
                         warn!(peer = %peer, "write to bridge failed: wrote zero bytes");
-                        bridge_lost = true;
+                        st.bridge_error = Some(anyhow::anyhow!("write to bridge returned zero"));
                     }
                     Err(e) => {
                         warn!(peer = %peer, "write frame to bridge failed: {e}");
-                        bridge_lost = true;
+                        st.bridge_error = Some(anyhow::anyhow!("write to bridge failed: {e}"));
                     }
                 }
             }
@@ -457,6 +526,7 @@ async fn run_relay(
                     Ok(n) if n > 0 => {
                         to_user.advance(n);
                         drain_deadline = None;
+                        last_progress = Instant::now();
                         continue;
                     }
                     Ok(_) => anyhow::anyhow!("wrote zero bytes"),
@@ -464,7 +534,7 @@ async fn run_relay(
                 };
                 // What the user sent before may still be unread.
                 warn!(peer = %peer, "write to user failed: {e}");
-                user_lost = Some(e);
+                st.user_lost = Some(e);
                 *to_user = Outbox::default();
             }
 
@@ -472,6 +542,7 @@ async fn run_relay(
                 let why = match result {
                     Ok(n) if n > 0 => {
                         pending.extend_from_slice(&read_buf[..n]);
+                        last_progress = Instant::now();
                         continue;
                     }
                     Ok(_) if !pending.is_empty() => {
@@ -486,31 +557,20 @@ async fn run_relay(
                 } else {
                     warn!(peer = %peer, "read frame from bridge failed: {why}");
                 }
-                tunnel_end = Some(why);
+                st.tunnel_end = Some(why);
             }
 
             _ = tokio::time::sleep_until(drain_deadline.unwrap_or_else(Instant::now)),
                 if drain_deadline.is_some() =>
             {
-                let e = anyhow::anyhow!("closing: what was pending could not be delivered in time");
-                warn!(peer = %peer, "{e}");
-                return match user_lost {
-                    Some(e) => RelayOutcome::UserError(e),
-                    None if user_shut => RelayOutcome::BridgeLeft(e),
-                    None if channel.recv_finished() => RelayOutcome::UserError(e),
-                    None => RelayOutcome::BridgeError(e),
-                };
+                warn!(peer = %peer, "closing: what was pending could not be delivered in time");
+                st.expired = true;
+            }
+
+            _ = tokio::time::sleep_until(last_progress + idle_limit), if idle => {
+                st.idle = true;
             }
         }
-    }
-}
-
-/// Makes the close of `user` a TCP reset instead of a FIN, so the user's program gets an
-/// error and not the EOF of a complete stream.
-async fn abort_on_close(user: &TcpStream, peer: SocketAddr) {
-    tokio::time::sleep(ABORT_GRACE).await;
-    if let Err(e) = user.set_zero_linger() {
-        debug!(peer = %peer, "could not abort the user connection: {e}");
     }
 }
 
@@ -548,6 +608,10 @@ pub async fn handle(
     pool: Arc<ConnectionPool>,
     reconnect_tx: Option<Arc<mpsc::Sender<ReconnectEvent>>>,
 ) -> anyhow::Result<()> {
+    // Until the bridge's END, however this session ends the user gets a reset.
+    if let Err(e) = abort::arm(&user) {
+        debug!(peer = %peer, "could not prepare the abort of the user connection: {e}");
+    }
     // The user-side stream is preserved across bridge reconnects.
     let mut user_eof = false;
     // Data went through a tunnel that was cut afterwards: the user's stream has a hole.
@@ -576,7 +640,7 @@ pub async fn handle(
                             .await;
                     }
                 }
-                close_user(&mut user, cut, peer).await;
+                abort_user(&user, peer).await;
                 return Ok(());
             }
         };
@@ -587,7 +651,7 @@ pub async fn handle(
             Err(e @ (HandshakeError::Auth(_) | HandshakeError::Negotiation(_))) => {
                 // Auth / negotiation failure: NEVER retry (REQ-5 / REQ-4/C).
                 warn!(peer = %peer, "handshake rejected — no retry: {e}");
-                close_user(&mut user, cut, peer).await;
+                abort_user(&user, peer).await;
                 return Ok(());
             }
             Err(HandshakeError::Transport(e)) => {
@@ -607,7 +671,7 @@ pub async fn handle(
                             .await;
                     }
                 }
-                close_user(&mut user, cut, peer).await;
+                abort_user(&user, peer).await;
                 return Ok(());
             }
         };
@@ -633,7 +697,7 @@ pub async fn handle(
             peer,
         )
         .await;
-        if !matches!(outcome, RelayOutcome::UserError(_)) {
+        if !matches!(outcome, RelayOutcome::UserError(_) | RelayOutcome::Idle) {
             // Records already decoded still reach the user, bounded in time.
             let _ = tokio::time::timeout(FLUSH_TIMEOUT, user.write_all(to_user.pending())).await;
         }
@@ -646,30 +710,42 @@ pub async fn handle(
                 warn!(peer = %peer, "bridge left after its END and before the user finished: {e}");
                 // Closing with unread user bytes would reset the connection and lose the
                 // end of the reply: drop them until the user closes, bounded in time.
-                let mut sink = tokio::io::sink();
-                let drop_input = tokio::io::copy(&mut user, &mut sink);
-                let _ = tokio::time::timeout(FLUSH_TIMEOUT, drop_input).await;
+                let mut discarded = 0;
+                let _ = tokio::time::timeout(FLUSH_TIMEOUT, async {
+                    let mut buf = vec![0u8; READ_CHUNK];
+                    while let Ok(n @ 1..) = user.read(&mut buf).await {
+                        discarded += n;
+                    }
+                })
+                .await;
+                warn!(peer = %peer, discarded, "bytes of the user were discarded: the bridge left before they were sent");
                 info!(peer = %peer, "session ended for {peer}");
                 return Ok(());
             }
             RelayOutcome::CutEarlier => {
                 warn!(peer = %peer, "session closed with a reset: an earlier tunnel was truncated");
-                abort_on_close(&user, peer).await;
+                abort_user(&user, peer).await;
+                return Ok(());
+            }
+            RelayOutcome::Idle => {
+                let secs = config.half_close_idle_timeout_secs;
+                warn!(peer = %peer, "half-closed session idle: no byte in {secs}s, closing it with a reset");
+                abort_user(&user, peer).await;
                 return Ok(());
             }
             RelayOutcome::UserError(_) => {
                 info!(peer = %peer, "session ended for {peer}");
-                abort_on_close(&user, peer).await;
+                abort_user(&user, peer).await;
                 return Ok(());
             }
             RelayOutcome::Rejected(e) => {
                 warn!(peer = %peer, "session rejected — no retry: {e}");
-                close_user(&mut user, cut, peer).await;
+                abort_user(&user, peer).await;
                 return Ok(());
             }
             RelayOutcome::Protocol(e) => {
                 warn!(peer = %peer, "protocol error — session closed, no retry: {e}");
-                abort_on_close(&user, peer).await;
+                abort_user(&user, peer).await;
                 return Ok(());
             }
             RelayOutcome::BridgeError(e) => {
@@ -686,7 +762,7 @@ pub async fn handle(
                                 .await;
                         }
                     }
-                    abort_on_close(&user, peer).await;
+                    abort_user(&user, peer).await;
                     info!(peer = %peer, "session ended for {peer}");
                     return Ok(());
                 }
@@ -703,13 +779,11 @@ pub async fn handle(
     }
 }
 
-/// Ends the user connection when no tunnel is open: an ordinary close, unless an earlier
-/// tunnel was cut after it relayed data.
-async fn close_user(user: &mut TcpStream, cut: bool, peer: SocketAddr) {
-    if cut {
-        abort_on_close(user, peer).await;
-    } else {
-        let _ = user.shutdown().await;
+/// Resets the user connection (when the caller drops it) after the user has every byte
+/// already written to it: an EOF would tell the user's program that the stream is complete.
+async fn abort_user(user: &TcpStream, peer: SocketAddr) {
+    if let Err(e) = abort::reset(user).await {
+        debug!(peer = %peer, "could not abort the user connection: {e}");
     }
 }
 
@@ -730,6 +804,79 @@ mod tests {
 
     const LIMIT: Duration = Duration::from_secs(20);
 
+    /// The outcome of a relay in which `change` happened, as `{:?}`.
+    fn decide(change: impl FnOnce(&mut RelayState)) -> Option<String> {
+        let mut st = RelayState::default();
+        change(&mut st);
+        relay_outcome(&mut st).map(|o| format!("{o:?}"))
+    }
+
+    #[test]
+    fn relay_outcome_follows_the_state_of_both_directions() {
+        let is = |s: &str| Some(s.to_string());
+        let e = |m: &'static str| Some(anyhow::anyhow!(m));
+        let peer_finished = |s: &mut RelayState| (s.end_received, s.delivered) = (true, true);
+        let user_finished = |s: &mut RelayState| (s.user_finished, s.end_written) = (true, true);
+        assert_eq!(decide(|_| ()), None);
+        assert_eq!(decide(peer_finished), None);
+        assert_eq!(decide(user_finished), None);
+        let both = |s: &mut RelayState| {
+            peer_finished(s);
+            user_finished(s);
+        };
+        assert_eq!(decide(both), is("Clean"));
+        // The tunnel ended: before the bridge's END, with the END but before the user had
+        // everything, and after it.
+        assert_eq!(decide(|s| s.tunnel_end = e("cut")), is("BridgeError(cut)"));
+        let undelivered = |s: &mut RelayState| {
+            s.end_received = true;
+            s.tunnel_end = e("cut");
+        };
+        assert_eq!(decide(undelivered), None);
+        let left = |s: &mut RelayState| {
+            peer_finished(s);
+            s.tunnel_end = e("cut");
+        };
+        assert_eq!(decide(left), is("BridgeLeft(cut)"));
+        // A stream with a hole never ends as a complete one, on either side.
+        let cut_and_peer_finished = |s: &mut RelayState| {
+            both(s);
+            s.cut = true;
+        };
+        assert_eq!(decide(cut_and_peer_finished), is("CutEarlier"));
+        let cut_and_user_finished = |s: &mut RelayState| (s.cut, s.user_finished) = (true, true);
+        assert_eq!(decide(cut_and_user_finished), is("CutEarlier"));
+    }
+
+    #[test]
+    fn relay_outcome_names_the_first_cause() {
+        let is = |s: &str| Some(s.to_string());
+        let e = |m: &'static str| Some(anyhow::anyhow!(m));
+        // A failed write is the cause of what the reads see afterwards.
+        assert_eq!(decide(|s| s.bridge_error = e("write")), None);
+        let write_then_end = |s: &mut RelayState| {
+            s.bridge_error = e("write");
+            s.tunnel_end = e("cut");
+        };
+        assert_eq!(decide(write_then_end), is("BridgeError(write)"));
+        let user_failed = |s: &mut RelayState| {
+            write_then_end(s);
+            s.user_lost = e("user");
+        };
+        assert_eq!(decide(|s| s.user_lost = e("user")), None);
+        assert_eq!(decide(user_failed), is("UserError(user)"));
+        let idle = |s: &mut RelayState| {
+            user_failed(s);
+            s.idle = true;
+        };
+        assert_eq!(decide(idle), is("Idle"));
+        let broken = |s: &mut RelayState| {
+            idle(s);
+            s.protocol_error = e("record");
+        };
+        assert_eq!(decide(broken), is("Protocol(record)"));
+    }
+
     fn make_config(bridge_addr: SocketAddr) -> ValidClientConfig {
         ValidClientConfig {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
@@ -738,6 +885,7 @@ mod tests {
             client_sk_path: None,
             suites: vec![SuiteId::P384MlKem1024],
             max_frame_size: 65536,
+            half_close_idle_timeout_secs: 600,
             log_level: "info".to_string(),
             pool: PoolConfig::default(),
             reconnect: ReconnectConfig::default(),
@@ -772,6 +920,13 @@ mod tests {
         (server_side, connect_task.await.unwrap())
     }
 
+    /// Without the bridge's END the user never gets a clean EOF, not even with no data.
+    async fn assert_reset(user: &mut TcpStream) {
+        let read = tokio::time::timeout(LIMIT, user.read(&mut [0u8; 1])).await;
+        let error = read.unwrap().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+
     #[tokio::test]
     async fn bridge_connect_refused_closes_session() {
         let (hs, _sk) = pinned();
@@ -799,13 +954,7 @@ mod tests {
             "handle should return Ok(()) on bridge refused, got: {result:?}"
         );
 
-        // El usuario debe recibir EOF (handle hace shutdown del user write side).
-        let mut buf = [0u8; 1];
-        let n = user_client_side.read(&mut buf).await.unwrap();
-        assert_eq!(
-            n, 0,
-            "user side should receive EOF after bridge connect failure"
-        );
+        assert_reset(&mut user_client_side).await;
     }
 
     #[tokio::test]
@@ -836,8 +985,7 @@ mod tests {
         .await
         .unwrap();
         assert!(result.is_ok(), "got: {result:?}");
-        let mut buf = [0u8; 1];
-        assert_eq!(user_client_side.read(&mut buf).await.unwrap(), 0);
+        assert_reset(&mut user_client_side).await;
         mock.abort();
     }
 
@@ -887,7 +1035,7 @@ mod tests {
         let config = make_config(closed_addr);
         let pool = make_pool(closed_addr);
 
-        // acquire falla → Ok(()) con user recibiendo EOF.
+        // acquire falla → Ok(()) con user recibiendo un reset.
         let result = tokio::time::timeout(
             LIMIT,
             handle(user_server_side, peer, config, hs, pool, None),
@@ -899,9 +1047,7 @@ mod tests {
             "handle should return Ok(()) after acquire fails, got: {result:?}"
         );
 
-        let mut buf = [0u8; 1];
-        let n = user_client_side.read(&mut buf).await.unwrap();
-        assert_eq!(n, 0, "user side should receive EOF after acquire failure");
+        assert_reset(&mut user_client_side).await;
     }
 
     #[tokio::test]

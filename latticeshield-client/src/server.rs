@@ -94,6 +94,7 @@ mod tests {
             client_sk_path: None,
             suites: vec![SuiteId::P384MlKem1024],
             max_frame_size: 65536,
+            half_close_idle_timeout_secs: 600,
             log_level: "info".to_string(),
             pool: PoolConfig::default(),
             reconnect: ReconnectConfig::default(),

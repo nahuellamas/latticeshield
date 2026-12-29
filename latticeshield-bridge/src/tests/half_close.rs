@@ -32,14 +32,21 @@ impl Drop for Session {
 
 impl Session {
     async fn start(half_close: bool, rotation: Option<Duration>) -> Self {
+        Self::start_with(half_close, |cfg| {
+            if let Some(every) = rotation {
+                cfg.key_rotation_enabled = true;
+                cfg.key_rotation_interval = every;
+            }
+        })
+        .await
+    }
+
+    async fn start_with(half_close: bool, configure: impl FnOnce(&mut ValidConfig)) -> Self {
         let (logs, _guard) = capture_logs();
         let identity = test_identity();
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut cfg = test_config(l.local_addr().unwrap());
-        if let Some(every) = rotation {
-            cfg.key_rotation_enabled = true;
-            cfg.key_rotation_interval = every;
-        }
+        configure(&mut cfg);
         let mut ctx = ctx_for(&identity, None, &cfg);
         ctx.half_close = half_close;
         let metrics = Arc::clone(&ctx.metrics_state);
@@ -250,15 +257,15 @@ async fn a_tunnel_that_ends_without_end_is_a_truncation() {
 /// The new counter is on the metrics page.
 #[tokio::test]
 async fn a_truncation_is_counted_on_the_metrics_page() {
-    let value = || {
-        let name = crate::metrics::TRUNCATED_SESSIONS;
-        metric_value(&global_handle().render(), name)
-    };
-    let before = value();
+    // A recorder of this test's own: the sessions of other tests are not in it.
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let page = recorder.handle();
+    let _local = metrics::set_default_local_recorder(&recorder);
     let mut s = Session::start(true, None).await;
     within(s.client.shutdown()).await.unwrap();
     assert_eq!(s.finish().await, (0, 1));
-    assert!(value() >= before + 1.0);
+    let counted = metric_value(&page.render(), crate::metrics::TRUNCATED_SESSIONS);
+    assert_eq!(counted, 1.0);
 }
 
 /// Rule 7: the drain is bounded. After a backend reset the bridge waits for the client to
@@ -272,16 +279,203 @@ async fn a_client_that_never_closes_does_not_hold_a_dead_session() {
     assert_eq!(outcome(&mut s.client).await, (vec![], None));
 }
 
-/// The client finished its direction and left before the backend finished: not a
-/// truncation, the client's stream was complete.
+/// The client finished its direction and left before the backend finished: the backend
+/// has the whole request and its EOF, but the reply was cut, which is a truncation.
 #[tokio::test]
-async fn a_client_that_leaves_after_its_end_is_not_a_truncation() {
+async fn a_client_that_leaves_before_the_backend_finished_is_a_truncation() {
     let mut s = Session::start(true, None).await;
     s.send(b"request").await;
     s.send_end().await;
-    within(s.client.shutdown()).await.unwrap();
     assert_eq!(outcome(&mut s.backend).await, (b"request".to_vec(), None));
-    s.assert_not_truncated(0).await;
+    within(s.client.shutdown()).await.unwrap();
+    assert_eq!(s.finish().await, (0, 1));
+    let lines = s.lines(TRUNCATED);
+    assert_eq!(lines.len(), 1, "{}", s.logs.text());
+    assert!(lines[0].contains("WARN") && lines[0].contains("listener=tcp"));
+    assert!(s.lines(CLEAN).is_empty());
+}
+
+/// The backend never gets a clean EOF without the client's END, not even when the session
+/// itself is dropped (the bridge stops); after the END it has one.
+#[tokio::test]
+async fn a_dropped_session_resets_the_backend_unless_the_client_finished() {
+    for finished in [false, true] {
+        let mut s = Session::start(true, None).await;
+        s.send(b"request").await;
+        if finished {
+            s.send_end().await;
+        }
+        assert_eq!(s.at_backend(7).await, b"request");
+        if finished {
+            assert_eq!(outcome(&mut s.backend).await, (vec![], None));
+        }
+        s.task.abort();
+        let want = (!finished).then_some(ErrorKind::ConnectionReset);
+        assert_eq!(outcome(&mut s.backend).await, (vec![], want), "{finished}");
+    }
+}
+
+/// Rule 4 with a slow backend (4 KB every 5 ms): it reads every verified byte and then
+/// the error, 100 times out of 100.
+#[test]
+fn a_slow_backend_reads_every_verified_byte_before_the_reset() {
+    let run = || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut results = Vec::new();
+            for _ in 0..10 {
+                let mut s = Session::start(true, None).await;
+                let sent = random_bytes(1_000_000);
+                let mut backend = take(&mut s.backend).await;
+                let reader = tokio::spawn(async move { slowly(&mut backend).await });
+                s.send(&sent).await;
+                drop(take(&mut s.client).await);
+                let (got, end) = within(reader).await.unwrap();
+                assert!(sent.starts_with(&got));
+                results.push((sent.len() - got.len(), end));
+                assert_eq!(s.finish().await, (0, 1));
+            }
+            results
+        })
+    };
+    let threads: Vec<_> = (0..10).map(|_| std::thread::spawn(run)).collect();
+    let results: Vec<_> = threads
+        .into_iter()
+        .flat_map(|t| t.join().unwrap())
+        .collect();
+    let bad: Vec<_> = results
+        .iter()
+        .filter(|r| **r != (0, Some(ErrorKind::ConnectionReset)))
+        .collect();
+    assert_eq!(results.len(), 100);
+    assert!(bad.is_empty(), "{} (bytes lost, end): {bad:?}", bad.len());
+}
+
+/// The same backend, which had finished its own direction, with a complete upload: every
+/// byte and a clean end, although the session is over long before it reads them.
+#[tokio::test]
+async fn a_slow_backend_reads_a_complete_upload_and_a_clean_end() {
+    let mut s = Session::start(true, None).await;
+    within(s.backend.shutdown()).await.unwrap();
+    s.recv_to_end().await;
+    let upload = random_bytes(1_000_000);
+    let mut backend = take(&mut s.backend).await;
+    let reader = tokio::spawn(async move { slowly(&mut backend).await });
+    s.send(&upload).await;
+    s.send_end().await;
+    s.assert_clean().await;
+    let (got, end) = within(reader).await.unwrap();
+    assert!(got == upload, "{} bytes", got.len());
+    assert_eq!(end, None);
+}
+
+/// Reads 4 KB every 5 ms until the stream ends.
+async fn slowly(stream: &mut TcpStream) -> (Vec<u8>, Option<ErrorKind>) {
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf).await {
+            Ok(0) => return (got, None),
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(e) => return (got, Some(e.kind())),
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+const IDLE: &str = "sesion medio cerrada sin actividad";
+
+impl Session {
+    /// The session ended by the idle limit: one line with its listener, not counted.
+    async fn assert_idle_end(&mut self) {
+        self.assert_not_truncated(0).await;
+        let lines = self.lines(IDLE);
+        assert_eq!(lines.len(), 1, "{}", self.logs.text());
+        assert!(lines[0].contains("WARN") && lines[0].contains("listener=tcp"));
+    }
+}
+
+/// The idle limit with one finished direction: whichever side finished, the session ends
+/// after the limit, with a reset for a backend that has no END.
+#[tokio::test]
+async fn a_half_closed_session_without_bytes_ends_at_the_idle_limit() {
+    let mut s = Session::start_with(true, |c| c.half_close_idle_timeout_secs = 1).await;
+    within(s.backend.shutdown()).await.unwrap();
+    s.recv_to_end().await;
+    let finished = tokio::time::Instant::now();
+    let end = (vec![], Some(ErrorKind::ConnectionReset));
+    assert_eq!(outcome(&mut s.backend).await, end);
+    let took = finished.elapsed();
+    assert!(took > Duration::from_millis(900) && took < Duration::from_secs(4));
+    s.assert_idle_end().await;
+
+    let mut s = Session::start_with(true, |c| c.half_close_idle_timeout_secs = 1).await;
+    s.send_end().await;
+    assert_eq!(outcome(&mut s.backend).await, (vec![], None));
+    s.assert_idle_end().await;
+    let end = read_with_deadline(&mut s.est, &mut s.client).await;
+    assert!(end.is_err(), "no END for a backend that did not finish");
+}
+
+/// Any byte in either direction restarts the limit.
+#[tokio::test]
+async fn bytes_in_either_direction_keep_a_half_closed_session_open() {
+    for client_finished in [true, false] {
+        let mut s = Session::start_with(true, |c| c.half_close_idle_timeout_secs = 1).await;
+        if client_finished {
+            s.send_end().await;
+        } else {
+            within(s.backend.shutdown()).await.unwrap();
+        }
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            if client_finished {
+                within(s.backend.write_all(b"x")).await.unwrap();
+            } else {
+                s.send(b"x").await;
+            }
+        }
+        if client_finished {
+            within(s.backend.shutdown()).await.unwrap();
+        } else {
+            s.send_end().await;
+        }
+        s.recv_to_end().await;
+        s.assert_clean().await;
+    }
+}
+
+/// The limit does not apply while both directions are open, and 0 disables it.
+#[tokio::test]
+async fn the_idle_limit_needs_a_finished_direction_and_a_value() {
+    for (limit, half_closed) in [(1, false), (0, true)] {
+        let mut s = Session::start_with(true, |c| c.half_close_idle_timeout_secs = limit).await;
+        if half_closed {
+            s.send_end().await;
+        }
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        within(s.backend.write_all(b"reply")).await.unwrap();
+        within(s.backend.shutdown()).await.unwrap();
+        assert_eq!(s.recv_to_end().await.0, b"reply");
+        if !half_closed {
+            s.send_end().await;
+        }
+        s.assert_clean().await;
+    }
+}
+
+/// A write that the client does not take is no progress.
+#[tokio::test]
+async fn a_stalled_write_counts_as_idle() {
+    let mut s = Session::start_with(true, |c| c.half_close_idle_timeout_secs = 1).await;
+    s.send_end().await;
+    let mut backend = take(&mut s.backend).await;
+    let writer = tokio::spawn(async move { backend.write_all(&vec![7; 32 << 20]).await });
+    s.assert_idle_end().await;
+    assert!(within(writer).await.unwrap().is_err());
 }
 
 /// Rule 5: any byte after the client's END, a valid record or not, is a protocol error.

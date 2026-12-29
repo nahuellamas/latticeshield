@@ -46,6 +46,10 @@ pub struct ServerConfig {
     /// Maximum seconds to wait for the PQC TCP handshake to complete.
     #[serde(default = "default_handshake_timeout_secs")]
     pub handshake_timeout_secs: u64,
+    /// Seconds without a byte in either direction after which a session with one
+    /// finished direction is ended (END record; 0 disables, at most 86400).
+    #[serde(default = "default_half_close_idle_timeout_secs")]
+    pub half_close_idle_timeout_secs: u64,
     /// Maximum concurrent PQC TCP connections per source IP.
     #[serde(default = "default_max_connections_per_ip")]
     pub max_connections_per_ip: u32,
@@ -58,6 +62,7 @@ impl Default for ServerConfig {
             backend_addr: default_backend_addr(),
             max_frame_size: default_max_frame_size(),
             handshake_timeout_secs: default_handshake_timeout_secs(),
+            half_close_idle_timeout_secs: default_half_close_idle_timeout_secs(),
             max_connections_per_ip: default_max_connections_per_ip(),
         }
     }
@@ -194,6 +199,9 @@ fn default_ws_max_connections_per_ip() -> u32 {
 
 fn default_handshake_timeout_secs() -> u64 {
     10
+}
+fn default_half_close_idle_timeout_secs() -> u64 {
+    600
 }
 fn default_max_connections_per_ip() -> u32 {
     50
@@ -421,6 +429,8 @@ pub struct ValidConfig {
     pub metrics_addr: SocketAddr,
     pub max_frame_size: usize,
     pub handshake_timeout_secs: u64,
+    /// `[server].half_close_idle_timeout_secs`; 0 disables the limit.
+    pub half_close_idle_timeout_secs: u64,
     pub max_connections_per_ip: u32,
     pub signing_key_path: PathBuf,
     /// `[crypto].allowed_suites` validado (sin vacios ni duplicados).
@@ -484,6 +494,10 @@ impl std::fmt::Debug for ValidConfig {
             .field("metrics_addr", &self.metrics_addr)
             .field("max_frame_size", &self.max_frame_size)
             .field("handshake_timeout_secs", &self.handshake_timeout_secs)
+            .field(
+                "half_close_idle_timeout_secs",
+                &self.half_close_idle_timeout_secs,
+            )
             .field("max_connections_per_ip", &self.max_connections_per_ip)
             .field("signing_key_path", &self.signing_key_path)
             .field("allowed_suites", &self.allowed_suites)
@@ -597,6 +611,13 @@ impl Config {
             anyhow::bail!(
                 "server.handshake_timeout_secs must be at least 1, got {}",
                 self.server.handshake_timeout_secs
+            );
+        }
+
+        if self.server.half_close_idle_timeout_secs > 86_400 {
+            anyhow::bail!(
+                "server.half_close_idle_timeout_secs must be 0 (disabled) or between 1 and 86400, got {}",
+                self.server.half_close_idle_timeout_secs
             );
         }
 
@@ -941,6 +962,7 @@ impl Config {
             metrics_addr,
             max_frame_size: self.server.max_frame_size,
             handshake_timeout_secs: self.server.handshake_timeout_secs,
+            half_close_idle_timeout_secs: self.server.half_close_idle_timeout_secs,
             max_connections_per_ip: self.server.max_connections_per_ip,
             signing_key_path: self.crypto.signing_key_path,
             allowed_suites,
@@ -1006,6 +1028,7 @@ impl ValidConfig {
             metrics_addr: "127.0.0.1:0".parse().unwrap(),
             max_frame_size: 65536,
             handshake_timeout_secs: 10,
+            half_close_idle_timeout_secs: 600,
             max_connections_per_ip: 1000,
             signing_key_path: dummy.clone(),
             allowed_suites: latticeshield_crypto::suite::DEFAULT_ALLOWED_SUITES.to_vec(),
@@ -1745,6 +1768,7 @@ handshake_timeout_secs = 30
             metrics_addr: "127.0.0.1:8444".parse().unwrap(),
             max_frame_size: 65536,
             handshake_timeout_secs: 10,
+            half_close_idle_timeout_secs: 600,
             max_connections_per_ip: 50,
             signing_key_path: PathBuf::from("./keys/server.sk"),
             allowed_suites: latticeshield_crypto::suite::DEFAULT_ALLOWED_SUITES.to_vec(),
@@ -1988,6 +2012,25 @@ max_connections_per_ip = 50
         assert!(
             err.contains("handshake_timeout_secs"),
             "error should reference handshake_timeout_secs, got: {err}"
+        );
+    }
+
+    #[test]
+    fn half_close_idle_timeout_default_bounds_and_error() {
+        for (toml, want) in [
+            ("", 600),
+            ("half_close_idle_timeout_secs = 0\n", 0),
+            ("half_close_idle_timeout_secs = 1\n", 1),
+            ("half_close_idle_timeout_secs = 86400\n", 86400),
+        ] {
+            let f = write_toml(&format!("[server]\n{toml}"));
+            let cfg = Config::load(f.path()).unwrap();
+            assert_eq!(cfg.half_close_idle_timeout_secs, want, "{toml}");
+        }
+        let f = write_toml("[server]\nhalf_close_idle_timeout_secs = 86401\n");
+        assert_eq!(
+            Config::load(f.path()).unwrap_err().to_string(),
+            "server.half_close_idle_timeout_secs must be 0 (disabled) or between 1 and 86400, got 86401"
         );
     }
 

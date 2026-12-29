@@ -12,6 +12,10 @@ backend_addr = "127.0.0.1:8080"
 # Maximum encrypted frame payload in bytes (1 KiB – 16 MiB)
 max_frame_size = 65536
 
+# When one direction of a session has finished (a half-close) and no byte moves in
+# either direction for this many seconds, the session is ended (0 disables; at most 86400)
+half_close_idle_timeout_secs = 600
+
 [crypto]
 # Path to the server signing key (v2 key file; refused if group or others can access it: use 0600)
 # Generate with: latticeshield-bridge keygen ./keys [--algorithm ml-dsa-87|ml-dsa-65] (default ml-dsa-87)

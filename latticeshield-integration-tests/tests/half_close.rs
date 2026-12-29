@@ -475,8 +475,8 @@ async fn a_tunnel_cut_during_a_reply_is_an_error_for_the_user() {
     }
 }
 
-/// The same with a user that had finished: the bridge has the user's END, so only the
-/// client sees a truncation.
+/// The same with a user that had finished: the bridge has the user's END, but its own
+/// never went out, so both ends report a truncation.
 #[tokio::test]
 async fn a_tunnel_cut_during_the_reply_to_a_half_closed_user_is_an_error_too() {
     for cut in cuts(Direction::ToUser) {
@@ -493,9 +493,9 @@ async fn a_tunnel_cut_during_the_reply_to_a_half_closed_user_is_an_error_too() {
         assert_eq!(end, Some(ErrorKind::ConnectionReset), "{cut:?}");
         assert!(payload(BIG).starts_with(&got) && got.len() < BIG, "{cut:?}");
         t.logged(&["WARN", CLIENT_TRUNCATED]).await;
-        t.logged(&["INFO", "sesion finalizada"]).await;
-        t.assert_not_logged(&[BRIDGE_CLEAN, CLIENT_CLEAN, BRIDGE_TRUNCATED]);
-        assert_eq!(t.counters(), (0, 0), "{cut:?}");
+        t.logged(&["WARN", BRIDGE_TRUNCATED, "listener=tcp"]).await;
+        t.assert_not_logged(&[BRIDGE_CLEAN, CLIENT_CLEAN]);
+        assert_eq!(t.counters(), (0, 1), "{cut:?}");
         within(server).await.unwrap();
     }
 }
