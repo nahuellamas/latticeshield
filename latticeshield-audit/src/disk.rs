@@ -2,18 +2,26 @@
 
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
+use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Creates a file next to `path` that did not exist, with `mode` on Unix. Asks `name`
-/// again while the name it gave is taken, by a symlink too.
+/// 64 random bits for the name of a temporary file: `RandomState` is the hasher the
+/// standard library seeds from the random generator of the operating system. Not for
+/// secrets.
+pub(crate) fn random_suffix() -> u64 {
+    RandomState::new().hash_one(std::process::id())
+}
+
+/// Creates a file next to `path` that did not exist, with `mode` on Unix, open for reading
+/// and appending. Asks `name` again while the name it gave is taken, by a symlink too.
 pub(crate) fn create_beside(
     path: &Path,
     mode: u32,
     mut name: impl FnMut() -> OsString,
 ) -> io::Result<(PathBuf, File)> {
     let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+    options.read(true).append(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
     #[cfg(not(unix))]
@@ -30,7 +38,7 @@ pub(crate) fn create_beside(
 /// Syncs the parent directory of `path`. Only a platform or file system that cannot
 /// sync a directory (`Unsupported`, `EINVAL`) is skipped, as `latticeshield_crypto`
 /// does for its key files.
-pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
+pub fn sync_parent(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         let parent = match path.parent() {

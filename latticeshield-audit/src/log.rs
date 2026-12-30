@@ -1,10 +1,11 @@
 //! The writer, for Unix only: it relies on `flock`, on truncation of an open file and on
 //! syncing directories.
 
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,14 +17,14 @@ use sha2::{Digest, Sha384};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::disk::{create_beside, sync_parent};
+use crate::disk::{create_beside, random_suffix, sync_parent};
 use crate::format::{
     chain_start, checkpoint_message, genesis_data, hex, is_utc_timestamp, Checkpoint,
     CheckpointData, Head, Line, LogId, RecoveredData, CHECKPOINT, CHECKPOINT_CONTEXT, GENESIS,
     MAX_LINE_LEN, ML_DSA_CONTEXT, RECOVERED,
 };
 use crate::keys::SigningKeys;
-use crate::verify::{check_line, verify, Failure, FailureKind, Report};
+use crate::verify::{check_line, verify, Failure, FailureKind, GoodLine, Report};
 
 /// Error of [`AuditLog`]. After any of them but `Io` and `Broken` the log is exactly as
 /// it was.
@@ -91,9 +92,11 @@ impl AuditLog {
     ///
     /// A symlink to an existing log is followed; one that leads nowhere is an error.
     ///
-    /// A crash while a log is created can leave an empty file, which
-    /// [`AuditLog::recover`] starts again, or, if the machine itself stops, part of the
-    /// first line, which has to be removed by hand: no event was accepted yet.
+    /// A new log is written under a temporary name, `.<log name>.new-<random>`, and gets
+    /// its own by a hard link once its first line is on disk, so it is never seen empty or
+    /// started twice. If something else creates `path` meanwhile, that is opened as an
+    /// existing log. A crash can leave the temporary file, which nothing uses. A file
+    /// system without hard links gives an error.
     pub fn open(
         path: &Path,
         keys: Arc<SigningKeys>,
@@ -101,20 +104,60 @@ impl AuditLog {
         rng: &mut impl CryptoRngCore,
     ) -> Result<Self, LogError> {
         check_timestamp(ts)?;
-        match open_file(path, false) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let file = open_file(path, true).map_err(io_error(path))?;
-                let mut log = Self::load(file, path, keys)?;
-                log.begin(ts, rng)?;
+        match open_file(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::create(path, keys, ts, rng),
+            result => Self::open_existing(result.map_err(io_error(path))?, path, keys),
+        }
+    }
+
+    fn open_existing(file: File, path: &Path, keys: Arc<SigningKeys>) -> Result<Self, LogError> {
+        let log = Self::load(file, path, keys)?;
+        if log.is_empty()? {
+            let path = path.to_path_buf();
+            return Err(LogError::Empty { path });
+        }
+        log.ready()
+    }
+
+    /// Creates the log at `path`, where nothing was found.
+    fn create(
+        path: &Path,
+        keys: Arc<SigningKeys>,
+        ts: &str,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<Self, LogError> {
+        let (tmp, file) = create_beside(path, 0o600, || {
+            let mut name = OsString::from(".");
+            name.push(path.file_name().unwrap_or_default());
+            name.push(format!(".new-{:016x}", random_suffix()));
+            name
+        })
+        .map_err(io_error(path))?;
+        let started = Self::load(file, path, keys.clone()).and_then(|mut log| {
+            log.begin(ts, rng, None)?;
+            Ok(log)
+        });
+        // Locked and with its first line before it has the name; fails if that is taken.
+        let linked = started.map(|log| (log, std::fs::hard_link(&tmp, path)));
+        let _ = std::fs::remove_file(&tmp);
+        match linked? {
+            (log, Ok(())) => {
+                log.sync_directory()?;
                 Ok(log)
             }
-            result => {
-                let log = Self::load(result.map_err(io_error(path))?, path, keys)?;
-                if log.is_empty()? {
-                    let path = path.to_path_buf();
-                    return Err(LogError::Empty { path });
+            (_, Err(e)) if e.kind() == io::ErrorKind::AlreadyExists => match open_file(path) {
+                Ok(file) => Self::open_existing(file, path, keys),
+                Err(again) if again.kind() == io::ErrorKind::NotFound && path.is_symlink() => {
+                    let why = "a symlink that points to no file";
+                    Err(io_error(path)(io::Error::new(e.kind(), why)))
                 }
-                log.ready()
+                Err(again) => Err(io_error(path)(again)),
+            },
+            (_, Err(e)) => {
+                let why = format!(
+                    "hard link failed: {e}; creating an audit log needs a file system with hard links"
+                );
+                Err(io_error(path)(io::Error::new(e.kind(), why)))
             }
         }
     }
@@ -127,7 +170,8 @@ impl AuditLog {
     ///   sequence number of the line they were (then `-2`, `-3`... if that name is
     ///   taken), and only then removed from the log. If the call fails after that, the
     ///   new file is the only trace of the removal.
-    /// - An empty file: it gets a genesis line. The `recovered` line has no bytes.
+    /// - An empty file: it gets a genesis line and the `recovered` line, which has no
+    ///   bytes, in one write.
     ///
     /// A file with bytes but no good line is refused: nothing says it is a log.
     pub fn recover(
@@ -137,38 +181,31 @@ impl AuditLog {
         rng: &mut impl CryptoRngCore,
     ) -> Result<Self, LogError> {
         check_timestamp(ts)?;
-        let file = open_file(path, false).map_err(io_error(path))?;
+        let file = open_file(path).map_err(io_error(path))?;
         let mut log = Self::load(file, path, keys)?;
-        let (removed, saved_as) = if log.is_empty()? {
-            log.begin(ts, rng)?;
-            (Vec::new(), None)
-        } else {
-            let kind = log.state.failure.map(|f| f.kind);
-            let Some(FailureKind::IncompleteTail { bytes }) = kind else {
-                return log.ready();
-            };
-            if log.state.lines == 0 {
-                let path = path.to_path_buf();
-                return Err(LogError::NotALog { path });
-            }
-            let mut tail = vec![0; bytes];
-            log.file
-                .read_exact_at(&mut tail, log.state.bytes)
-                .map_err(io_error(path))?;
-            let name = log.save_removed(&tail)?;
-            log.file
-                .set_len(log.state.bytes)
-                .and_then(|()| log.file.sync_all())
-                .map_err(io_error(path))?;
-            log.state.failure = None;
-            (tail, Some(name))
+        if log.is_empty()? {
+            log.begin(ts, rng, Some(&recovered(&[], None)))?;
+            return log.ready();
+        }
+        let kind = log.state.failure.map(|f| f.kind);
+        let Some(FailureKind::IncompleteTail { bytes }) = kind else {
+            return log.ready();
         };
-        let data = RecoveredData {
-            removed_bytes: removed.len() as u64,
-            removed_sha384: hex(&Sha384::digest(&removed)),
-            saved_as,
-        };
-        log.write(ts, RECOVERED, &data)?;
+        if log.state.lines == 0 {
+            let path = path.to_path_buf();
+            return Err(LogError::NotALog { path });
+        }
+        let mut tail = vec![0; bytes];
+        log.file
+            .read_exact_at(&mut tail, log.state.bytes)
+            .map_err(io_error(path))?;
+        let name = log.save_removed(&tail)?;
+        log.file
+            .set_len(log.state.bytes)
+            .and_then(|()| log.file.sync_all())
+            .map_err(io_error(path))?;
+        log.state.failure = None;
+        log.write(ts, RECOVERED, &recovered(&tail, Some(name)))?;
         log.ready()
     }
 
@@ -222,7 +259,7 @@ impl AuditLog {
     }
 
     /// Writes the incomplete last line to a new file next to the log and returns the
-    /// name of that file.
+    /// name of that file, which is removed if that fails: the tail is still in the log.
     fn save_removed(&self, tail: &[u8]) -> Result<String, LogError> {
         let real = self.path.canonicalize().map_err(io_error(&self.path))?;
         let seq = self.state.lines + 1;
@@ -237,10 +274,14 @@ impl AuditLog {
             name
         })
         .map_err(io_error(&self.path))?;
-        file.write_all(tail)
+        let saved = file
+            .write_all(tail)
             .and_then(|()| file.sync_all())
-            .and_then(|()| sync_parent(&path))
-            .map_err(io_error(&path))?;
+            .and_then(|()| sync_parent(&path));
+        if let Err(e) = saved {
+            let _ = std::fs::remove_file(&path);
+            return Err(io_error(&path)(e));
+        }
         let name = path.file_name().unwrap_or_default();
         Ok(name.to_string_lossy().into_owned())
     }
@@ -255,13 +296,30 @@ impl AuditLog {
         }
     }
 
-    fn begin(&mut self, ts: &str, rng: &mut impl CryptoRngCore) -> Result<(), LogError> {
-        self.state = Report::default();
+    /// Writes the genesis line, and in the same write the `recovered` line if there is
+    /// one, so no crash between them leaves a new log that says nothing of the restart.
+    fn begin(
+        &mut self,
+        ts: &str,
+        rng: &mut impl CryptoRngCore,
+        recovered: Option<&RecoveredData>,
+    ) -> Result<(), LogError> {
+        let mut state = Report::default();
         let mut log_id: LogId = [0; 16];
         rng.fill_bytes(&mut log_id);
         let data = genesis_data(&log_id, self.keys.verifying_keys());
-        self.write_after(&chain_start(&log_id), ts, GENESIS, &data)?;
-        self.sync_directory()
+        let (mut bytes, good) =
+            self.next_line(&state, &chain_start(&log_id), ts, GENESIS, &data)?;
+        state.add(good);
+        if let Some(data) = recovered {
+            let head = state.head.expect("a genesis line gives a head");
+            let (more, good) = self.next_line(&state, &head, ts, RECOVERED, data)?;
+            bytes.extend(more);
+            state.add(good);
+        }
+        self.store(&bytes)?;
+        self.state = state;
+        Ok(())
     }
 
     /// Appends an event and returns its sequence number. The kinds `genesis`,
@@ -345,22 +403,26 @@ impl AuditLog {
     }
 
     fn write(&mut self, ts: &str, kind: &str, data: &impl Serialize) -> Result<(), LogError> {
+        self.check_not_broken()?;
         let (_, head) = self.chain();
-        self.write_after(&head, ts, kind, data)
+        let (bytes, good) = self.next_line(&self.state, &head, ts, kind, data)?;
+        self.store(&bytes)?;
+        self.state.add(good);
+        Ok(())
     }
 
-    /// Builds the next line, checks it with the verifier's own rule, and only then
-    /// writes and syncs it.
-    fn write_after(
-        &mut self,
+    /// Builds the line after those `state` describes, newline included, and checks it with
+    /// the verifier's own rule.
+    fn next_line(
+        &self,
+        state: &Report,
         head: &Head,
         ts: &str,
         kind: &str,
         data: &impl Serialize,
-    ) -> Result<(), LogError> {
-        self.check_not_broken()?;
+    ) -> Result<(Vec<u8>, GoodLine), LogError> {
         let line = Line {
-            seq: self.state.lines + 1,
+            seq: state.lines + 1,
             ts: ts.to_owned(),
             kind: kind.to_owned(),
             data,
@@ -370,16 +432,28 @@ impl AuditLog {
         if bytes.len() > MAX_LINE_LEN {
             return Err(LogError::LineTooLong(bytes.len()));
         }
-        let good = check_line(&bytes, &self.state, self.keys.verifying_keys())
-            .map_err(LogError::Refused)?;
+        let good =
+            check_line(&bytes, state, self.keys.verifying_keys()).map_err(LogError::Refused)?;
         bytes.push(b'\n');
-        let written = self.file.write_all(&bytes);
+        Ok((bytes, good))
+    }
+
+    /// Writes and syncs whole lines.
+    fn store(&mut self, bytes: &[u8]) -> Result<(), LogError> {
+        let written = self.file.write_all(bytes);
         if let Err(e) = written.and_then(|()| self.file.sync_data()) {
             self.broken = true;
             return Err(io_error(&self.path)(e));
         }
-        self.state.add(good);
         Ok(())
+    }
+}
+
+fn recovered(removed: &[u8], saved_as: Option<String>) -> RecoveredData {
+    RecoveredData {
+        removed_bytes: removed.len() as u64,
+        removed_sha384: hex(&Sha384::digest(removed)),
+        saved_as,
     }
 }
 
@@ -397,14 +471,9 @@ fn io_error(path: &Path) -> impl FnOnce(io::Error) -> LogError + '_ {
     }
 }
 
-/// Opens an existing file, or with `new` creates one that must not exist.
-fn open_file(path: &Path, new: bool) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .append(true)
-        .create_new(new)
-        .mode(0o600)
-        .open(path)
+/// Opens an existing file.
+fn open_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).append(true).open(path)
 }
 
 /// Takes the writer lock, released when the file is closed (also by a crash).
@@ -502,6 +571,7 @@ mod tests {
         let lines: Vec<&[u8]> = log.split_inclusive(|b| *b == b'\n').collect();
         let path = scratch("ml-dsa");
         std::fs::write(&path, lines[..3].concat()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let seeds = [[0x51; 32], [0x52; 32], [0x53; 32]].concat();
         let ml = sig::SigningKey::from_seed(SignatureAlgorithm::MlDsa87, &[0x54; 32]).unwrap();
         let keys = SigningKeys::new(SlhSigningKey::from_seeds(&seeds), ml).unwrap();

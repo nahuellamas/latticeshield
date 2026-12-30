@@ -6,19 +6,23 @@
 //!   latticeshield keygen client <dir> [--algorithm ml-dsa-87|ml-dsa-65] [--force]  # default ml-dsa-87; client.sk + client.vk
 //!   latticeshield keygen tls <dir> [--force]   # Generate tls.crt + tls.key
 //!   latticeshield keygen release <dir> [--force]  # ML-DSA-87 release.sk + release.vk
+//!   latticeshield keygen audit <dir> [--force]  # audit log keys: audit-slh.{sk,vk} + audit-mldsa.{sk,vk}
 //!   latticeshield release sign --sk <file> --tag <tag> <path> [--out <sig>] [--force]  # Sign a release file offline
 //!   latticeshield release verify --vk <file> --tag <tag> <path> [--sig <sig>]          # Check a release file
+//!   latticeshield audit verify --slh-vk <file> --mldsa-vk <file> <log> [--expect-log-id <hex> --expect-seq <n> --expect-head <hex>]  # Check an audit log
 //!   latticeshield vk-info <path>               # Show VK algorithm, size + SHA-384 fingerprint
 //!   latticeshield vk-share --admin-addr ...    # Request one-time VK download URL via PQC admin channel
 //!
 //! `keygen` refuses to overwrite existing files unless `--force`.
 
+mod audit;
 mod release;
 
 use clap::{Parser, Subcommand};
 use colored::Colorize;
 use std::path::{Path, PathBuf};
 
+use latticeshield_audit::{Checkpoint, ExpectedCheckpoint};
 use latticeshield_crypto::channel::{EncryptedChannel, FrameError, FrameResult};
 use latticeshield_crypto::handshake_v2::{ClientConfig, HandshakeError};
 use latticeshield_crypto::suite::{suites_for_algorithm, SignatureAlgorithm};
@@ -76,9 +80,15 @@ enum Commands {
         #[command(subcommand)]
         action: ReleaseAction,
     },
-    /// Show algorithm, raw size and SHA-384 fingerprint of a v2 verifying key file
+    /// Check a tamper-evident audit log
+    Audit {
+        #[command(subcommand)]
+        action: AuditAction,
+    },
+    /// Show algorithm, raw size and SHA-384 fingerprint of a verifying key file
     VkInfo {
-        /// Path to a v2 .vk file (server.vk, client.vk or admin.vk)
+        /// Path to a .vk file (server.vk, client.vk, admin.vk, release.vk, audit-mldsa.vk
+        /// or audit-slh.vk)
         path: PathBuf,
     },
     /// Request a one-time VK download URL via the PQC admin channel
@@ -143,6 +153,46 @@ enum KeygenTarget {
         #[arg(long)]
         force: bool,
     },
+    /// Generate the two keypairs that sign an audit log — audit-slh.sk and audit-mldsa.sk
+    /// (0600) + audit-slh.vk and audit-mldsa.vk (0644), SLH-DSA-SHA2-256s and ML-DSA-87
+    Audit {
+        /// Directory to write keys into (created if absent)
+        #[arg(default_value = "./keys")]
+        dir: PathBuf,
+        /// Overwrite existing files (the previous key is lost)
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuditAction {
+    /// Check every line and every signed checkpoint of an audit log; exits 0 only when the
+    /// log is valid and signed. It only reads, and it works while another
+    /// process is writing the log.
+    ///
+    /// A log cut right after a line, or replaced by an older copy, looks valid on its own.
+    /// To detect that, give a checkpoint you keep outside this host, with the three
+    /// --expect-* options.
+    Verify {
+        /// SLH-DSA verifying key of the log (audit-slh.vk)
+        #[arg(long, value_name = "FILE")]
+        slh_vk: PathBuf,
+        /// ML-DSA-87 verifying key of the log (audit-mldsa.vk)
+        #[arg(long, value_name = "FILE")]
+        mldsa_vk: PathBuf,
+        /// Audit log to check
+        log: PathBuf,
+        /// Log id the log must have (32 hex digits)
+        #[arg(long, value_name = "HEX", value_parser = audit::parse_hex::<16>, requires_all = ["expect_seq", "expect_head"])]
+        expect_log_id: Option<[u8; 16]>,
+        /// Line number where the log must have a checkpoint (2 or later)
+        #[arg(long, value_name = "N", value_parser = audit::parse_checkpoint_line, requires_all = ["expect_log_id", "expect_head"])]
+        expect_seq: Option<u64>,
+        /// Head that checkpoint must have (96 hex digits)
+        #[arg(long, value_name = "HEX", value_parser = audit::parse_hex::<48>, requires_all = ["expect_log_id", "expect_seq"])]
+        expect_head: Option<[u8; 48]>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -204,6 +254,14 @@ fn refuse_overwrite<P: AsRef<Path>, const N: usize>(
         );
     }
     Ok(())
+}
+
+/// Output of `vk-info`, for both kinds of key file.
+fn print_vk_info(path: &Path, algorithm: &str, len: usize, fingerprint: &str) {
+    println!("File:        {}", path.display());
+    println!("Algorithm:   {algorithm}");
+    println!("Size:        {len} bytes (raw verifying key)");
+    println!("Fingerprint: SHA-384:{fingerprint}");
 }
 
 // ── PQC admin channel client ─────────────────────────────────────────────────
@@ -481,9 +539,13 @@ fn print_banner() {
     println!("  keygen client <dir>    Generate client keys (--algorithm ml-dsa-87|ml-dsa-65, default ml-dsa-87)");
     println!("  keygen tls <dir>       Generate TLS certificate (rcgen)");
     println!("  keygen release <dir>   Generate the offline release signing key (ML-DSA-87)");
+    println!(
+        "  keygen audit <dir>     Generate the audit log signing keys (SLH-DSA and ML-DSA-87)"
+    );
     println!("                         keygen refuses to overwrite existing files unless --force");
     println!("  release sign <path>    Sign a release file offline (--sk release.sk --tag <tag>)");
     println!("  release verify <path>  Verify a release file (--vk release.vk --tag <tag>)");
+    println!("  audit verify <log>     Check an audit log (--slh-vk audit-slh.vk --mldsa-vk audit-mldsa.vk)");
     println!("  vk-info <path>         Show verifying key algorithm and fingerprint");
     println!("  vk-share               Request one-time VK URL via PQC admin channel");
     println!();
@@ -525,6 +587,10 @@ fn main() -> anyhow::Result<()> {
                 refuse_overwrite(&dir, ["release.sk", "release.vk"], force)?;
                 release::keygen(&dir)
             }
+            KeygenTarget::Audit { dir, force } => {
+                refuse_overwrite(&dir, audit::KEY_FILES, force)?;
+                audit::keygen(&dir)
+            }
         },
         Some(Commands::Release { action }) => match action {
             ReleaseAction::Sign {
@@ -536,17 +602,34 @@ fn main() -> anyhow::Result<()> {
             } => release::sign(&sk, &path, &tag, out, force),
             ReleaseAction::Verify { vk, path, tag, sig } => release::verify(&vk, &path, &tag, sig),
         },
+        Some(Commands::Audit { action }) => {
+            match action {
+                AuditAction::Verify {
+                    slh_vk,
+                    mldsa_vk,
+                    log,
+                    expect_log_id,
+                    expect_seq,
+                    expect_head,
+                } => {
+                    // clap accepts the three only together.
+                    let expected = expect_log_id.zip(expect_seq).zip(expect_head).map(
+                        |((log_id, seq), head)| ExpectedCheckpoint {
+                            log_id,
+                            checkpoint: Checkpoint { seq, head },
+                        },
+                    );
+                    audit::verify(&slh_vk, &mldsa_vk, &log, expected.as_ref())
+                }
+            }
+        }
         Some(Commands::VkInfo { path }) => {
+            if let Some(result) = audit::vk_info(&path) {
+                return result;
+            }
             let vk = latticeshield_client::identity::load_any_verifying_key(&path)?;
             let fp = latticeshield_client::identity::fingerprint(&vk);
-            let alg = vk.algorithm();
-            println!("File:        {}", path.display());
-            println!("Algorithm:   {alg}");
-            println!(
-                "Size:        {} bytes (raw verifying key)",
-                vk.as_bytes().len()
-            );
-            println!("Fingerprint: SHA-384:{fp}");
+            print_vk_info(&path, &vk.algorithm().to_string(), vk.as_bytes().len(), &fp);
             Ok(())
         }
         Some(Commands::VkShare {

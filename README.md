@@ -43,6 +43,7 @@ Add post-quantum encryption to any TCP service **without changing your applicati
 - [CLI reference](#cli-reference)
 - [Browser SDK](#browser-sdk-latticeshieldjs)
 - [VK-share](#vk-share)
+- [Audit log](#audit-log)
 - [Security design](#security-design)
 - [CNSA 2.0 status](#cnsa-20-status)
 - [Prometheus metrics](#prometheus-metrics)
@@ -476,6 +477,7 @@ latticeshield keygen server <dir> [--force]   # server.sk (0600) + server.vk (06
 latticeshield keygen client <dir> [--force]   # client.sk (0600) + client.vk (0644)
 latticeshield keygen tls <dir> [--force]      # tls.crt + tls.key (self-signed, dev only)
 latticeshield keygen release <dir> [--force]  # release.sk (0600) + release.vk (0644), always ML-DSA-87; run it offline
+latticeshield keygen audit <dir> [--force]    # audit-slh.sk + audit-mldsa.sk (0600), audit-slh.vk + audit-mldsa.vk (0644); SLH-DSA-SHA2-256s and ML-DSA-87
 
 # Sign a release file offline for one release tag (maintainer steps: RELEASING.md)
 latticeshield release sign --sk <release.sk> --tag <tag> <file> [--out <sig>] [--force]
@@ -485,7 +487,12 @@ latticeshield release sign --sk <release.sk> --tag <tag> <file> [--out <sig>] [-
 latticeshield release verify --vk <release.vk> --tag <tag> <file> [--sig <sig>]
 # → Release tag + SHA-384 fingerprint of the key; exits 0 only when the signature is valid for that tag
 
-# Inspect a verifying key
+# Check an audit log (the bridge does not write one yet); the three --expect-* options go together
+latticeshield audit verify --slh-vk <audit-slh.vk> --mldsa-vk <audit-mldsa.vk> <log> \
+  [--expect-log-id <hex> --expect-seq <n> --expect-head <hex>]
+# → Log id, lines, checkpoints, last checkpoint (line and head), unsigned lines; exits 0 only when the log is valid and signed
+
+# Inspect a verifying key (server.vk, client.vk, admin.vk, release.vk, audit-mldsa.vk or audit-slh.vk)
 latticeshield vk-info ./keys/server.vk
 # → File, Algorithm, Size (raw verifying key), SHA-384 fingerprint
 
@@ -595,6 +602,32 @@ latticeshield vk-share \
 curl https://bridge.example.com:8440/vk/a3f8...
 # → {"server_vk":"<hex>","algorithm":"ML-DSA-87","fingerprint":"<sha-384 hex>"} (application/json)
 ```
+
+---
+
+## Audit log
+
+> **Tooling only for now: the bridge does not write an audit log yet.** What exists on `main` is a library, [`latticeshield-audit`](latticeshield-audit/OVERVIEW.md), that writes and verifies logs, and the CLI commands that create its keys and check a log. The CLI of release v0.4.0 does not have them.
+
+The audit log is a tamper-evident file: events are added at the end, one JSON object per line, and each line carries a SHA-384 value that depends on every line before it. A *checkpoint* is a line that signs everything before it with two keys, SLH-DSA-SHA2-256s and ML-DSA-87. Both signatures must be valid.
+
+Create the two key pairs, and check a log with the two `.vk` files. The `.sk` files sign the log: keep them secret.
+
+```sh
+latticeshield keygen audit ./audit-keys
+latticeshield audit verify --slh-vk ./audit-keys/audit-slh.vk --mldsa-vk ./audit-keys/audit-mldsa.vk audit.jsonl
+```
+
+For a valid log, `audit verify` exits with code 0 and prints the log id, the line and head of the last checkpoint, and how many unsigned lines follow it. For a damaged log it exits with code 1 and names the first bad line. A log without any checkpoint is reported as valid but unsigned, also with code 1.
+
+**What a valid result proves**: no line before the last checkpoint was changed, removed, inserted or reordered since the holder of the two signing keys signed it.
+
+**What it does not prove**:
+
+- **The lines after the last checkpoint are chained but not signed.** Whoever can write the file can rewrite them.
+- **A replaced or cut log can look valid.** A log replaced by an older copy or by another one made with the same keys, or cut between two checkpoints, passes on its own. It is refused only if you give the checkpoint you expect, copied from an earlier `audit verify` and kept somewhere else, with `--expect-log-id` (log id), `--expect-seq` (last checkpoint line) and `--expect-head` (last checkpoint head). That covers the lines before that checkpoint, not the ones after it.
+
+Whoever holds the signing keys can write false lines from then on, and can also sign a different past; only the expected checkpoint shows the latter.
 
 ---
 
@@ -710,9 +743,9 @@ The [FAQ](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0_
 - **Not the control-plane connection.** It is off by default; commands and heartbeats are ML-DSA-signed (the initial registration is not), but the HTTP(S) transport is not the LatticeShield handshake.
 - **No hardware key protection or validated RNG.** The signing key is a 32-byte seed in an unencrypted file (mode 0600), and randomness comes from the operating system.
 - **Not the published browser SDK.** `@latticeshield/js` 0.4.0 speaks the previous protocol (ML-KEM-768, ML-DSA-65). The SDK on `main` speaks protocol v2 through the same `latticeshield-crypto` implementation as the bridge, compiled to WebAssembly. That module is not distributed, in the npm package or elsewhere: you build it yourself.
-- **No signed audit log.** Events go to the process log and to metrics counters only.
-- **No SLH-DSA.** LatticeShield does not implement it, and it is [not part of CNSA 2.0](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF).
-- **Pre-1.0 cryptographic crates.** `ml-kem` 0.3.5, `libcrux-ml-dsa` 0.0.12, `p384` 0.14.0, `aes-gcm` 0.10.3, `hkdf` 0.12.4, `hmac` 0.12.1 and `sha2` 0.10.9. [`deny.toml`](deny.toml) documents two advisory exceptions, both for unmaintained crates: `rustls-pemfile` (loads TLS certificates) and `proc-macro-error2` (build time only).
+- **No signed audit log in the bridge.** Its events go to the process log and to metrics counters only. The [audit log](#audit-log) is a library and CLI tooling for now.
+- **Not SLH-DSA.** It is used for the [audit log](#audit-log) only and is [not part of CNSA 2.0](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF), and the crate that implements it, `slh-dsa` 0.2.0, "has never been independently audited", as its authors state.
+- **Pre-1.0 cryptographic crates.** `ml-kem` 0.3.5, `libcrux-ml-dsa` 0.0.12, `p384` 0.14.0, `aes-gcm` 0.10.3, `hkdf` 0.12.4, `hmac` 0.12.1, `sha2` 0.10.9 and, for the audit log only, `slh-dsa` 0.2.0. [`deny.toml`](deny.toml) documents two advisory exceptions, both for unmaintained crates: `rustls-pemfile` (loads TLS certificates) and `proc-macro-error2` (build time only).
 
 ### The late-2026 lattice results
 
@@ -722,7 +755,7 @@ On November 30, 2026, the Cryptography Incident Review Group (CIRG) published an
 |---|---|
 | Recommends the highest security level each application can support | ML-KEM-1024 and ML-DSA-87 by default |
 | Recommends agile systems, so a scheme can be replaced quickly | Two suites, negotiated in the handshake; the choice is covered by the signature |
-| Encourages hybrids that combine different mathematical foundations | Partial: key exchange adds P-384, which [is not quantum-resistant](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF); signatures rely on ML-DSA alone |
+| Encourages hybrids that combine different mathematical foundations | Partial: key exchange adds P-384, which [is not quantum-resistant](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF); signatures rely on ML-DSA alone, except in the audit log tooling, which adds SLH-DSA |
 
 ---
 
@@ -751,6 +784,7 @@ latticeshield/
 ├── latticeshield-bridge/             # Reverse proxy binary + all listeners + config
 ├── latticeshield-client/             # Server-side PQC client proxy (server-to-server)
 ├── latticeshield-cli/                # Unified key management CLI (`latticeshield` binary)
+├── latticeshield-audit/              # Tamper-evident audit log library: writer and verifier (not used by the bridge yet)
 ├── latticeshield-wasm/               # latticeshield-crypto compiled to WASM (for browsers)
 ├── latticeshield-js/                 # @latticeshield/js npm package (PQCSession, usePQCSession)
 └── latticeshield-integration-tests/  # Protocol reconnect classification tests (dev-only)

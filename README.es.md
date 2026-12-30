@@ -43,6 +43,7 @@ Agregá cifrado post-cuántico a cualquier servicio TCP **sin tocar una sola lí
 - [Referencia de CLI](#referencia-de-cli)
 - [SDK para browsers](#sdk-para-browsers-latticeshieldjs)
 - [VK-share](#vk-share)
+- [Log de auditoría](#log-de-auditoría)
 - [Diseño de seguridad](#diseño-de-seguridad)
 - [Estado frente a CNSA 2.0](#estado-frente-a-cnsa-20)
 - [Métricas Prometheus](#métricas-prometheus)
@@ -476,6 +477,7 @@ latticeshield keygen server <dir> [--force]   # server.sk (0600) + server.vk (06
 latticeshield keygen client <dir> [--force]   # client.sk (0600) + client.vk (0644)
 latticeshield keygen tls <dir> [--force]      # tls.crt + tls.key (autofirmado, solo dev)
 latticeshield keygen release <dir> [--force]  # release.sk (0600) + release.vk (0644), siempre ML-DSA-87; correlo offline
+latticeshield keygen audit <dir> [--force]    # audit-slh.sk + audit-mldsa.sk (0600), audit-slh.vk + audit-mldsa.vk (0644); SLH-DSA-SHA2-256s y ML-DSA-87
 
 # Firmar offline un archivo de release para un tag (pasos del mantenedor: RELEASING.md)
 latticeshield release sign --sk <release.sk> --tag <tag> <archivo> [--out <sig>] [--force]
@@ -485,7 +487,12 @@ latticeshield release sign --sk <release.sk> --tag <tag> <archivo> [--out <sig>]
 latticeshield release verify --vk <release.vk> --tag <tag> <archivo> [--sig <sig>]
 # → Tag del release + fingerprint SHA-384 de la clave; termina con código 0 solo si la firma es válida para ese tag
 
-# Inspeccionar una clave pública
+# Chequear un log de auditoría (el bridge todavía no escribe uno); las tres opciones --expect-* van juntas
+latticeshield audit verify --slh-vk <audit-slh.vk> --mldsa-vk <audit-mldsa.vk> <log> \
+  [--expect-log-id <hex> --expect-seq <n> --expect-head <hex>]
+# → Id del log, líneas, checkpoints, último checkpoint (línea y head), líneas sin firmar; termina con código 0 solo si el log es válido y está firmado
+
+# Inspeccionar una clave pública (server.vk, client.vk, admin.vk, release.vk, audit-mldsa.vk o audit-slh.vk)
 latticeshield vk-info ./keys/server.vk
 # → Archivo, Algoritmo, Tamaño (clave pública cruda), fingerprint SHA-384
 
@@ -595,6 +602,32 @@ latticeshield vk-share \
 curl https://bridge.ejemplo.com:8440/vk/a3f8...
 # → {"server_vk":"<hex>","algorithm":"ML-DSA-87","fingerprint":"<hex sha-384>"} (application/json)
 ```
+
+---
+
+## Log de auditoría
+
+> **Por ahora son solo herramientas: el bridge todavía no escribe un log de auditoría.** Lo que existe en `main` es una biblioteca, [`latticeshield-audit`](latticeshield-audit/OVERVIEW.md) (en inglés), que escribe y verifica logs, y los comandos del CLI que crean sus claves y chequean un log. El CLI del release v0.4.0 no los tiene.
+
+El log de auditoría es un archivo en el que las alteraciones se notan: los eventos se agregan al final, un objeto JSON por línea, y cada línea lleva un valor SHA-384 que depende de todas las líneas anteriores. Un *checkpoint* es una línea que firma todo lo anterior con dos claves, SLH-DSA-SHA2-256s y ML-DSA-87. Las dos firmas tienen que ser válidas.
+
+Creá los dos pares de claves y chequeá un log con los dos archivos `.vk`. Los archivos `.sk` firman el log: mantenelos en secreto.
+
+```sh
+latticeshield keygen audit ./audit-keys
+latticeshield audit verify --slh-vk ./audit-keys/audit-slh.vk --mldsa-vk ./audit-keys/audit-mldsa.vk audit.jsonl
+```
+
+Con un log válido, `audit verify` termina con código 0 e imprime el id del log, la línea y el head del último checkpoint, y cuántas líneas sin firmar lo siguen. Con un log dañado termina con código 1 y nombra la primera línea mala. Un log sin ningún checkpoint se informa como válido pero sin firmar, también con código 1.
+
+**Qué prueba un resultado válido**: ninguna línea anterior al último checkpoint se cambió, sacó, insertó ni reordenó desde que lo firmó quien tiene las dos claves de firma.
+
+**Qué no prueba**:
+
+- **Las líneas posteriores al último checkpoint están encadenadas pero no firmadas.** Quien pueda escribir el archivo puede reescribirlas.
+- **Un log reemplazado o cortado puede parecer válido.** Un log reemplazado por una copia más vieja o por otro hecho con las mismas claves, o cortado entre dos checkpoints, pasa el chequeo por sí solo. Se rechaza únicamente si le das el checkpoint que esperás, copiado de un `audit verify` anterior y guardado en otro lado, con `--expect-log-id` (id del log), `--expect-seq` (línea del último checkpoint) y `--expect-head` (head del último checkpoint). Eso cubre las líneas anteriores a ese checkpoint, no las posteriores.
+
+Quien tenga las claves de firma puede escribir líneas falsas de ahí en adelante, y también firmar un pasado distinto; solo el checkpoint esperado muestra esto último.
 
 ---
 
@@ -710,9 +743,9 @@ El [FAQ](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__
 - **No es la conexión al control plane.** Viene deshabilitada por defecto; los comandos y los heartbeats van firmados con ML-DSA (el registro inicial no), pero el transporte HTTP(S) no es el handshake de LatticeShield.
 - **No hay protección de claves por hardware ni RNG validado.** La clave de firma es una semilla de 32 bytes en un archivo sin cifrar (modo 0600), y la aleatoriedad viene del sistema operativo.
 - **No es el SDK para browsers publicado.** `@latticeshield/js` 0.4.0 habla el protocolo anterior (ML-KEM-768, ML-DSA-65). El SDK de `main` habla el protocolo v2 con la misma implementación que el bridge, `latticeshield-crypto`, compilada a WebAssembly. Ese módulo no se distribuye, ni en el paquete npm ni en otro lado: lo compilás vos.
-- **No hay log de auditoría firmado.** Los eventos van solo al log del proceso y a contadores de métricas.
-- **No hay SLH-DSA.** LatticeShield no lo implementa, y [no es parte de CNSA 2.0](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF).
-- **Crates criptográficos anteriores a 1.0.** `ml-kem` 0.3.5, `libcrux-ml-dsa` 0.0.12, `p384` 0.14.0, `aes-gcm` 0.10.3, `hkdf` 0.12.4, `hmac` 0.12.1 y `sha2` 0.10.9. [`deny.toml`](deny.toml) documenta dos excepciones de avisos de seguridad, ambas por crates sin mantenimiento: `rustls-pemfile` (carga los certificados TLS) y `proc-macro-error2` (solo en tiempo de compilación).
+- **No hay log de auditoría firmado en el bridge.** Sus eventos van solo al log del proceso y a contadores de métricas. El [log de auditoría](#log-de-auditoría) es por ahora una biblioteca y herramientas del CLI.
+- **No es SLH-DSA.** Se usa solo para el [log de auditoría](#log-de-auditoría) y [no es parte de CNSA 2.0](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF), y el crate que lo implementa, `slh-dsa` 0.2.0, nunca tuvo una auditoría independiente ("has never been independently audited"), según sus autores.
+- **Crates criptográficos anteriores a 1.0.** `ml-kem` 0.3.5, `libcrux-ml-dsa` 0.0.12, `p384` 0.14.0, `aes-gcm` 0.10.3, `hkdf` 0.12.4, `hmac` 0.12.1, `sha2` 0.10.9 y, solo para el log de auditoría, `slh-dsa` 0.2.0. [`deny.toml`](deny.toml) documenta dos excepciones de avisos de seguridad, ambas por crates sin mantenimiento: `rustls-pemfile` (carga los certificados TLS) y `proc-macro-error2` (solo en tiempo de compilación).
 
 ### Los resultados sobre retículos de fines de 2026
 
@@ -722,7 +755,7 @@ El 30 de noviembre de 2026, el Cryptography Incident Review Group (CIRG) public�
 |---|---|
 | Recomienda el nivel de seguridad más alto que soporte cada aplicación | ML-KEM-1024 y ML-DSA-87 por defecto |
 | Recomienda sistemas ágiles, para poder reemplazar un esquema rápido | Dos suites, negociadas en el handshake; la firma cubre la elección |
-| Alienta los híbridos que combinen fundamentos matemáticos distintos | Parcial: el intercambio de clave suma P-384, que [no es resistente a la computación cuántica](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF); las firmas dependen solo de ML-DSA |
+| Alienta los híbridos que combinen fundamentos matemáticos distintos | Parcial: el intercambio de clave suma P-384, que [no es resistente a la computación cuántica](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF); las firmas dependen solo de ML-DSA, salvo en las herramientas del log de auditoría, que suman SLH-DSA |
 
 ---
 
@@ -751,6 +784,7 @@ latticeshield/
 ├── latticeshield-bridge/             # Binario del proxy inverso + todos los listeners + config
 ├── latticeshield-client/             # Proxy cliente PQC server-side (server-to-server)
 ├── latticeshield-cli/                # CLI unificado de gestión de claves (binario `latticeshield`)
+├── latticeshield-audit/              # Biblioteca del log de auditoría: escritura y verificación (el bridge todavía no la usa)
 ├── latticeshield-wasm/               # latticeshield-crypto compilado a WASM (para browsers)
 ├── latticeshield-js/                 # Paquete npm @latticeshield/js (PQCSession, usePQCSession)
 └── latticeshield-integration-tests/  # Tests de clasificación de reconexión por protocolo (solo dev)

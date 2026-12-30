@@ -4,7 +4,7 @@
 
 This is the logbook of LatticeShield — like a ship's log written in ink, with numbered pages and a notary's stamp every few pages. Events are added at the end and never edited. If somebody later changes, removes, inserts or reorders a line that was stamped, anyone who holds the two public keys can see it, and see where.
 
-It is a library. The bridge and the CLI do not use it yet.
+It is a library. The CLI makes its keys (`keygen audit`) and checks logs with it (`audit verify`); the bridge does not write a log yet.
 
 ## What It Does For You
 
@@ -67,17 +67,17 @@ The ML-DSA-87 key is an `LSK2` file, handled by `latticeshield-crypto`.
 
 The writer, `AuditLog`, exists on Unix only: it relies on `flock`, on truncating an open file and on syncing directories. The verifier and the key files are portable.
 
-- `AuditLog::open` creates the log if nothing is at that path, readable by the owner only. Otherwise it syncs the existing file, reads and verifies all of it, and syncs its directory. It locks the file, so there is one writer at a time; the lock ends with the process, however it ends.
+- `AuditLog::open` creates the log if nothing is at that path, readable by the owner only. It writes the first line to a temporary file next to it, `.<log name>.new-<random>`, and then gives that file the name of the log with a hard link. So the log never appears empty, and of two processes that create the same log at once one gets it and the other gets `Locked`, or opens it if the first is done. A file system without hard links gives an error. Otherwise `open` syncs the existing file, reads and verifies all of it, and syncs its directory. It locks the file, so there is one writer at a time; the lock ends with the process, however it ends.
 - `open` refuses an **empty file** (a log truncated to nothing must not start again unnoticed) and a file that **group or others can write**. Whether others can read the log is the operator's choice.
 - A **symlink** to an existing log is followed, and the directory that counts is the one of the real file. A link that leads nowhere is refused. Whoever can change the link, or the directory, chooses which log is opened.
 - `append` returns once the line is on disk. A refused event (reserved kind, bad time, too long, nested too deeply to be read back) leaves the file as it was. After a failed write the log refuses everything until it is opened again.
 - `checkpoint` signs, verifies both signatures, and only then writes. The caller decides when: signing took about 0.15 s in a release build on an Apple Silicon machine and can take a second or more elsewhere, and nothing can be appended meanwhile.
 - `close` makes a checkpoint the last line, unless it already is. A process that ends without it leaves its last lines unsigned.
 - `recover` is the only call that removes anything. It repairs two cases, and refuses or leaves alone everything else:
-  - **Good lines followed by an incomplete one**, which is what a crash during a write leaves. The bytes of that tail are first written to a new file next to the log, readable by the owner only, and synced; then they are removed from the log; then a `recovered` line is added. The new file is named `<log name>.removed-<seq>`, where `<seq>` is the number of the line that was incomplete, with `-2`, `-3` and so on added if the name is taken: no file is overwritten. If the call fails or the machine stops after the removal, that file is the only trace of it.
-  - **An empty file.** It gets a genesis line, with a new log id, and a `recovered` line.
+  - **Good lines followed by an incomplete one**, which is what a crash during a write leaves. The bytes of that tail are first written to a new file next to the log, readable by the owner only, and synced; then they are removed from the log; then a `recovered` line is added. The new file is named `<log name>.removed-<seq>`, where `<seq>` is the number of the line that was incomplete, with `-2`, `-3` and so on added if the name is taken: no file is overwritten. If the new file cannot be written, what there is of it is removed and the log keeps its tail. If the call fails or the machine stops after the removal, that file is the only trace of it. A `recover` that is killed earlier can leave a partial `.removed-<seq>` file, or a complete one that no `recovered` line names because the next try wrote `-2`. Both are harmless: the file that counts is the one in `saved_as`, whose SHA-384 is `removed_sha384`.
+  - **An empty file.** It gets a genesis line, with a new log id, and a `recovered` line, both in one write. If the machine stops during that write, part of the first line can be left: `recover` then refuses the file as not a log, and it has to be deleted by hand. No event is lost with it.
 - A file with bytes but **no good line** is not recovered: nothing says it is a log. It is left as it was.
-- **A crash while a log is being created** leaves no file, an empty one (use `recover`), or, if the machine itself stops during the first write, part of a genesis line. That last file has to be removed by hand; no event had been accepted yet.
+- **A crash while a log is being created** leaves no log, or one with its first line. It can also leave the temporary file `.<log name>.new-<random>`: nothing reads it and no event was accepted, so it can be deleted.
 
 ## Verifying
 
@@ -113,4 +113,4 @@ The **expected checkpoint** is a log id, a sequence number and a head that were 
 The remedy for cuts, replacements and a re-signed past is a witness: keep the log id, sequence number and head of the checkpoints outside the host, and give the latest one to `verify` as the expected checkpoint. It protects the lines up to that checkpoint, not the ones after it. Nothing sends checkpoints out of the host yet.
 
 ---
-*Last updated: 2026-12-28 — pqc-hardening-v2 (T10a)*
+*Last updated: 2026-12-28 — pqc-hardening-v2 (T10b1)*

@@ -13,6 +13,7 @@ name = "latticeshield"
 path = "src/main.rs"
 
 [dependencies]
+latticeshield-audit  = { path = "../latticeshield-audit" }
 latticeshield-bridge = { path = "../latticeshield-bridge", features = ["tls-keygen"] }
 latticeshield-client = { path = "../latticeshield-client" }
 latticeshield-crypto = { path = "../latticeshield-crypto" }
