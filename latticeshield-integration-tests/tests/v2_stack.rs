@@ -376,8 +376,24 @@ async fn v2_stack_big_echo_concurrent_x25519_mlkem768() {
         .expect("test time limit");
 }
 
+/// Size a user can write through the echo stack before it reads anything.
+///
+/// The backend echoes while it receives, so everything the user has not read
+/// yet sits in the socket buffers along the path. Once they are full the relays
+/// stop reading (backpressure) and the user's write waits until the user reads:
+/// writing more than the path holds stalls by design, and how much it holds
+/// depends on the kernel and on the load (5 MB sometimes did not fit).
+/// 256 KiB always fits: the path has six socket hops (user, client, bridge,
+/// backend and back), and with the default buffers each one takes at least
+/// 64 KiB, 384 KiB in total, without counting send buffers, buffer growth or
+/// the relays' own buffers. It is still several records of the maximum size.
+/// Larger echoes must read while they write: see `echo_concurrent`.
+const WRITE_FIRST: usize = 256 * 1024;
+
+/// A user that writes its whole message before it reads any of the echo is not
+/// blocked by the relays and gets every byte back.
 #[tokio::test]
-async fn v2_stack_big_echo_write_all_then_read() {
+async fn v2_stack_echo_write_all_then_read() {
     tokio::time::timeout(TEST_LIMIT, async {
         let key_dir = TempKeyDir::new().unwrap();
         let (backend, _conns, backend_task) = counting_echo_backend().await;
@@ -385,7 +401,8 @@ async fn v2_stack_big_echo_write_all_then_read() {
             spawn_stack_with_options(backend, &StackOptions::default(), key_dir.path())
                 .await
                 .unwrap();
-        let data = big_payload();
+        let mut data = big_payload();
+        data.truncate(WRITE_FIRST);
         let mut conn = TcpStream::connect(stack.client_addr).await.unwrap();
         conn.write_all(&data).await.expect("write everything first");
         let mut received = vec![0u8; data.len()];
