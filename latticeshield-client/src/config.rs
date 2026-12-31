@@ -100,7 +100,9 @@ pub struct ClientSection {
     pub client_sk_path: Option<PathBuf>,
     /// Seconds without a byte of data in either direction (key rotations do not count)
     /// after which a session with one finished direction is ended (END record; 0
-    /// disables, at most 86400).
+    /// disables, at most 86400). The client waits 5 seconds more before it does so
+    /// itself, so that a bridge with the same limit ends the session and reports it as
+    /// idle; a bridge with a limit higher than that counts a truncation.
     #[serde(default = "default_half_close_idle_timeout_secs")]
     pub half_close_idle_timeout_secs: u64,
     /// Protocol v2 suites offered to the bridge, in preference order.

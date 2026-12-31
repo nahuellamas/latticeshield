@@ -64,9 +64,25 @@ All notable changes to LatticeShield will be documented in this file.
 - `latticeshield-crypto` gained an authenticated END record (frame type `0x03`,
   `EncryptedChannel::seal_end` / `send_end`, `FrameResult::End`): the last record
   of one direction, so a reader can tell a peer that finished from a stream that
-  was cut. The other direction keeps working. The bridge, the client, the CLI
-  and the browser module do not send it yet, and treat a received one as a
-  protocol error that ends the session.
+  was cut. The other direction keeps working. The CLI, the browser module and
+  the bridge's WebSocket and admin listeners do not send it, and treat a
+  received one as a protocol error that ends the session.
+- The bridge's TCP listener and the client carry a TCP half-close through the
+  tunnel with the END record: a program that finishes sending still receives the
+  whole reply, and the other side sees the end of its data. Bridge and client
+  must be upgraded together. The WebSocket listener keeps the earlier behaviour:
+  the first side that closes ends the session.
+- New counter `latticeshield_truncated_sessions_total` on the metrics page of the
+  bridge: sessions of the TCP listener whose tunnel ended before both directions
+  had finished. The bridge also logs them (`sesion truncada`, with the listener),
+  and the client logs `tunnel truncated`.
+- `half_close_idle_timeout_secs` in `[server]` of the bridge and `[client]` of the
+  client (default `600`, `0` disables, at most `86400`): a session with one
+  finished direction and no data in either direction for that long is ended with
+  a reset. Key rotations do not count as data. The client waits 5 seconds more
+  than its value, so with equal values the bridge ends the session and logs it as
+  idle; if the bridge's value is higher than the client's plus 5 seconds, the
+  bridge counts it as truncated.
 - `[websocket].require_client_auth` sets client authentication for the
   WebSocket listener only; the TCP and admin listeners are not affected.
   Unset, it follows `[auth].require_client_auth`. `false` accepts clients
@@ -166,6 +182,13 @@ All notable changes to LatticeShield will be documented in this file.
   channel's `max_frame_size` without consuming a sequence number, so the
   channel stays usable. `write_frame` used to send it, and a peer with the same
   limit refused it.
+- A tunnel that ends without the END record is a truncation. After the data that
+  was verified, the bridge's TCP listener resets the backend connection and the
+  client resets the user's, where they used to close it as if the stream were
+  complete. An empty record no longer ends a session of the TCP listener.
+- The client gives the user's connection a clean end only after the bridge's END
+  record. A rejected client key, a failed handshake, no common suite and an
+  unreachable bridge now reset it; they used to close it cleanly, without data.
 - The bridge log lines for established sessions, failed handshakes and
   handshake timeouts carry a `listener` field (`tcp` or `ws`).
 - With `[auth].require_client_auth = false` and

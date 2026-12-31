@@ -47,6 +47,18 @@ impl Session {
     }
 
     async fn start_with(max_retries: u32, half_close_idle_timeout_secs: u64) -> Self {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let user = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (accepted, _) = l.accept().await.unwrap();
+        Self::start_on((user, accepted), max_retries, half_close_idle_timeout_secs).await
+    }
+
+    /// `user`: the two ends of the user connection, the user's first.
+    async fn start_on(
+        (user, accepted): (TcpStream, TcpStream),
+        max_retries: u32,
+        half_close_idle_timeout_secs: u64,
+    ) -> Self {
         let logs = Logs::default();
         let writer = logs.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -63,7 +75,7 @@ impl Session {
         retries(&mut config, max_retries);
         config.half_close_idle_timeout_secs = half_close_idle_timeout_secs;
         let hs = identity::load_handshake_config(&suites, &vk_path, None).unwrap();
-        let (user, task) = start_client(config, hs).await;
+        let task = start_client_on(accepted, config, hs);
         let (est, bridge) = accept(&listener, &server).await;
         Self {
             user,
@@ -427,13 +439,190 @@ async fn a_bridge_that_leaves_after_its_end_does_not_lose_the_reply() {
     }
     s.user.shutdown().await.unwrap();
     s.assert_not_truncated().await;
-    let lines = s.lines("bytes of the user were discarded");
-    assert_eq!(lines.len(), 1, "{:?}", s.lines(""));
-    assert!(lines[0].contains("WARN"));
-    let after = lines[0].split("discarded=").nth(1).expect("discarded=");
-    let count = after.split_whitespace().next().unwrap();
-    assert!(count.parse::<usize>().unwrap() >= 20_000, "{}", lines[0]);
+    assert!(s.discarded().unwrap() >= 20_000);
     assert_not_reconnected(&s, "after the bridge's END").await;
+}
+
+impl Session {
+    /// The count of the warning about discarded user bytes, if it was logged.
+    fn discarded(&self) -> Option<usize> {
+        let lines = self.lines("bytes of the user were discarded");
+        assert!(lines.len() <= 1, "{lines:?}");
+        let line = lines.first()?;
+        assert!(line.contains("WARN"));
+        let after = line.split("discarded=").nth(1).expect("discarded=");
+        Some(after.split_whitespace().next().unwrap().parse().unwrap())
+    }
+}
+
+/// What the bridge can open plus what the warning counts is all that the user sent: the
+/// bytes that waited in the client for the bridge are in the count.
+#[tokio::test]
+async fn the_discarded_count_includes_what_was_queued_for_the_bridge() {
+    let mut s = Session::start(0).await;
+    s.send_end().await;
+    let mut user = take(&mut s.user).await;
+    let sent = 4_000_000;
+    let writer = tokio::spawn(async move {
+        user.write_all(&vec![7; sent]).await.unwrap();
+        user.shutdown().await.unwrap();
+        user
+    });
+    // The bridge reads nothing, so the client ends up with a record it cannot write.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    s.bridge.shutdown().await.unwrap();
+    within(writer).await.unwrap();
+    s.finish().await;
+    let (opened, end) = s.recv().await;
+    assert!(end.is_err());
+    assert_eq!(opened.len() + s.discarded().unwrap(), sent);
+}
+
+/// Nothing was discarded: no warning.
+#[tokio::test]
+async fn a_bridge_that_leaves_with_nothing_unsent_logs_no_discarded_bytes() {
+    let mut s = Session::start(0).await;
+    s.user.write_all(b"all of it").await.unwrap();
+    let got = within(s.est.channel.read_frame(&mut s.bridge)).await;
+    assert!(matches!(got, Ok(FrameResult::Data(d)) if d == b"all of it"));
+    s.send_end().await;
+    s.bridge.shutdown().await.unwrap();
+    assert_eq!(outcome(&mut s.user).await, (vec![], None));
+    s.user.shutdown().await.unwrap();
+    s.assert_not_truncated().await;
+    assert_eq!(s.lines("bridge left after its END").len(), 1);
+    assert_eq!(s.discarded(), None);
+}
+
+/// A connection whose kernel buffers have a fixed size, so that they always take the same.
+async fn fixed_buffers() -> (TcpStream, TcpStream) {
+    let socket = || {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_send_buffer_size(4096).unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        socket
+    };
+    let l = socket();
+    l.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let l = l.listen(1).unwrap();
+    let user = socket().connect(l.local_addr().unwrap()).await.unwrap();
+    (user, l.accept().await.unwrap().0)
+}
+
+/// Bytes that `fixed_buffers` takes when nobody reads.
+async fn fixed_capacity() -> usize {
+    let (_reader, writer) = fixed_buffers().await;
+    let mut taken = 0;
+    while let Ok(ready) = tokio::time::timeout(Duration::from_millis(300), writer.writable()).await
+    {
+        ready.unwrap();
+        taken += writer.try_write(&[0; CHUNK]).unwrap_or(0);
+    }
+    taken
+}
+
+/// A session without the idle limit whose user has a reply of which the kernel takes all
+/// but the end: that waits in the client, which has seen everything the bridge sends.
+/// `complete`: the user had finished and the reply ends with an END; otherwise the tunnel is
+/// cut.
+async fn session_with_unread_tail(complete: bool) -> (Session, Vec<u8>) {
+    let reply = random(fixed_capacity().await + 3 * CHUNK);
+    let mut s = Session::start_on(fixed_buffers().await, 0, 0).await;
+    if complete {
+        s.user.shutdown().await.unwrap();
+        assert!(matches!(s.recv().await.1, Ok(FrameResult::End)));
+    }
+    s.send(&reply).await;
+    let seen = if complete {
+        s.send_end().await;
+        "the bridge finished its direction (END)"
+    } else {
+        drop(take(&mut s.bridge).await);
+        "read frame from bridge failed"
+    };
+    within(async {
+        while s.lines(seen).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(!s.task.is_finished());
+    (s, reply)
+}
+
+/// Without the idle limit: a user that stops reading when both directions have finished, or
+/// when the tunnel was cut, holds the session for the drain bound (5 s without progress)
+/// and no longer.
+#[tokio::test]
+async fn a_user_that_stops_reading_does_not_hold_the_session() {
+    for complete in [true, false] {
+        let (mut s, reply) = session_with_unread_tail(complete).await;
+        let started = Instant::now();
+        s.finish().await;
+        let took = started.elapsed();
+        assert!(
+            took > Duration::from_secs(4) && took < Duration::from_secs(14),
+            "{complete}: {took:?}"
+        );
+        assert_eq!(s.lines(TRUNCATED).len(), usize::from(!complete));
+        assert!(s.lines(CLEAN).is_empty());
+        let (got, end) = outcome(&mut s.user).await;
+        assert!(reply.starts_with(&got) && got.len() < reply.len());
+        assert_eq!(end, Some(ErrorKind::ConnectionReset), "never a clean end");
+    }
+}
+
+/// A user that reads a complete reply slowly (20 KB/s) gets all of it and a clean end.
+/// Progress is what the kernel accepts, and it makes room in steps (some 60 KB on macOS), so
+/// a much slower user would run into the bound.
+#[tokio::test]
+async fn a_user_that_reads_slowly_gets_a_complete_reply_without_the_idle_limit() {
+    let (mut s, reply) = session_with_unread_tail(true).await;
+    let mut read = 0;
+    while !s.task.is_finished() {
+        let n = 2048.min(reply.len() - read);
+        assert!(s.at_user(n).await == reply[read..read + n]);
+        read += n;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(s.at_user(reply.len() - read).await == reply[read..]);
+    assert_eq!(outcome(&mut s.user).await, (vec![], None));
+    s.assert_clean().await;
+}
+
+/// The bridge's idle limit is told from a cut by our own clock, which is behind by the time
+/// the last byte travelled. (With the real bridge: `latticeshield-integration-tests`.)
+#[tokio::test]
+async fn a_tunnel_that_closes_at_our_idle_limit_was_ended_by_the_bridge() {
+    const ENDED_BY_BRIDGE: &str = "the bridge ended the idle half-closed session";
+    for (limit, silence, inside, idle) in [
+        (2, 2100, false, true),
+        (2, 1900, false, true),
+        (2, 1000, false, false),
+        (2, 2100, true, false),
+        (0, 2100, false, false),
+    ] {
+        let tag = format!("limit {limit}, silence {silence}, inside a record: {inside}");
+        let mut s = Session::start_with(3, limit).await;
+        s.user.shutdown().await.unwrap();
+        assert!(matches!(s.recv().await.1, Ok(FrameResult::End)));
+        s.send(b"part").await;
+        assert_eq!(s.at_user(4).await, b"part");
+        tokio::time::sleep(Duration::from_millis(silence)).await;
+        if inside {
+            s.bridge.write_all(&[0x01, 0]).await.unwrap();
+        }
+        drop(take(&mut s.bridge).await);
+        let end = outcome(&mut s.user).await;
+        assert_eq!(end, (vec![], Some(ErrorKind::ConnectionReset)), "{tag}");
+        s.finish().await;
+        let lines = s.lines(ENDED_BY_BRIDGE);
+        assert_eq!(lines.len(), usize::from(idle), "{tag}: {:?}", s.lines(""));
+        assert!(lines.iter().all(|l| l.contains("INFO")));
+        assert_eq!(s.lines("WARN").is_empty(), idle, "{tag}");
+        assert_eq!(s.lines(TRUNCATED).len(), usize::from(!idle), "{tag}");
+        assert_not_reconnected(&s, &tag).await;
+    }
 }
 
 /// Rule 9: the retry rules are those of before. Without an END, a user that has not
@@ -667,8 +856,12 @@ impl Session {
     }
 }
 
+/// The client's own end of an idle session comes this long after its limit, so that a
+/// bridge with the same limit is the one that ends it.
+const MARGIN: Duration = Duration::from_secs(5);
+
 /// The idle limit with one finished direction: whichever side finished, the session ends
-/// after the limit, with a reset for a user that has no END.
+/// after the limit and the margin, with a reset for a user that has no END.
 #[tokio::test]
 async fn a_half_closed_session_without_bytes_ends_at_the_idle_limit() {
     let mut s = Session::start_with(3, 1).await;
@@ -680,7 +873,7 @@ async fn a_half_closed_session_without_bytes_ends_at_the_idle_limit() {
     assert_eq!(outcome(&mut s.user).await, end);
     let took = finished.elapsed();
     assert!(
-        took >= Duration::from_secs(1) && took < Duration::from_secs(8),
+        took >= Duration::from_secs(1) + MARGIN && took < Duration::from_secs(12),
         "{took:?}"
     );
     s.assert_idle_end().await;
@@ -703,8 +896,8 @@ async fn bytes_in_either_direction_keep_a_half_closed_session_open() {
         } else {
             s.send_end().await;
         }
-        for _ in 0..6 {
-            tokio::time::sleep(Duration::from_millis(400)).await;
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(2500)).await;
             if user_finished {
                 s.send(b"x").await;
             } else {
@@ -730,14 +923,14 @@ async fn rotations_do_not_keep_a_half_closed_session_open() {
     let finished = Instant::now();
     s.user.shutdown().await.unwrap();
     assert!(matches!(s.recv().await.1, Ok(FrameResult::End)));
-    while !s.task.is_finished() && finished.elapsed() < LIMIT / 3 {
+    while !s.task.is_finished() && finished.elapsed() < LIMIT / 2 {
         let rotation = s.est.channel.send_key_rotate(&mut s.bridge, &[7; 32]);
         let _ = within(rotation).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     let took = finished.elapsed();
     assert!(
-        took >= Duration::from_secs(2) && took < Duration::from_secs(8),
+        took >= Duration::from_secs(2) + MARGIN && took < Duration::from_secs(13),
         "{took:?}"
     );
     let end = (vec![], Some(ErrorKind::ConnectionReset));
@@ -750,8 +943,8 @@ async fn rotations_do_not_keep_a_half_closed_session_open() {
 #[tokio::test]
 async fn the_idle_limit_starts_when_a_direction_finishes() {
     for user_finishes in [true, false] {
-        let mut s = Session::start_with(0, 2).await;
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let mut s = Session::start_with(0, 1).await;
+        tokio::time::sleep(MARGIN + Duration::from_millis(1500)).await;
         if user_finishes {
             s.user.shutdown().await.unwrap();
         } else {
@@ -776,7 +969,7 @@ async fn the_idle_limit_needs_a_finished_direction_and_a_value() {
         if half_closed {
             s.user.shutdown().await.unwrap();
         }
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        tokio::time::sleep(MARGIN + Duration::from_millis(1500)).await;
         s.send(b"reply").await;
         s.send_end().await;
         assert_eq!(outcome(&mut s.user).await, (b"reply".to_vec(), None));

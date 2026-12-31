@@ -358,7 +358,7 @@ fn a_slow_backend_reads_every_verified_byte_before_the_reset() {
 /// byte and a clean end, although the session is over long before it reads them.
 #[tokio::test]
 async fn a_slow_backend_reads_a_complete_upload_and_a_clean_end() {
-    let mut s = Session::start(true, None).await;
+    let mut s = Session::start_with(true, |c| c.half_close_idle_timeout_secs = 0).await;
     within(s.backend.shutdown()).await.unwrap();
     s.recv_to_end().await;
     let upload = random_bytes(1_000_000);
@@ -370,6 +370,60 @@ async fn a_slow_backend_reads_a_complete_upload_and_a_clean_end() {
     let (got, end) = within(reader).await.unwrap();
     assert!(got == upload, "{} bytes", got.len());
     assert_eq!(end, None);
+}
+
+/// Without the idle limit: a backend that stops reading when both directions have finished
+/// holds the session for the drain bound (10 s without progress) and no longer.
+#[tokio::test]
+async fn a_backend_that_stops_reading_a_complete_upload_does_not_hold_the_session() {
+    // Bytes the kernel takes on a connection whose reader does not read.
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let writer = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+    let _reader = l.accept().await.unwrap();
+    let mut taken = 0;
+    while let Ok(ready) = tokio::time::timeout(Duration::from_millis(300), writer.writable()).await
+    {
+        ready.unwrap();
+        taken += writer.try_write(&[0; BULK_CHUNK]).unwrap_or(0);
+    }
+
+    // What the kernel takes differs a little each time. The upload has to be so large that
+    // its last record waits in the bridge, and no larger: then the END is what comes next.
+    let mut records = (taken / MAX_FRAME).saturating_sub(3).max(1);
+    for _ in 0..30 {
+        let mut s = Session::start_with(true, |c| c.half_close_idle_timeout_secs = 0).await;
+        within(s.backend.shutdown()).await.unwrap();
+        s.recv_to_end().await;
+        let mut wire = Vec::new();
+        for _ in 0..records {
+            let record = vec![7; MAX_FRAME];
+            s.est.channel.seal_frame(&record, &mut wire).unwrap();
+        }
+        s.est.channel.seal_end(&mut wire).unwrap();
+        within(s.client.write_all(&wire)).await.unwrap();
+        let started = tokio::time::Instant::now();
+        let Ok(ended) = tokio::time::timeout(Duration::from_secs(18), &mut s.task).await else {
+            // More than the last record waits, and the bridge cannot see the END.
+            records -= 1;
+            continue;
+        };
+        ended.unwrap().unwrap();
+        assert_eq!(s.metrics.truncated_sessions_total.load(Relaxed), 0);
+        let stalled = s.lines("el backend no acepta datos");
+        if stalled.is_empty() {
+            // The kernel took everything, maybe after a while.
+            assert_eq!(s.lines(CLEAN).len(), 1);
+            records += 1;
+            continue;
+        }
+        assert!(stalled[0].contains("WARN") && stalled[0].contains("listener=tcp"));
+        assert!(started.elapsed() > Duration::from_secs(9));
+        assert!(s.lines(CLEAN).is_empty());
+        let end = outcome(&mut s.backend).await.1;
+        assert_eq!(end, Some(ErrorKind::ConnectionReset), "never a clean end");
+        return;
+    }
+    panic!("a backend that takes nothing holds the session");
 }
 
 /// Reads 4 KB every 5 ms until the stream ends.

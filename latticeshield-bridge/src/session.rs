@@ -65,7 +65,7 @@ use std::time::Instant;
 
 use anyhow::Context;
 use latticeshield_crypto::channel::{
-    complete_frame_len, EncryptedChannel, FrameError, FrameResult,
+    complete_frame_len, EncryptedChannel, FrameError, FrameResult, END_FRAME_LEN,
 };
 use latticeshield_crypto::handshake_v2::ServerConfig;
 use latticeshield_crypto::sig::{SigningKey, VerifyingKey};
@@ -190,6 +190,9 @@ pub(crate) fn build_server_config(
     })
 }
 
+/// First byte of an END record.
+const END_FRAME_TYPE: u8 = 0x03;
+
 /// Lee bytes del cliente hasta tener un registro completo en memoria.
 ///
 /// `fill` es cancel-safe (un solo `read`), asi que puede ser una rama de `select!`;
@@ -207,6 +210,12 @@ impl RecordReader {
             buf: Vec::new(),
             max_frame_size,
         }
+    }
+
+    /// Only what looks like an END is waiting: the client has nothing more to send. It is
+    /// not authenticated yet, so it may only start a time limit.
+    fn only_end_waits(&self) -> bool {
+        self.buf.len() == END_FRAME_LEN && self.buf[0] == END_FRAME_TYPE
     }
 
     /// Hay un registro completo (o un encabezado invalido) esperando en el buffer.
@@ -470,9 +479,14 @@ where
         if let Some(ending) = ending(&st) {
             break 'relay ending;
         }
+        // With both directions finished, or one side gone, nothing new can come: what is
+        // queued has a short limit without progress, whatever the idle limit is.
         let closing = client_done
             || if half_close {
-                st.client_error.is_some() || st.backend_lost
+                let client_finished = st.end_received || records.only_end_waits();
+                st.client_error.is_some()
+                    || st.backend_lost
+                    || (channel.send_finished() && client_finished)
             } else {
                 st.backend_done
             };
@@ -614,6 +628,13 @@ where
             {
                 debug!(%peer, "cierre: no se pudo entregar lo pendiente a tiempo");
                 st.expired = true;
+                let secs = DRAIN_TIMEOUT.as_secs();
+                if half_close && !client_done && to_backend.pending() {
+                    warn!(%peer, %listener, "el backend no acepta datos hace {secs}s, se corta");
+                    st.backend_lost = true;
+                } else if half_close && !client_done && st.client_error.is_none() {
+                    st.client_error = Some(format!("el cliente no acepta datos hace {secs}s"));
+                }
             }
 
             // ── Half-closed session in which no data moves ──────────────────
@@ -641,9 +662,15 @@ where
         Ending::Failed(e) => result = Err(e),
     }
     if aborted {
-        // The tunnel is over: only the backend's connection waits for its last bytes.
+        // The tunnel is over: only the backend's connection waits for its last bytes, unless
+        // the backend already had its time to take them.
         drop((client_r, client_w));
-        if let Err(e) = abort::reset(&backend).await {
+        let reset = if st.expired && to_backend.pending() {
+            abort::arm(&backend)
+        } else {
+            abort::reset(&backend).await
+        };
+        if let Err(e) = reset {
             debug!(%peer, "no se pudo abortar la conexion al backend: {e}");
         }
     }

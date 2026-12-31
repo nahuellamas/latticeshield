@@ -177,17 +177,26 @@ async fn start_client(
     let user_connect = tokio::spawn(async move { TcpStream::connect(user_addr).await.unwrap() });
     let (user_server_side, _) = user_listener.accept().await.unwrap();
     let user = user_connect.await.unwrap();
+    let task = start_client_on(user_server_side, config, handshake);
+    (user, task)
+}
+
+/// The same for a user connection that is already accepted.
+fn start_client_on(
+    user_server_side: TcpStream,
+    config: ValidClientConfig,
+    handshake: ClientConfig,
+) -> JoinHandle<anyhow::Result<()>> {
     let peer: SocketAddr = "127.0.0.1:11111".parse().unwrap();
     let pool = make_pool(config.bridge_addr);
-    let task = tokio::spawn(client_session::handle(
+    tokio::spawn(client_session::handle(
         user_server_side,
         peer,
         config,
         Arc::new(handshake),
         pool,
         None,
-    ));
-    (user, task)
+    ))
 }
 
 /// The user connection ended without the bridge's END, before or after a tunnel was open:

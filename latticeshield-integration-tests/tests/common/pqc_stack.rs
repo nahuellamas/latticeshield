@@ -209,6 +209,9 @@ pub struct StackOptions {
     pub key_rotation_interval: Option<std::time::Duration>,
     /// `Some(addr)`: the client connects there instead of to the bridge (a test proxy).
     pub client_connects_to: Option<SocketAddr>,
+    /// `Some(secs)`: that side's `half_close_idle_timeout_secs`, instead of the default.
+    pub bridge_idle_secs: Option<u64>,
+    pub client_idle_secs: Option<u64>,
 }
 
 impl Default for StackOptions {
@@ -223,6 +226,8 @@ impl Default for StackOptions {
             reconnect: ReconnectConfig::default(),
             key_rotation_interval: None,
             client_connects_to: None,
+            bridge_idle_secs: None,
+            client_idle_secs: None,
         }
     }
 }
@@ -304,6 +309,12 @@ async fn spawn(
     if let Some(interval) = opts.key_rotation_interval {
         bridge_config.key_rotation_enabled = true;
         bridge_config.key_rotation_interval = interval;
+    }
+    if let Some(secs) = opts.bridge_idle_secs {
+        bridge_config.half_close_idle_timeout_secs = secs;
+    }
+    if let Some(secs) = opts.client_idle_secs {
+        client_config.half_close_idle_timeout_secs = secs;
     }
 
     // ── 4. Bridge accept loop ────────────────────────────────────────────────

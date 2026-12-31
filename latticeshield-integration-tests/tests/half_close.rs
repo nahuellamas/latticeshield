@@ -333,6 +333,66 @@ async fn the_bridge_rotates_after_the_client_finished() {
     t.assert_clean().await;
 }
 
+// ── Idle half-closed sessions ──────────────────────────────────────────────────
+
+const BRIDGE_IDLE: &str = "sesion medio cerrada sin actividad";
+const CLIENT_IDLE: &str = "half-closed session idle";
+const ENDED_BY_BRIDGE: &str = "the bridge ended the idle half-closed session";
+
+/// A user that finished and a backend that keeps its connection open, after `reply` and
+/// then silence. Returns once the user's connection was reset.
+async fn idle_session(bridge_secs: u64, client_secs: u64, reply: &[u8]) -> Tunnel {
+    let opts = StackOptions {
+        bridge_idle_secs: Some(bridge_secs),
+        client_idle_secs: Some(client_secs),
+        ..StackOptions::default()
+    };
+    let mut t = Tunnel::open(opts, None).await;
+    t.user.write_all(b"request").await.unwrap();
+    t.user.shutdown().await.unwrap();
+    let request = outcome(&mut t.backend).await;
+    assert_eq!(request, (b"request".to_vec(), None));
+    within(t.backend.write_all(reply)).await.unwrap();
+    let end = outcome(&mut t.user).await;
+    assert_eq!(end, (reply.to_vec(), Some(ErrorKind::ConnectionReset)));
+    t
+}
+
+/// With the same limit on both sides, or a higher one on the client, the bridge ends the
+/// session and says so: an idle end, never a truncation, on either side.
+#[tokio::test]
+async fn an_idle_session_is_ended_by_the_bridge_and_is_no_truncation() {
+    for (bridge, client) in [(2, 2), (3, 2), (2, 3)] {
+        for reply in [&b""[..], b"half a reply"] {
+            let started = std::time::Instant::now();
+            let t = idle_session(bridge, client, reply).await;
+            let took = started.elapsed().as_secs_f32();
+            assert!(took >= bridge as f32 && took < 15.0, "{took}");
+            t.logged(&["WARN", BRIDGE_IDLE, "listener=tcp"]).await;
+            // A client whose own limit has not passed cannot tell: it reports a cut.
+            if client <= bridge {
+                t.logged(&["INFO", ENDED_BY_BRIDGE]).await;
+                t.assert_not_logged(&[CLIENT_TRUNCATED, "read frame from bridge failed"]);
+            } else {
+                t.logged(&["WARN", CLIENT_TRUNCATED]).await;
+            }
+            t.assert_not_logged(&[BRIDGE_TRUNCATED, CLIENT_IDLE, "reconnecting"]);
+            assert_eq!(t.counters(), (0, 0), "{bridge} / {client}");
+        }
+    }
+}
+
+/// The documented exception: a bridge limit higher than the client's plus its margin. The
+/// client ends the session, and the bridge can only see a tunnel that was cut.
+#[tokio::test]
+async fn an_idle_session_ended_by_the_client_is_a_truncation_for_the_bridge() {
+    let t = idle_session(600, 1, b"").await;
+    t.logged(&["WARN", CLIENT_IDLE]).await;
+    t.logged(&["WARN", BRIDGE_TRUNCATED, "listener=tcp"]).await;
+    t.assert_not_logged(&[BRIDGE_IDLE, ENDED_BY_BRIDGE, CLIENT_TRUNCATED]);
+    assert_eq!(t.counters(), (0, 1));
+}
+
 // ── Cut tunnels ────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq)]

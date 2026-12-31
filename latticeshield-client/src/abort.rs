@@ -30,19 +30,26 @@ pub(crate) fn disarm(stream: &TcpStream) -> io::Result<()> {
 }
 
 /// Waits until the receiver's kernel has everything written to `stream`, at most
-/// [`DRAIN_LIMIT`], and arms the reset, which the caller triggers by dropping `stream`.
+/// [`DRAIN_LIMIT`] and not at all once the connection is gone, and arms the reset, which
+/// the caller triggers by dropping `stream`.
 ///
 /// A reset discards the bytes still in the send queue, and macOS can lose a reset sent
 /// while there are any: the receiver would then wait for ever.
 pub(crate) async fn reset(stream: &TcpStream) -> io::Result<()> {
     let limit = Instant::now() + DRAIN_LIMIT;
-    // An error means that the connection is already gone.
-    while matches!(unsent(stream), Ok(n) if n > 0) && Instant::now() < limit {
+    while matches!(unsent(stream), Ok(n) if n > 0) && !gone(stream) && Instant::now() < limit {
         sleep(POLL).await;
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     sleep(Duration::from_millis(100)).await;
     arm(stream)
+}
+
+/// Whether the connection failed or was reset, so nobody will take what is queued. The
+/// queue does not tell: it can keep its bytes. An error that a read or a write already
+/// reported is no longer pending, but the socket has no peer any more.
+fn gone(stream: &TcpStream) -> bool {
+    !matches!(stream.take_error(), Ok(None)) || stream.peer_addr().is_err()
 }
 
 /// Bytes written to `stream` that the receiver's kernel has not acknowledged.
@@ -93,4 +100,62 @@ fn unsent(stream: &TcpStream) -> io::Result<libc::c_int> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn unsent(_: &TcpStream) -> io::Result<i32> {
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    /// A connection with unread data queued towards a peer that then resets it. `seen`: the
+    /// error was already reported by a read.
+    async fn reset_by_peer(seen: bool) -> TcpStream {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut ours = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (peer, _) = l.accept().await.unwrap();
+        // Until nothing more fits for a while.
+        while tokio::time::timeout(Duration::from_millis(100), ours.writable())
+            .await
+            .is_ok()
+        {
+            let _ = ours.try_write(&[7; 65536]);
+        }
+        assert!(unsent(&ours).unwrap() > 0);
+        arm(&peer).unwrap();
+        drop(peer);
+        sleep(Duration::from_millis(50)).await;
+        if seen {
+            assert!(ours.read(&mut [0; 1]).await.is_err());
+        }
+        ours
+    }
+
+    #[tokio::test]
+    async fn reset_does_not_wait_for_a_peer_that_is_gone() {
+        for seen in [false, true] {
+            let ours = reset_by_peer(seen).await;
+            let started = Instant::now();
+            // The option may be refused on a dead socket; only the wait matters.
+            let _ = reset(&ours).await;
+            let took = started.elapsed();
+            assert!(took < Duration::from_millis(500), "{seen}: {took:?}");
+        }
+    }
+
+    /// What this kernel reports for such a connection, whatever its queue says.
+    #[tokio::test]
+    async fn a_connection_the_peer_reset_is_gone() {
+        for seen in [false, true] {
+            assert!(gone(&reset_by_peer(seen).await), "{seen}");
+        }
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ours = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (peer, _) = l.accept().await.unwrap();
+        assert!(!gone(&ours));
+        // A peer that only closed may still have data on its way to it.
+        drop(peer);
+        sleep(Duration::from_millis(50)).await;
+        assert!(!gone(&ours));
+    }
 }

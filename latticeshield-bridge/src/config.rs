@@ -48,7 +48,10 @@ pub struct ServerConfig {
     pub handshake_timeout_secs: u64,
     /// Seconds without a byte of data in either direction (key rotations do not count)
     /// after which a session with one finished direction is ended (END record; 0
-    /// disables, at most 86400).
+    /// disables, at most 86400). The client ends such a session itself only 5 seconds
+    /// after its own limit, so with equal limits the bridge does it and reports it as
+    /// idle. With a limit higher than the client's plus 5 seconds the client is first,
+    /// and the bridge counts a truncation.
     #[serde(default = "default_half_close_idle_timeout_secs")]
     pub half_close_idle_timeout_secs: u64,
     /// Maximum concurrent PQC TCP connections per source IP.

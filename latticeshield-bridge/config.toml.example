@@ -15,6 +15,9 @@ max_frame_size = 65536
 # When one direction of a session has finished (a half-close) and no byte of data moves
 # in either direction for this many seconds, the session is ended (0 disables; at most
 # 86400). Key rotations do not count as data.
+# The client has the same setting and waits 5 seconds more, so with equal values this bridge
+# ends the session and logs it as idle. If this value is higher than the client's plus 5, the
+# client ends it first and this bridge counts a truncated session.
 half_close_idle_timeout_secs = 600
 
 [crypto]
