@@ -4,6 +4,7 @@ owner: nahuellamas
 sources:
   - .github/workflows/ci.yml
   - .github/workflows/release.yml
+  - Cargo.toml
   - Dockerfile
   - RELEASING.md
   - SECURITY.md
@@ -16,6 +17,7 @@ sources:
   - latticeshield-bridge/src/control_plane.rs
   - latticeshield-bridge/src/http_relay.rs
   - latticeshield-bridge/src/identity.rs
+  - latticeshield-bridge/src/main.rs
   - latticeshield-bridge/src/metrics.rs
   - latticeshield-bridge/src/quic.rs
   - latticeshield-bridge/src/server.rs
@@ -28,13 +30,15 @@ sources:
   - latticeshield-crypto/src/**
   - latticeshield-js/src/**
   - latticeshield-wasm/src/**
-verified: e040b86
+verified: b92bd32
 status: current
 ---
 
 # Threat model
 
 STRIDE for each trust boundary. "Mitigation in place" cites code. "Gap" states what nothing in the repository mitigates; an operator may still cover it (firewall, file system, proxy), and the document says so when that is the only defense.
+
+Citations without a path, such as `session.rs`, name a module of `latticeshield-bridge/src/`, or of `latticeshield-crypto/src/` or `latticeshield-audit/src/` when the bridge has no module with that name. Files of other crates are cited with their full path.
 
 S Spoofing · T Tampering · R Repudiation · I Information disclosure · D Denial of service · E Elevation of privilege.
 
