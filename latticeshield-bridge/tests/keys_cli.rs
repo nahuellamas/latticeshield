@@ -475,18 +475,29 @@ async fn run_with_control_plane_registers_and_executes_a_signed_command() {
     );
 }
 
-/// A TLS 1.3 front that offers only the hybrid key exchange X25519MLKEM768 and passes
-/// the bytes on to `to`. Returns its port, its certificate (PEM) and the key exchange of
-/// each connection.
-async fn hybrid_tls_front(
+/// A TLS front with the key exchange groups and host name a test chooses; it passes the
+/// bytes on to a cloud.
+struct TlsFront {
+    port: u16,
+    /// Its self-signed certificate (PEM).
+    pem: String,
+    /// Connections it got, whether or not their handshake succeeded.
+    attempts: std::sync::Arc<AtomicUsize>,
+    /// Key exchange of each completed handshake.
+    groups: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+async fn tls_front(
     to: std::net::SocketAddr,
-) -> (u16, String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    kx_groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
+    host: &str,
+) -> TlsFront {
     use rustls::crypto::{aws_lc_rs, CryptoProvider};
     use std::sync::{Arc, Mutex};
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec![host.to_string()]).unwrap();
     let private = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
     let provider = CryptoProvider {
-        kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+        kx_groups: kx_groups.to_vec(),
         ..aws_lc_rs::default_provider()
     };
     let tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
@@ -497,58 +508,204 @@ async fn hybrid_tls_front(
         .unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let groups = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&groups);
+    let front = TlsFront {
+        port: listener.local_addr().unwrap().port(),
+        pem: cert.cert.pem(),
+        attempts: Arc::default(),
+        groups: Arc::new(Mutex::new(Vec::new())),
+    };
+    let (attempts, groups) = (Arc::clone(&front.attempts), Arc::clone(&front.groups));
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
-            let (acceptor, seen) = (acceptor.clone(), Arc::clone(&seen));
+            attempts.fetch_add(1, Ordering::SeqCst);
+            let (acceptor, groups) = (acceptor.clone(), Arc::clone(&groups));
             tokio::spawn(async move {
                 let Ok(mut tls) = acceptor.accept(tcp).await else {
                     return;
                 };
                 let group = tls.get_ref().1.negotiated_key_exchange_group().unwrap();
-                seen.lock().unwrap().push(format!("{:?}", group.name()));
+                groups.lock().unwrap().push(format!("{:?}", group.name()));
                 let mut plain = tokio::net::TcpStream::connect(to).await.unwrap();
                 let _ = tokio::io::copy_bidirectional(&mut tls, &mut plain).await;
             });
         }
     });
-    (port, cert.cert.pem(), groups)
+    front
 }
 
-/// The HTTPS client negotiates a post-quantum hybrid key exchange: it connects to a
-/// server that offers nothing else.
-#[tokio::test(flavor = "multi_thread")]
-async fn control_plane_over_https_uses_a_hybrid_key_exchange() {
-    let dir = tempfile::tempdir().unwrap();
-    let cloud_keys = tempfile::tempdir().unwrap();
-    let (cloud, cloud_vk) = reference_cloud_in(cloud_keys.path());
-    let (port, pem, groups) = hybrid_tls_front(cloud.serve().await).await;
-    let roots = dir.path().join("front-cert");
-    std::fs::write(&roots, pem).unwrap();
+/// The real binary with `https://localhost:{port}` as its endpoint and `roots` (PEM) as
+/// the certificate store of the system.
+fn spawn_https_bridge(dir: &Path, port: u16, cloud_vk: &Path, roots: &str) -> Killer {
+    let store = dir.join("system-roots");
+    std::fs::write(&store, roots).unwrap();
     let endpoint = format!("https://localhost:{port}");
-    let (config, _, _) = write_config(dir.path(), &control_plane_toml(&endpoint, &cloud_vk));
-    let mut bridge = spawn_bridge_env(
+    let (config, _, _) = write_config(dir, &control_plane_toml(&endpoint, cloud_vk));
+    spawn_bridge_env(
         &config,
         &[
             ("INSTALL_TOKEN", INSTALL_TOKEN),
-            ("SSL_CERT_FILE", roots.to_str().unwrap()),
+            ("SSL_CERT_FILE", store.to_str().unwrap()),
             ("NO_PROXY", "localhost"),
         ],
+    )
+}
+
+/// Each hybrid key exchange the client offers works with a server that has nothing else,
+/// and a server that also has classical groups, and prefers them, gets a hybrid one.
+#[tokio::test(flavor = "multi_thread")]
+async fn control_plane_over_https_uses_a_hybrid_key_exchange() {
+    use rustls::crypto::aws_lc_rs::kx_group::{
+        SECP256R1, SECP256R1MLKEM768, SECP384R1, X25519, X25519MLKEM768,
+    };
+    for (offered, used) in [
+        (&[X25519MLKEM768][..], "X25519MLKEM768"),
+        (&[SECP256R1MLKEM768], "secp256r1MLKEM768"),
+        (
+            &[X25519, SECP384R1, SECP256R1, X25519MLKEM768],
+            "X25519MLKEM768",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let cloud_keys = tempfile::tempdir().unwrap();
+        let (cloud, cloud_vk) = reference_cloud_in(cloud_keys.path());
+        let front = tls_front(cloud.serve().await, offered, "localhost").await;
+        let mut bridge = spawn_https_bridge(dir.path(), front.port, &cloud_vk, &front.pem);
+        wait_for_requests(&mut bridge, &cloud, 2).await;
+        log_of(bridge);
+        assert!(cloud.exchanges().iter().all(|e| e.verdict.is_ok()));
+        let groups = front.groups.lock().unwrap();
+        assert!(!groups.is_empty());
+        assert!(groups.iter().all(|g| g == used), "{used}: {groups:?}");
+    }
+}
+
+/// Starts a bridge against a front it must refuse, waits for its second attempt and
+/// returns its log: no request reached the cloud, and the bridge only retries.
+async fn refused_front(
+    kx_groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
+    host: &str,
+    trusted: bool,
+) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let cloud_keys = tempfile::tempdir().unwrap();
+    let (cloud, cloud_vk) = reference_cloud_in(cloud_keys.path());
+    let front = tls_front(cloud.serve().await, kx_groups, host).await;
+    let roots = if trusted {
+        front.pem.clone()
+    } else {
+        // Another authority, with a name of its own.
+        let mut other = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        other
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "another authority");
+        let key = rcgen::KeyPair::generate().unwrap();
+        other.self_signed(&key).unwrap().pem()
+    };
+    let bridge = spawn_https_bridge(dir.path(), front.port, &cloud_vk, &roots);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while front.attempts.load(Ordering::SeqCst) < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no second attempt within 60 s: {}",
+            log_of(bridge)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let log = log_of(bridge);
+    assert!(cloud.exchanges().is_empty(), "{log}");
+    assert!(!log.contains("registered with control plane"), "{log}");
+    assert!(log.contains("; will register again retry_in_ms="), "{log}");
+    log
+}
+
+/// A server with only classical key exchanges is refused in the TLS handshake.
+#[tokio::test(flavor = "multi_thread")]
+async fn control_plane_server_without_a_hybrid_key_exchange_is_refused() {
+    use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519};
+    let log = refused_front(&[X25519, SECP256R1, SECP384R1], "localhost", true).await;
+    assert!(
+        log.contains(
+            "registration failed: TLS handshake refused: the server must support TLS 1.3 with \
+             a hybrid post-quantum key exchange (X25519MLKEM768 or SecP256r1MLKEM768): "
+        ),
+        "{log}"
     );
-    wait_for_requests(&mut bridge, &cloud, 2).await;
-    log_of(bridge);
-    assert!(cloud.exchanges().iter().all(|e| e.verdict.is_ok()));
-    let groups = groups.lock().unwrap();
-    assert!(!groups.is_empty());
-    assert!(groups.iter().all(|g| g == "X25519MLKEM768"), "{groups:?}");
+}
+
+/// The certificate is verified against the store of the system, for the host name of the
+/// endpoint.
+#[tokio::test(flavor = "multi_thread")]
+async fn control_plane_server_with_a_wrong_certificate_is_refused() {
+    use rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768;
+    for (host, trusted, reason) in [
+        (
+            "localhost",
+            false,
+            "invalid peer certificate: UnknownIssuer",
+        ),
+        (
+            "other.example",
+            true,
+            "invalid peer certificate: certificate not valid for name \"localhost\"",
+        ),
+    ] {
+        let log = refused_front(&[X25519MLKEM768], host, trusted).await;
+        assert!(log.contains(reason), "{reason}: {log}");
+        assert!(!log.contains("must support TLS 1.3"), "{log}");
+    }
+}
+
+/// Without any usable root certificate the control plane does not start, and says why;
+/// the proxy does.
+#[test]
+fn control_plane_without_system_roots_does_not_start() {
+    use std::io::BufRead as _;
+    let dir = tempfile::tempdir().unwrap();
+    let cloud_keys = tempfile::tempdir().unwrap();
+    let out = run(&["admin-keygen", cloud_keys.path().to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    let cloud_vk = cloud_keys.path().join("admin.vk");
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let mut bridge = spawn_https_bridge(dir.path(), port, &cloud_vk, "");
+    let stdout = bridge.0.as_mut().unwrap().stdout.take().unwrap();
+    let (lines_tx, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+        {
+            let _ = lines_tx.send(line);
+        }
+    });
+    let line = loop {
+        let line = lines
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("a line about the control plane within 30 s");
+        if line.contains("latticeshield_bridge::control_plane: ") {
+            break line;
+        }
+    };
+    assert!(
+        line.contains(
+            "ERROR latticeshield_bridge::control_plane: control plane not started: no usable \
+             root certificate in the system's store"
+        ),
+        "{line}"
+    );
+    assert!(
+        bridge.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+        "the proxy must still run"
+    );
+    server.set_nonblocking(true).unwrap();
+    assert!(server.accept().is_err(), "nothing was sent");
 }
 
 /// A redirect from HTTPS to plain HTTP is not followed: the other host sees nothing, the
 /// bridge logs the status and tries the configured endpoint again.
 #[tokio::test(flavor = "multi_thread")]
 async fn control_plane_redirect_from_https_to_http_is_not_followed() {
+    use rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768;
     let dir = tempfile::tempdir().unwrap();
     let cloud_keys = tempfile::tempdir().unwrap();
     let (cloud, cloud_vk) = reference_cloud_in(cloud_keys.path());
@@ -558,19 +715,8 @@ async fn control_plane_redirect_from_https_to_http_is_not_followed() {
         r.status = 307;
         r.location = Some(location.clone());
     });
-    let (port, pem, _) = hybrid_tls_front(cloud.serve().await).await;
-    let roots = dir.path().join("front-cert");
-    std::fs::write(&roots, pem).unwrap();
-    let endpoint = format!("https://localhost:{port}");
-    let (config, _, _) = write_config(dir.path(), &control_plane_toml(&endpoint, &cloud_vk));
-    let mut bridge = spawn_bridge_env(
-        &config,
-        &[
-            ("INSTALL_TOKEN", INSTALL_TOKEN),
-            ("SSL_CERT_FILE", roots.to_str().unwrap()),
-            ("NO_PROXY", "localhost"),
-        ],
-    );
+    let front = tls_front(cloud.serve().await, &[X25519MLKEM768], "localhost").await;
+    let mut bridge = spawn_https_bridge(dir.path(), front.port, &cloud_vk, &front.pem);
     wait_for_requests(&mut bridge, &cloud, 2).await;
     let log = log_of(bridge);
     assert!(log.contains("answered HTTP 307"), "{log}");

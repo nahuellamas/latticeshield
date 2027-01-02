@@ -37,6 +37,8 @@ hkdf                        = { workspace = true }
 sha2                        = { workspace = true }
 url                         = "2"
 tokio-rustls                = "0.26"
+# System root certificates of the control-plane client; reqwest loads them with it too.
+rustls-native-certs         = "0.8"
 rustls-pemfile              = "2"
 httparse                    = "1"
 quinn              = { workspace = true }

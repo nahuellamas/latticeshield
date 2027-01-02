@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 use latticeshield_crypto::keyfile;
 use latticeshield_crypto::sig::VerifyingKey;
 use reqwest::{header, redirect, Client, StatusCode};
+use rustls::crypto::{aws_lc_rs, CryptoProvider, SupportedKxGroup};
 use tokio::sync::{mpsc, watch};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::config::ValidConfig;
 use crate::identity::ServerIdentity;
@@ -103,7 +104,7 @@ pub async fn run(
     let http = match http_client(&control_plane.config.control_plane_endpoint) {
         Ok(client) => client,
         Err(e) => {
-            warn!("control plane: failed to build HTTP client: {e}");
+            error!("control plane not started: {e:#}");
             return;
         }
     };
@@ -124,14 +125,80 @@ pub async fn run(
     }
 }
 
+/// Every hybrid key exchange of the rustls provider, in order of preference. It has none
+/// with P-384 and ML-KEM-1024.
+static HYBRID_GROUPS: [&dyn SupportedKxGroup; 2] = [
+    aws_lc_rs::kx_group::X25519MLKEM768,
+    aws_lc_rs::kx_group::SECP256R1MLKEM768,
+];
+
 /// `endpoint` was validated: `https`, or `http` to a loopback host.
-fn http_client(endpoint: &str) -> reqwest::Result<Client> {
-    let https = endpoint.starts_with("https://");
-    let builder = Client::builder()
-        .redirect(redirect::Policy::none())
-        .https_only(https);
-    // A proxy would carry the plain-text request off this host.
-    if https { builder } else { builder.no_proxy() }.build()
+fn http_client(endpoint: &str) -> anyhow::Result<Client> {
+    let builder = Client::builder().redirect(redirect::Policy::none());
+    let builder = if endpoint.starts_with("https://") {
+        builder
+            .https_only(true)
+            .use_preconfigured_tls(tls_config()?)
+    } else {
+        // A proxy would carry the plain-text request off this host.
+        builder.no_proxy()
+    };
+    Ok(builder.build()?)
+}
+
+/// TLS of this client only: what reqwest sets up by itself (the system's root
+/// certificates, the standard verification of chain and host name, HTTP/1.1), except that
+/// the key exchange must be hybrid. Those groups exist only in TLS 1.3.
+fn tls_config() -> anyhow::Result<rustls::ClientConfig> {
+    let system = rustls_native_certs::load_native_certs();
+    let mut roots = rustls::RootCertStore::empty();
+    // System stores may hold certificates rustls cannot use; the others still count.
+    roots.add_parsable_certificates(system.certs);
+    anyhow::ensure!(
+        !roots.is_empty(),
+        "no usable root certificate in the system's store {:?}",
+        system.errors
+    );
+    let provider = CryptoProvider {
+        kx_groups: HYBRID_GROUPS.to_vec(),
+        ..aws_lc_rs::default_provider()
+    };
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(tls)
+}
+
+/// Names the likely cause when a server ends the TLS handshake because nothing the client
+/// offers suits it: all the alert says is "handshake failure" or "protocol version".
+fn explain_tls_refusal(e: reqwest::Error) -> anyhow::Error {
+    use rustls::{AlertDescription, Error};
+    let e = anyhow::Error::from(e);
+    let refused = e.chain().any(|mut cause| {
+        // An io::Error does not list the error it wraps as its source, and one may wrap
+        // another.
+        while let Some(wrapped) = cause
+            .downcast_ref::<std::io::Error>()
+            .and_then(|io| io.get_ref())
+        {
+            cause = wrapped;
+        }
+        matches!(
+            cause.downcast_ref::<Error>(),
+            Some(Error::AlertReceived(
+                AlertDescription::HandshakeFailure | AlertDescription::ProtocolVersion
+            ))
+        )
+    });
+    if refused {
+        return e.context(
+            "TLS handshake refused: the server must support TLS 1.3 with a hybrid post-quantum \
+             key exchange (X25519MLKEM768 or SecP256r1MLKEM768)",
+        );
+    }
+    e
 }
 
 /// An HTTP status other than 2xx.
@@ -332,7 +399,8 @@ impl<C: Clock, R: rand_core::CryptoRngCore + Send + Sync> Agent<C, R> {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(body)
                 .send()
-                .await?;
+                .await
+                .map_err(explain_tls_refusal)?;
             if !response.status().is_success() {
                 return Err(HttpStatus(response.status()).into());
             }

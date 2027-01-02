@@ -88,6 +88,8 @@ level = "info"
 
 # Base URL. https is required; plain http is accepted only to localhost, 127.0.0.0/8 or
 # [::1]. No user name, password, query or fragment.
+# An https server must support TLS 1.3 with a hybrid post-quantum key exchange
+# (X25519MLKEM768 or SecP256r1MLKEM768); one with only classical key exchanges is refused.
 # endpoint = "https://cp.example.com"
 
 # Verifying key of the control plane (v2 key file), required when enabled = true. Only

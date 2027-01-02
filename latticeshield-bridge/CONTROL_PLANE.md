@@ -75,6 +75,23 @@ The receiver must verify the signature before it parses the payload. The registe
 - The bridge does not follow redirects. Any status outside 200 to 299 is a failure.
 - The bridge gives up a request after 10 seconds, and never has two in flight.
 
+### 2.5 TLS
+
+An `https` endpoint must support TLS 1.3 with a hybrid post-quantum key exchange. The bridge offers only these groups, in this order:
+
+| Group | Made of |
+|---|---|
+| `X25519MLKEM768` (0x11ec) | X25519 and ML-KEM-768 |
+| `SecP256r1MLKEM768` (0x11eb) | P-256 and ML-KEM-768 |
+
+- A server without either is refused in the handshake, before any request is sent. The bridge never falls back to a classical key exchange or to TLS 1.2. It logs the reason and tries again as in section 3.5.
+- The TLS library of the bridge has no hybrid group with ML-KEM-1024. The key exchange of this connection is therefore not at the level of suite `p384-mlkem1024`, whatever suite the bridge serves to its clients.
+- The server's certificate must chain to a root in the operating system's certificate store and be valid for the host name of the endpoint. If that store has no usable certificate, the control plane does not start; the proxy does.
+- What this protects: someone who records the connection today cannot read it later with a quantum computer, as long as ML-KEM-768 holds. What it does not: TLS certificates are classical, and the component that ends the TLS connection reads everything.
+- **Authenticity never rests on TLS.** Who sent a message and for whom is decided by the ML-DSA signatures and the checks below, as if the connection were open to everybody.
+- If a proxy is configured for HTTPS, the TLS connection goes through it to the cloud; these rules apply to that inner connection.
+- Plain `http`, accepted only to loopback, has none of this.
+
 ## 3. Registration
 
 `POST {endpoint}/api/v2/agents/register`, when the bridge starts and again after a 404 to a heartbeat.
@@ -252,7 +269,7 @@ These claims need ML-DSA (Module-LWE and Module-SIS), SHA-384 and HMAC-SHA-384 t
 **Not protected:**
 
 - **Confidentiality towards the TLS edge.** Payloads are signed, not encrypted. Whoever ends the TLS connection reads names, versions, metrics and commands.
-- **Confidentiality against a future quantum computer**, unless the cloud's TLS endpoint supports the hybrid key exchange X25519MLKEM768. The bridge offers it first, but it also accepts a classical key exchange, and the certificates of TLS are classical in any case. This does not affect the authenticity of the messages.
+- **Confidentiality against an active attacker who can forge TLS certificates.** Certificates are classical: with a quantum computer at the time of the connection, or a dishonest authority in the system's store, someone can take the place of the TLS edge and read the payloads. Recording now and decrypting later does not work (section 2.5). Neither affects the authenticity of the messages.
 - **Availability.** An attacker on the path can drop everything or forge error statuses. The bridge then receives no commands, retries and keeps serving its clients.
 - **Stolen keys.** The bridge's key lets a thief speak as that bridge; the cloud's key lets a thief command every bridge that pins it.
 - **A compromised bridge host.** It can report any metrics and any witness.
@@ -272,7 +289,7 @@ Section `[control_plane]`. With `enabled = false` (the default) the other settin
 | `heartbeat_interval_secs` | 30 | Values under 5 count as 5 |
 | `install_token` | none | At least 32 characters. Empty counts as not set. The environment variable `INSTALL_TOKEN` wins over the file and is the better place |
 
-A value that breaks a rule stops the bridge at startup, before it opens any port. HTTPS requests use the operating system's certificate store and honour the usual proxy variables. Plain HTTP to loopback never goes through a proxy.
+A value that breaks a rule stops the bridge at startup, before it opens any port. HTTPS requests follow section 2.5 and honour the usual proxy variables. Plain HTTP to loopback never goes through a proxy.
 
 ## 9. Test vectors
 
