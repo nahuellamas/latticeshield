@@ -18,6 +18,8 @@ max_frame_size = 65536
 # The client has the same setting and waits 5 seconds more, so with equal values this bridge
 # ends the session and logs it as idle. If this value is higher than the client's plus 5, the
 # client ends it first and this bridge counts a truncated session.
+# Another limit is fixed and applies also with 0: when nothing new can come and the backend
+# accepts no byte of what is left for it during 10 minutes, the session is ended.
 half_close_idle_timeout_secs = 600
 
 [crypto]

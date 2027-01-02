@@ -42,17 +42,39 @@ impl Session {
     }
 
     async fn start_with(half_close: bool, configure: impl FnOnce(&mut ValidConfig)) -> Self {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let limit = crate::session::DRAIN_STALL_LIMIT;
+        Self::start_on(l, half_close, limit, configure).await
+    }
+
+    /// `l`: where the backend listens.
+    async fn start_on(
+        l: TcpListener,
+        half_close: bool,
+        drain_stall_limit: Duration,
+        configure: impl FnOnce(&mut ValidConfig),
+    ) -> Self {
         let (logs, _guard) = capture_logs();
         let identity = test_identity();
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut cfg = test_config(l.local_addr().unwrap());
         configure(&mut cfg);
         let mut ctx = ctx_for(&identity, None, &cfg);
         ctx.half_close = half_close;
+        ctx.drain_stall_limit = drain_stall_limit;
         let metrics = Arc::clone(&ctx.metrics_state);
+        let max_frame_size = cfg.max_frame_size;
         let (addr, task) = spawn_bridge_session(ctx, cfg).await;
         let mut client = TcpStream::connect(addr).await.unwrap();
-        let est = v2_connect(&mut client, &identity.verifying_key, None).await;
+        let vk = identity.verifying_key.clone();
+        let hs = ClientConfig::new(DEFAULT_ALLOWED_SUITES.to_vec(), vk, None).unwrap();
+        let est = within(transport::client_handshake(
+            &mut client,
+            &hs,
+            &mut OsRng,
+            max_frame_size,
+        ))
+        .await
+        .expect("v2 handshake");
         let (backend, _) = within(l.accept()).await.unwrap();
         Self {
             est,
@@ -119,6 +141,10 @@ impl Session {
         )
     }
 
+    fn stalled(&self) -> u64 {
+        self.metrics.stalled_sessions_total.load(Relaxed)
+    }
+
     fn lines(&self, what: &str) -> Vec<String> {
         let text = self.logs.text();
         text.lines()
@@ -131,6 +157,7 @@ impl Session {
     /// counted, no truncation.
     async fn assert_clean(&mut self) {
         assert_eq!(self.finish().await, (0, 0));
+        assert_eq!(self.stalled(), 0);
         let clean = self.lines(CLEAN);
         assert_eq!(clean.len(), 1, "{}", self.logs.text());
         assert!(clean[0].contains("INFO") && clean[0].contains("listener=tcp"));
@@ -142,6 +169,7 @@ impl Session {
     /// The session ended without both ENDs and without a truncation.
     async fn assert_not_truncated(&mut self, channel_errors: u64) {
         assert_eq!(self.finish().await, (channel_errors, 0));
+        assert_eq!(self.stalled(), 0);
         assert!(self.lines(TRUNCATED).is_empty(), "{}", self.logs.text());
         assert!(self.lines(CLEAN).is_empty(), "{}", self.logs.text());
     }
@@ -274,7 +302,7 @@ async fn a_truncation_is_counted_on_the_metrics_page() {
 async fn a_client_that_never_closes_does_not_hold_a_dead_session() {
     let mut s = Session::start(true, None).await;
     reset(take(&mut s.backend).await);
-    // LIMIT is above the bridge's drain bound (10 s).
+    // LIMIT is above the bridge's bound on that wait (10 s).
     s.assert_not_truncated(0).await;
     assert_eq!(outcome(&mut s.client).await, (vec![], None));
 }
@@ -372,58 +400,172 @@ async fn a_slow_backend_reads_a_complete_upload_and_a_clean_end() {
     assert_eq!(end, None);
 }
 
-/// Without the idle limit: a backend that stops reading when both directions have finished
-/// holds the session for the drain bound (10 s without progress) and no longer.
+/// The limit of these tests on a plain side that accepts nothing.
+const STALL: Duration = Duration::from_secs(2);
+
+/// Nobody sets the limit in production: this is the one that applies.
+#[test]
+fn the_production_stall_limit_is_ten_minutes() {
+    let limit = crate::session::DRAIN_STALL_LIMIT;
+    assert_eq!(limit, Duration::from_secs(600));
+}
+
+/// A session without the idle limit whose backend finished and reads nothing of an upload of
+/// one record of `len` bytes. What the kernel does not take waits in the bridge, which sees
+/// what comes next: with `complete` an END, otherwise the end of the tunnel.
+///
+/// Only the backend's receive buffer can be fixed: the connection is opened by the bridge,
+/// and the send buffer grows by itself. So the record has to be larger than what the kernel
+/// can take, and then it does not matter how much that is.
+async fn session_with_unread_tail(
+    len: usize,
+    complete: bool,
+    stall: Duration,
+) -> (Session, Vec<u8>) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(1).unwrap();
+    let mut s = Session::start_on(listener, true, stall, |c| {
+        c.half_close_idle_timeout_secs = 0;
+        c.max_frame_size = len;
+    })
+    .await;
+    within(s.backend.shutdown()).await.unwrap();
+    s.recv_to_end().await;
+    let upload = random_bytes(len);
+    within(s.est.channel.write_frame(&mut s.client, &upload))
+        .await
+        .unwrap();
+    if complete {
+        s.send_end().await;
+    } else {
+        drop(take(&mut s.client).await);
+    }
+    (s, upload)
+}
+
+/// Without the idle limit: a backend that accepts nothing of what is left when both
+/// directions have finished, or when the tunnel was cut, holds the session for the stall
+/// limit and no longer. That is counted on its own, never as a truncation.
 #[tokio::test]
 async fn a_backend_that_stops_reading_a_complete_upload_does_not_hold_the_session() {
-    // Bytes the kernel takes on a connection whose reader does not read.
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let writer = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
-    let _reader = l.accept().await.unwrap();
-    let mut taken = 0;
-    while let Ok(ready) = tokio::time::timeout(Duration::from_millis(300), writer.writable()).await
-    {
-        ready.unwrap();
-        taken += writer.try_write(&[0; BULK_CHUNK]).unwrap_or(0);
-    }
-
-    // What the kernel takes differs a little each time. The upload has to be so large that
-    // its last record waits in the bridge, and no larger: then the END is what comes next.
-    let mut records = (taken / MAX_FRAME).saturating_sub(3).max(1);
-    for _ in 0..30 {
-        let mut s = Session::start_with(true, |c| c.half_close_idle_timeout_secs = 0).await;
-        within(s.backend.shutdown()).await.unwrap();
-        s.recv_to_end().await;
-        let mut wire = Vec::new();
-        for _ in 0..records {
-            let record = vec![7; MAX_FRAME];
-            s.est.channel.seal_frame(&record, &mut wire).unwrap();
-        }
-        s.est.channel.seal_end(&mut wire).unwrap();
-        within(s.client.write_all(&wire)).await.unwrap();
+    for complete in [true, false] {
+        // A recorder of this test's own: the sessions of other tests are not in it.
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let page = recorder.handle();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let (mut s, upload) = session_with_unread_tail(8 << 20, complete, STALL).await;
         let started = tokio::time::Instant::now();
-        let Ok(ended) = tokio::time::timeout(Duration::from_secs(18), &mut s.task).await else {
-            // More than the last record waits, and the bridge cannot see the END.
-            records -= 1;
-            continue;
-        };
-        ended.unwrap().unwrap();
-        assert_eq!(s.metrics.truncated_sessions_total.load(Relaxed), 0);
-        let stalled = s.lines("el backend no acepta datos");
-        if stalled.is_empty() {
-            // The kernel took everything, maybe after a while.
-            assert_eq!(s.lines(CLEAN).len(), 1);
-            records += 1;
-            continue;
-        }
-        assert!(stalled[0].contains("WARN") && stalled[0].contains("listener=tcp"));
-        assert!(started.elapsed() > Duration::from_secs(9));
-        assert!(s.lines(CLEAN).is_empty());
-        let end = outcome(&mut s.backend).await.1;
+        assert_eq!(s.finish().await, (0, 0), "{}", s.logs.text());
+        let took = started.elapsed();
+        assert!(
+            took > STALL / 2 && took < Duration::from_secs(15),
+            "{complete}: {took:?}\n{}",
+            s.logs.text()
+        );
+        assert_eq!(s.stalled(), 1);
+        let counted = metric_value(&page.render(), "latticeshield_stalled_sessions_total");
+        assert_eq!(counted, 1.0);
+        let lines = s.lines("sesion cortada: el backend no acepta datos hace 2s");
+        assert_eq!(lines.len(), 1, "{}", s.logs.text());
+        assert!(lines[0].contains("WARN") && lines[0].contains("listener=tcp"));
+        assert!(s.lines(CLEAN).is_empty() && s.lines(TRUNCATED).is_empty());
+        let (got, end) = outcome(&mut s.backend).await;
+        assert!(upload.starts_with(&got) && got.len() < upload.len());
         assert_eq!(end, Some(ErrorKind::ConnectionReset), "never a clean end");
-        return;
     }
-    panic!("a backend that takes nothing holds the session");
+}
+
+/// A backend that reads `rate` bytes per second gets a complete upload and a clean end with
+/// the limit of production, although its kernel accepts nothing for a long time.
+async fn a_slow_backend_gets_everything(rate: usize) {
+    let limit = crate::session::DRAIN_STALL_LIMIT;
+    let (mut s, upload) = session_with_unread_tail(768 << 10, true, limit).await;
+    let mut read = 0;
+    while !s.task.is_finished() {
+        let n = (rate / 10).min(upload.len() - read);
+        assert!(s.at_backend(n).await == upload[read..read + n]);
+        read += n;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(s.at_backend(upload.len() - read).await == upload[read..]);
+    assert_eq!(outcome(&mut s.backend).await, (vec![], None));
+    s.assert_clean().await;
+}
+
+#[tokio::test]
+async fn a_backend_that_reads_20_kb_per_second_gets_a_complete_upload() {
+    a_slow_backend_gets_everything(20_000).await;
+}
+
+#[tokio::test]
+#[ignore = "takes about five minutes on macOS"]
+async fn a_backend_that_reads_1_kb_per_second_gets_a_complete_upload() {
+    a_slow_backend_gets_everything(1_000).await;
+}
+
+/// Both directions finished, and a client that does not take the bridge's END: the tunnel
+/// ends at the stall limit before our END was written, which is a truncation. The backend,
+/// which has the whole request, had its clean end before.
+#[tokio::test]
+async fn a_client_that_does_not_take_the_end_is_a_truncation_at_the_stall_limit() {
+    const TUNNEL: usize = 4096;
+    let (logs, _guard) = capture_logs();
+    let identity = test_identity();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = test_config(l.local_addr().unwrap());
+    cfg.half_close_idle_timeout_secs = 0;
+    let mut ctx = ctx_for(&identity, None, &cfg);
+    ctx.drain_stall_limit = STALL;
+    let counters = Arc::clone(&ctx.metrics_state);
+    // A tunnel in memory holds exactly this much.
+    let (mut client, bridge_side) = tokio::io::duplex(TUNNEL);
+    let peer = "127.0.0.1:1".parse().unwrap();
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
+    let task = tokio::spawn(crate::session::handle(
+        bridge_side,
+        peer,
+        ctx,
+        cfg,
+        shutdown_rx,
+    ));
+    let mut est = v2_connect(&mut client, &identity.verifying_key, None).await;
+    let (mut backend, _) = within(l.accept()).await.unwrap();
+
+    // An empty record has the size that every record adds to its data.
+    let mut wire = Vec::new();
+    est.channel.seal_frame(b"", &mut wire).unwrap();
+    let overhead = wire.len();
+    est.channel.seal_frame(b"request", &mut wire).unwrap();
+    est.channel.seal_end(&mut wire).unwrap();
+    within(client.write_all(&wire)).await.unwrap();
+    assert_eq!(outcome(&mut backend).await, (b"request".to_vec(), None));
+    // The reply fills the tunnel, so the END has no room.
+    let reply = random_bytes(TUNNEL - overhead);
+    within(backend.write_all(&reply)).await.unwrap();
+    within(backend.shutdown()).await.unwrap();
+    let started = tokio::time::Instant::now();
+    within(task).await.unwrap().unwrap();
+    let took = started.elapsed();
+    assert!(
+        took > STALL / 2 && took < Duration::from_secs(15),
+        "{took:?}"
+    );
+
+    let text = logs.text();
+    let lines: Vec<_> = text.lines().filter(|l| l.contains(TRUNCATED)).collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(lines[0].contains("WARN") && lines[0].contains("listener=tcp"));
+    assert!(lines[0].contains("(el cliente no acepta datos hace 2s)"));
+    assert!(!text.contains(CLEAN), "{text}");
+    assert_eq!(counters.truncated_sessions_total.load(Relaxed), 1);
+    assert_eq!(counters.stalled_sessions_total.load(Relaxed), 0);
+    assert_eq!(counters.channel_errors_total.load(Relaxed), 0);
+    // A client that reads at last finds the reply and no END.
+    let got = read_with_deadline(&mut est, &mut client).await;
+    assert!(data_of(got.unwrap()) == reply);
+    assert!(read_with_deadline(&mut est, &mut client).await.is_err());
 }
 
 /// Reads 4 KB every 5 ms until the stream ends.
@@ -755,7 +897,9 @@ async fn an_end_is_never_sent_for_a_reply_that_may_be_cut() {
     let sent = reply.clone();
     let writer = tokio::spawn(async move {
         let _ = backend.write_all(&sent[..2_000_000]).await;
-        reset(backend);
+        // macOS can lose a reset sent while the kernel still has bytes to send, and the
+        // bridge would wait for ever: the reset goes out as soon as it has none.
+        crate::abort::reset(&backend).await.unwrap();
     });
     // The reply waits in the bridge while the client sends to a backend that resets.
     for _ in 0..20 {

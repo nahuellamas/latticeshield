@@ -51,7 +51,9 @@ pub struct ServerConfig {
     /// disables, at most 86400). The client ends such a session itself only 5 seconds
     /// after its own limit, so with equal limits the bridge does it and reports it as
     /// idle. With a limit higher than the client's plus 5 seconds the client is first,
-    /// and the bridge counts a truncation.
+    /// and the bridge counts a truncation. Also with 0, a session in which nothing new can
+    /// come ends when its backend accepts no data for 10 minutes
+    /// (`session::DRAIN_STALL_LIMIT`).
     #[serde(default = "default_half_close_idle_timeout_secs")]
     pub half_close_idle_timeout_secs: u64,
     /// Maximum concurrent PQC TCP connections per source IP.

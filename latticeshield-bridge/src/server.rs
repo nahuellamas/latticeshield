@@ -342,6 +342,7 @@ pub async fn run(config: ValidConfig) -> anyhow::Result<()> {
                     handshake: Arc::clone(&tcp_handshake),
                     listener: "tcp",
                     half_close: true,
+                    drain_stall_limit: session::DRAIN_STALL_LIMIT,
                     metrics_state: Arc::clone(&metrics_state),
                     rotate_tx: Arc::clone(&rotate_tx),
                 };
@@ -742,6 +743,7 @@ fn spawn_ws_listener(
                 listener: "ws",
                 // The browser SDK neither sends nor accepts END yet.
                 half_close: false,
+                drain_stall_limit: session::DRAIN_STALL_LIMIT,
                 metrics_state: Arc::clone(&metrics_state),
                 rotate_tx: Arc::clone(&rotate_tx),
             };

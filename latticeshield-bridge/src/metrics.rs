@@ -7,6 +7,7 @@
 //!   - latticeshield_bytes_transmitted_total (counter)
 //!   - latticeshield_channel_errors_total    (counter)
 //!   - latticeshield_truncated_sessions_total (counter)
+//!   - latticeshield_stalled_sessions_total  (counter)
 //!   - latticeshield_key_rotations_total     (counter)
 //!
 //! Also provides `MetricsState` — parallel `AtomicU64` counters that can be
@@ -26,6 +27,7 @@ pub const HANDSHAKE_DURATION: &str = "latticeshield_handshake_duration_seconds";
 pub const BYTES_TRANSMITTED: &str = "latticeshield_bytes_transmitted_total";
 pub const CHANNEL_ERRORS: &str = "latticeshield_channel_errors_total";
 pub const TRUNCATED_SESSIONS: &str = "latticeshield_truncated_sessions_total";
+pub const STALLED_SESSIONS: &str = "latticeshield_stalled_sessions_total";
 pub const KEY_ROTATIONS_TOTAL: &str = "latticeshield_key_rotations_total";
 
 /// Inicializa el recorder Prometheus y registra los descriptores de las metricas.
@@ -56,6 +58,10 @@ pub fn init() -> anyhow::Result<PrometheusHandle> {
     describe_counter!(
         TRUNCATED_SESSIONS,
         "Sesiones cuyo tunel termino antes del registro END del cliente"
+    );
+    describe_counter!(
+        STALLED_SESSIONS,
+        "Sesiones cortadas porque el backend no acepto durante 10 minutos los datos que faltaba entregarle"
     );
     describe_counter!(
         KEY_ROTATIONS_TOTAL,
@@ -112,6 +118,8 @@ pub struct MetricsState {
     pub channel_errors_total: AtomicU64,
     /// Local only: not part of [`MetricsSnapshot`], whose fields the heartbeat reports.
     pub truncated_sessions_total: AtomicU64,
+    /// Local only, like `truncated_sessions_total`.
+    pub stalled_sessions_total: AtomicU64,
     pub key_rotations_total: AtomicU64,
 }
 
@@ -123,6 +131,7 @@ impl MetricsState {
             bytes_transmitted_total: AtomicU64::new(0),
             channel_errors_total: AtomicU64::new(0),
             truncated_sessions_total: AtomicU64::new(0),
+            stalled_sessions_total: AtomicU64::new(0),
             key_rotations_total: AtomicU64::new(0),
         })
     }
