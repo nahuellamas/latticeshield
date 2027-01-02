@@ -1438,6 +1438,37 @@ listen_addr = "not_an_addr"
     }
 
     #[test]
+    fn control_plane_http_host_is_judged_after_url_parsing() {
+        for (endpoint, kept) in [
+            ("http://2130706433:9000", "http://127.0.0.1:9000"),
+            ("http://0x7f.1:9000", "http://127.0.0.1:9000"),
+            ("http://127.1:9000", "http://127.0.0.1:9000"),
+            ("http://2130706434:9000", "http://127.0.0.2:9000"),
+            (
+                "http://%6c%6f%63%61%6c%68%6f%73%74:9000",
+                "http://localhost:9000",
+            ),
+            ("http://[0:0:0:0:0:0:0:1]:9000", "http://[::1]:9000"),
+        ] {
+            let cfg = control_plane_with(&format!("endpoint = \"{endpoint}\"\n")).unwrap();
+            assert_eq!(cfg.control_plane_endpoint, kept, "{endpoint}");
+        }
+        for endpoint in [
+            "http://127.0.0.1.nip.io",
+            "http://2147483649",
+            "http://2130706432.evil.example",
+            "http://[::ffff:127.0.0.1]",
+            "http://evil.example\\\\@localhost",
+            "http://l\u{43e}calhost",
+        ] {
+            assert!(
+                control_plane_with(&format!("endpoint = \"{endpoint}\"\n")).is_err(),
+                "{endpoint}"
+            );
+        }
+    }
+
+    #[test]
     fn control_plane_endpoint_refuses_userinfo_query_and_fragment() {
         for endpoint in [
             "https://user@cp.example.com",

@@ -1461,3 +1461,132 @@ async fn captured_or_forged_requests_change_nothing_at_the_cloud() {
     assert_eq!(bridge.executed(), 1);
     bridge.stop().await;
 }
+
+/// What `CONTROL_PLANE.md` decides about the edges of a registration.
+#[tokio::test]
+async fn the_cloud_decides_the_edges_of_a_registration_as_documented() {
+    let (known, bridge) = registered(Options::default()).await;
+    let request = known.last().request;
+    bridge.stop().await;
+    // A registration with its payload changed, signed again, and its envelope changed.
+    let request_with = |payload: &dyn Fn(&mut Value), edit: &dyn Fn(&mut Value)| {
+        let mut envelope_json: Value = serde_json::from_str(&request).unwrap();
+        let text = envelope_json["signed_payload"].as_str().unwrap();
+        let mut p: Value = serde_json::from_str(text).unwrap();
+        p["nonce"] = json!("ab".repeat(32));
+        payload(&mut p);
+        let (signer, rng) = (key(MlDsa65, 1), &mut TestRng::new(7));
+        // Whitespace around the payload is part of the signed text.
+        let text = format!("\n {p}\t");
+        let signed = envelope(&text, &signer, sig::BRIDGE_REGISTER_CONTEXT, rng);
+        let signed: Value = serde_json::from_str(&signed).unwrap();
+        envelope_json["signed_payload"] = signed["signed_payload"].clone();
+        envelope_json["signature"] = signed["signature"].clone();
+        edit(&mut envelope_json);
+        envelope_json.to_string()
+    };
+    let same = |_: &mut Value| {};
+
+    // The signature string is judged by the signature check, `enrolment` by its form.
+    for (label, edit, refusal) in [
+        (
+            "signature that is not base64",
+            &(|e: &mut Value| e["signature"] = json!("!")) as &dyn Fn(&mut Value),
+            Refusal(401, "signature"),
+        ),
+        (
+            "signature of another length",
+            &|e| e["signature"] = json!("AAAA"),
+            Refusal(401, "signature"),
+        ),
+        (
+            "enrolment without mac",
+            &|e| e["enrolment"] = json!({"token_id": "0".repeat(32)}),
+            Refusal(400, "malformed"),
+        ),
+        (
+            "enrolment with a number",
+            &|e| e["enrolment"]["mac"] = json!(1),
+            Refusal(400, "malformed"),
+        ),
+        (
+            "no enrolment member",
+            &|e| drop(e.as_object_mut().unwrap().remove("enrolment")),
+            Refusal(400, "malformed"),
+        ),
+    ] {
+        let body = request_with(&same, edit);
+        assert_eq!(inject(&known, REGISTER, &body), Err(refusal), "{label}");
+    }
+    let odd_proof = |e: &mut Value| e["enrolment"] = json!({"token_id": "", "mac": "XYZ"});
+
+    // To a cloud that does not know the key, an odd proof fails in step 7, after the
+    // nonce was used; the same request again fails in step 6.
+    let new = cloud();
+    let body = request_with(&same, &odd_proof);
+    let no_enrolment = Err(Refusal(403, "enrolment"));
+    assert_eq!(inject(&new, REGISTER, &body), no_enrolment);
+    assert_eq!(inject(&new, REGISTER, &body), Err(Refusal(409, "nonce")));
+    // An enrolled key's proof is not looked at. JSON whitespace may surround the body.
+    let spaced = format!("\r\n {body}\t");
+    assert_eq!(inject(&known, REGISTER, &spaced), Ok(()));
+    let marked = format!("\u{feff}{body}");
+    let malformed = Err(Refusal(400, "malformed"));
+    assert_eq!(inject(&known, REGISTER, &marked), malformed);
+
+    // Names: suites and commands are stored as sent, listeners must be known and distinct.
+    let names = |p: &mut Value| {
+        p["nonce"] = json!("cd".repeat(32));
+        p["suites"] = json!(["future", "future"]);
+        p["commands"] = json!(["Rotate", "Rotate", "Future"]);
+    };
+    assert_eq!(
+        inject(&known, REGISTER, &request_with(&names, &same)),
+        Ok(())
+    );
+    let stored = known.agent("agent-1").registration;
+    assert_eq!(stored.suites, ["future", "future"]);
+    assert_eq!(stored.commands, ["Rotate", "Rotate", "Future"]);
+    for listeners in [json!(["tcp", "tcp"]), json!(["tcp", "udp"])] {
+        let body = request_with(&|p| p["listeners"] = listeners.clone(), &same);
+        assert_eq!(inject(&known, REGISTER, &body), malformed, "{listeners}");
+    }
+}
+
+/// Any 2xx status does if the body is a valid envelope; a 204 has no body.
+#[tokio::test]
+async fn any_2xx_with_a_valid_envelope_is_an_answer() {
+    let logs = Logs::capture();
+    let (cloud, mut bridge) = registered(Options::default()).await;
+    for (status, runs) in [(201, 1), (299, 1), (204, 0)] {
+        cloud.queue("agent-1", status.into(), "Rotate", json!({}));
+        cloud.tamper(move |_, r| r.status = status);
+        logs.take();
+        assert_eq!(bridge.step().await, INTERVAL);
+        assert_eq!(bridge.executed(), runs, "{status}");
+        let failed = logs
+            .take()
+            .contains("heartbeat failed (will retry): malformed envelope");
+        assert_eq!(failed, runs == 0, "{status}");
+    }
+    bridge.stop().await;
+}
+
+/// The acks of the last verified answer go along into the session after a 404.
+#[tokio::test]
+async fn acks_survive_a_new_registration() {
+    let (cloud, mut bridge) = registered(Options::default()).await;
+    cloud.queue("agent-1", 1, "Rotate", json!({}));
+    bridge.step().await;
+    cloud.expire_sessions();
+    assert!(is_backoff(bridge.step().await, 5));
+    assert_eq!(bridge.step().await, INTERVAL);
+    bridge.step().await;
+    let payload = cloud.last().payload();
+    assert_eq!(payload["seq"], 1);
+    let done = json!([{"id": format!("{:032x}", 1), "result": "done"}]);
+    assert_eq!(payload["acks"], done);
+    assert_eq!(cloud.agent("agent-1").acked.len(), 1);
+    assert_eq!(bridge.executed(), 1);
+    bridge.stop().await;
+}

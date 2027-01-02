@@ -50,8 +50,8 @@ The body of every request and of every 2xx answer is a JSON object:
 ```
 
 - `signed_payload` is a string that contains the payload, itself a JSON object.
-- **The signed bytes** are the UTF-8 bytes of that string after JSON decoding (so `\"` has become `"`), from `{` to `}`. Serialize the payload once, sign those bytes, and put that same text in the envelope. Never serialize it again to verify.
-- `signature` is the ML-DSA signature of those bytes under the context of the message: 3309 bytes (ML-DSA-65) or 4627 bytes (ML-DSA-87), in base64.
+- **The signed bytes** are the UTF-8 bytes of that whole string after JSON decoding (so `\"` has become `"`), from its first character to its last. Receivers accept any text there that is one valid JSON object, whitespace around it and between its tokens included; that whitespace is signed like everything else. Serialize the payload once, sign those bytes, and put that same text in the envelope. Never serialize it again to verify.
+- `signature` is the ML-DSA signature of those bytes under the context of the message: 3309 bytes (ML-DSA-65) or 4627 bytes (ML-DSA-87), in base64. Any string there is a well-formed envelope. One that is not base64 as section 2.3 defines it, or not of exactly the length for the key, fails the **signature check** (401 at the cloud), not the envelope check.
 - The register request has a third member, `enrolment` (section 3.2). No other envelope has it.
 
 The receiver must verify the signature before it parses the payload. The register request is the one exception, because the key to verify with is inside the payload; section 3.3 says what to do there.
@@ -63,14 +63,14 @@ The receiver must verify the signature before it parses the payload. The registe
 - "base64" is the standard alphabet of RFC 4648 section 4, with padding, without line breaks.
 - Integers are from 0 to 9007199254740991 (2^53 − 1), written without fraction or exponent. The bridge sends the maximum for a counter that is larger.
 - "bytes" of a string are its UTF-8 bytes.
-- Receivers must refuse a payload or envelope that has an unknown field, lacks a field or repeats one; that is not an object (an array of the values included); that has a value of the wrong type, size or alphabet; or that is followed by more data. The same holds for every object inside it. The one place where names are not checked is inside the `args` of a command (section 5). Many JSON libraries accept repeated fields silently: check yours.
+- Receivers must refuse a payload or envelope that has an unknown field, lacks a field or repeats one; that is not an object (an array of the values included); that has a value of the wrong type, size or alphabet; or that has anything before or after it. Only JSON whitespace (space, tab, line feed, carriage return) may surround the object; a byte-order mark is an error. The same holds for every object inside it. The one place where names are not checked is inside the `args` of a command (section 5). Many JSON libraries accept repeated fields silently: check yours.
 - A malformed body is an error, never a set of default values.
 
 ### 2.4 HTTP
 
-- Requests are `POST` with `Content-Type: application/json`.
+- Requests are `POST` with `Content-Type: application/json`. The cloud need not check that header.
 - A body is at most 65536 bytes, in both directions. The receiver must enforce that while it reads, because a chunked body announces no length.
-- The cloud answers 200 with an envelope, or an error status. The body of an error is for people: the bridge does not read it.
+- The cloud should answer 200 with an envelope, or an error status. The bridge accepts any status from 200 to 299 if the body is a valid envelope, so a 204, which has no body, is a failure. The body of an error is for people: the bridge does not read it.
 - **Status codes are unsigned.** Anyone on the path can forge one. The bridge lets a status do one thing only: 404 to a heartbeat makes it register again, after a wait.
 - The bridge does not follow redirects. Any status outside 200 to 299 is a failure.
 - The bridge gives up a request after 10 seconds, and never has two in flight.
@@ -86,7 +86,7 @@ An `https` endpoint must support TLS 1.3 with a hybrid post-quantum key exchange
 
 - A server without either is refused in the handshake, before any request is sent. The bridge never falls back to a classical key exchange or to TLS 1.2. It logs the reason and tries again as in section 3.5.
 - The TLS library of the bridge has no hybrid group with ML-KEM-1024. The key exchange of this connection is therefore not at the level of suite `p384-mlkem1024`, whatever suite the bridge serves to its clients.
-- The server's certificate must chain to a root in the operating system's certificate store and be valid for the host name of the endpoint. If that store has no usable certificate, the control plane does not start; the proxy does.
+- The server's certificate must chain to a trusted root and be valid for the host name of the endpoint. The roots are the ones that the library `rustls-native-certs` loads: the operating system's certificate store or, if the environment variable `SSL_CERT_FILE` or `SSL_CERT_DIR` is set, only the certificates found there. Whoever controls the bridge's environment therefore chooses its roots; that gives no power over the messages, because authenticity never rests on TLS. If there is no usable root, the control plane does not start; the proxy does.
 - What this protects: someone who records the connection today cannot read it later with a quantum computer, as long as ML-KEM-768 holds. What it does not: TLS certificates are classical, and the component that ends the TLS connection reads everything.
 - **Authenticity never rests on TLS.** Who sent a message and for whom is decided by the ML-DSA signatures and the checks below, as if the connection were open to everybody.
 - If a proxy is configured for HTTPS, the TLS connection goes through it to the cloud; these rules apply to that inner connection.
@@ -106,9 +106,9 @@ An `https` endpoint must support TLS 1.3 with a hybrid post-quantum key exchange
 | `key` | base64 | The bridge's whole key file (2612 or 3464 characters) |
 | `name` | string, 1 to 255 bytes | Name given by the operator. Any Unicode: escape it before showing it |
 | `version` | string, 1 to 64 bytes | Version of the bridge |
-| `suites` | array of 1 or 2 strings of 1 to 64 bytes | The protocol v2 suites this bridge serves with this key: `p384-mlkem1024` or `x25519-mlkem768` |
-| `listeners` | array of distinct strings | The enabled ones of `tcp`, `tls`, `quic`, `ws`, `admin` |
-| `commands` | array of at most 64 strings of 1 to 64 bytes | Command types this bridge runs. Now `["Rotate"]` |
+| `suites` | array of 1 or 2 strings of 1 to 64 bytes | The protocol v2 suites this bridge serves with this key: `p384-mlkem1024` or `x25519-mlkem768`. The cloud stores unknown and repeated names as sent |
+| `listeners` | array of distinct strings | The enabled ones of `tcp`, `tls`, `quic`, `ws`, `admin`. Any other name, or a repeated one, is an error (400) |
+| `commands` | array of at most 64 strings of 1 to 64 bytes | Command types this bridge runs. Now `["Rotate"]`. The cloud stores unknown and repeated names as sent |
 
 ### 3.2 Register request: enrolment
 
@@ -123,7 +123,7 @@ An operator creates an **install token** in the cloud and gives it to the bridge
 
 Labels are ASCII, `00` is one zero byte, "token" is its UTF-8 bytes, and "signed bytes" are those of section 2.2.
 
-`enrolment` is always present. It is `null` when the bridge has no token.
+`enrolment` is always present. It is `null` when the bridge has no token. Anything else than `null` or an object with exactly these two members, both strings, is a malformed envelope (400 in step 1). The size and alphabet of the two strings are not part of that: they are checked only in step 7 (403), and not at all for a key that is already enrolled.
 
 The cloud needs the token itself (or the two hash states derived from it) to check the MAC. A hash of the token, as for a password, is not enough. Store it as the secret it is.
 
@@ -131,13 +131,13 @@ The cloud needs the token itself (or the two hash states derived from it) to che
 
 In this order. The first failure ends the request with that status.
 
-1. The body has at most 65536 bytes and is a register envelope. **400**
+1. The body has at most 65536 bytes and is a register envelope, with `enrolment` of the form in section 3.2. What the strings `signature`, `token_id` and `mac` contain is not looked at yet. **400**
 2. The payload, parsed provisionally, follows section 3.1, and `key` decodes to a key file. Believe nothing in it yet. **400**
-3. The signature verifies with that key, under the register-request context. This proves that the sender holds the key. **401**
+3. `signature` is base64 of the right length and verifies with that key, under the register-request context. This proves that the sender holds the key. **401**
 4. `cloud_key` is the fingerprint of one of the cloud's own keys. That key signs the answer. **421**
 5. `ts` is at most 300 seconds away from the cloud's clock, in either direction. **401**
-6. The pair (bridge fingerprint, `nonce`) has not been seen. Remember it for at least 600 seconds, in the same atomic step. **409**
-7. Either the key is already enrolled, or `enrolment` is valid: `token_id` names a token that may still be used and `mac` is right (compare in constant time). An enrolled key needs no token, because a bridge registers every time it starts; do not look at `enrolment` then, and do not spend a token. **403**
+6. The pair (bridge fingerprint, `nonce`) has not been seen. Check and remember it in one atomic step, before step 7, and keep it for at least 600 seconds. A registration refused in step 7 has therefore used its nonce: sent again, it gets 409. **409**
+7. Either the key is already enrolled, or `enrolment` is valid: `token_id` is 32 hex and names a token that may still be used, and `mac` is 96 hex and right (compare in constant time). An enrolled key needs no token, because a bridge registers every time it starts; do not look at `enrolment` then, and do not spend a token. **403**
 8. In one transaction: spend the token if it is for one use, create the agent or find it by its fingerprint, and create the session: id = `nonce`, `last_seq` = 0.
 
 Steps 1 to 6 are open to anybody who can reach the endpoint, and each costs a signature check and an entry in the nonce cache. Limit the rate by address before step 3.
@@ -185,7 +185,7 @@ If anything fails, the bridge drops the whole answer, logs a warning with the re
 
 1. The body has at most 65536 bytes, is an envelope, and its payload, parsed provisionally, follows section 4.1. **400**
 2. `agent_id` names an agent. **404**
-3. The signature verifies with the key stored for that agent, under the heartbeat-request context. **401**
+3. `signature` is base64 of the right length and verifies with the key stored for that agent, under the heartbeat-request context. **401**
 4. `cloud_key` is the fingerprint of one of the cloud's own keys. That key signs the answer. **421**
 5. `session` is a live session of that agent. **404**
 6. `ts` is at most 300 seconds away from the cloud's clock. **401**
@@ -240,7 +240,7 @@ The bridge takes the commands in the order of the list:
 | The bridge cannot carry it out | Nothing | `failed` |
 
 - `done` means that the bridge accepted the command and raised the signal, not that every session has finished changing keys.
-- The next heartbeat carries one ack per `id` of the last verified answer. The same acks go out again until an answer verifies.
+- The next heartbeat carries one ack per `id` of the last verified answer. The same acks go out again until an answer verifies, also in a new session after the bridge has registered again. So the cloud must match acks with the queue of the agent, not of the session.
 - So a command runs at most once per process. The bridge stores nothing on disk: after a restart, a command without an ack can run again. For `Rotate` that is harmless. A future command for which it is not will need ids that survive a restart.
 - Commands have no expiry. The nonce proves that the answer was made for this heartbeat; the cloud drops what it no longer wants from its queue.
 
@@ -276,6 +276,11 @@ These claims need ML-DSA (Module-LWE and Module-SIS), SHA-384 and HMAC-SHA-384 t
 - **Plain HTTP to `localhost`** is as private as the machine, and as the way it resolves that name.
 - **Audit lines after the last reported checkpoint.**
 
+**Limits:**
+
+- The wait that grows (section 3.5) covers registrations only. A cloud that refuses heartbeats with a status other than 404 is asked again at every interval, without backoff. To slow bridges down, answer 404: they then register again after the growing wait.
+- Unknown keys in `[control_plane]` are ignored, as in the other sections of the configuration file. A misspelt setting has no effect and gives no warning.
+
 ## 8. Configuration of the bridge
 
 Section `[control_plane]`. With `enabled = false` (the default) the other settings are neither checked nor used.
@@ -283,7 +288,7 @@ Section `[control_plane]`. With `enabled = false` (the default) the other settin
 | Setting | Default | Rule |
 |---|---|---|
 | `enabled` | `false` | |
-| `endpoint` | none | Required. `https`, or `http` if the host is exactly `localhost`, in `127.0.0.0/8`, or `[::1]`. No user name, password, query or fragment. A path is kept and trailing slashes are dropped: `https://example.com/cp/` gives `https://example.com/cp/api/v2/agents/register` |
+| `endpoint` | none | Required. `https`; or `http` if, after URL parsing, the host is `localhost`, an address in `127.0.0.0/8`, or `::1`. Parsing follows the WHATWG URL standard, so other spellings of those hosts count (`http://127.1`, `http://LOCALHOST`), and names that only look like them do not (`localhost.`, `localhost.evil.example`, `::ffff:127.0.0.1`). No user name, password, query or fragment. A path is kept and trailing slashes are dropped: `https://example.com/cp/` gives `https://example.com/cp/api/v2/agents/register` |
 | `cloud_vk_path` | none | Required. Key file of the cloud, loaded at startup |
 | `agent_name` | `$HOSTNAME`, else `unknown` | At most 255 bytes |
 | `heartbeat_interval_secs` | 30 | Values under 5 count as 5 |

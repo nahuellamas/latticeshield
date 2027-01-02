@@ -49,7 +49,7 @@ Off unless `[control_plane].enabled = true`. The bridge registers, then sends a 
 - `registered with control plane`: with the agent id and the difference between the two clocks.
 - `control plane: registration failed: …; will register again`: the reason, and the wait in `retry_in_ms`. `HTTP 421` means that the server does not have the key in `cloud_vk_path`, `HTTP 403` that the install token is missing, wrong or spent, `HTTP 401` usually that the clock is off by more than 300 seconds.
 - `TLS handshake refused: the server must support TLS 1.3 with a hybrid post-quantum key exchange (X25519MLKEM768 or SecP256r1MLKEM768)`, inside either of the failure lines: the server, or what stands in front of it, offers only classical key exchanges or an old TLS version. Nothing was sent.
-- `control plane not started: no usable root certificate in the system's store`: an `https` endpoint needs the certificate store of the operating system. The proxy runs, without a control plane until the next start.
+- `control plane not started: no usable root certificate in the system's store`: an `https` endpoint needs the certificate store of the operating system, or the certificates that `SSL_CERT_FILE` or `SSL_CERT_DIR` name instead. The proxy runs, without a control plane until the next start.
 - `control plane: heartbeat failed (will retry): …`: no command of that answer ran; the next heartbeat goes out at the next interval.
 
 Every message, check and limit is in [CONTROL_PLANE.md](CONTROL_PLANE.md).
