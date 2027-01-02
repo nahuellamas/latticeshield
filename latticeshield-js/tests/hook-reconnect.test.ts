@@ -1,6 +1,6 @@
 /**
  * hook-reconnect.test.ts — when usePQCSession opens a new session by itself: only after
- * the socket of an established session closed. Never because of the application's own
+ * the socket of an established session closed before both sides had finished. Never because of the application's own
  * connect() or disconnect(), and never after a failure.
  */
 
@@ -8,7 +8,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { usePQCSession } from '../src/hooks/usePQCSession.js';
 import type { UsePQCSessionOptions, UsePQCSessionResult } from '../src/hooks/usePQCSession.js';
 import {
-  FakeWebSocket, FakeWorker, KEY_FILE, bad, install, serverHello, settle, until, wasm,
+  FakeWebSocket, FakeWorker, KEY_FILE, bad, bridgeEnd, install, serverHello, settle, until, wasm,
 } from './support/harness.js';
 import { resetReact, statuses, unmount, updates } from './support/react.js';
 
@@ -70,6 +70,22 @@ describe('automatic reconnection', () => {
       vi.advanceTimersByTime(1);
     }
     await accept(4);
+  });
+
+  it('follows a close after the bridge alone finished, not one after both did', async () => {
+    const hook = mount();
+    const first = await accept(1);
+    first.receive(...bridgeEnd);
+    first.finish();
+    await until(() => statuses().at(-1) === 'closed');
+    vi.advanceTimersByTime(1000);
+    const second = await accept(2);
+    await hook.end();
+    second.receive(...bridgeEnd);
+    second.finish();
+    await until(() => statuses().at(-1) === 'closed');
+    await wait();
+    expect(FakeWorker.all).toHaveLength(2);
   });
 
   it('is off when maxReconnectAttempts is 0', async () => {
@@ -149,7 +165,10 @@ describe('a failure', () => {
     await wait();
     expect(FakeWorker.all).toHaveLength(before);
     expect(statuses().at(-1)).toBe('error');
-    expect(updates.filter((u) => u instanceof Error)).toEqual([expect.objectContaining({ code })]);
+    // A connection that was cut before is reported too, and it is what gets retried.
+    const failures = updates.filter((u) => u instanceof Error)
+      .filter((u) => (u as { code?: string }).code !== 'tunnel_truncated');
+    expect(failures).toEqual([expect.objectContaining({ code })]);
   };
 
   it.each([

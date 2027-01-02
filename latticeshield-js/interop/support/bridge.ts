@@ -83,16 +83,19 @@ async function freePort(): Promise<number> {
 }
 let nextPort = 0;
 
-// ── Echo backend ──────────────────────────────────────────────────────────────
+// ── Backend ───────────────────────────────────────────────────────────────────
 
-export class EchoBackend {
+/** Echoes what it receives and finishes when the client does, unless `serve` is set. */
+export class Backend {
   connections = 0;
+  serve: (socket: Socket) => void = (socket) => void socket.pipe(socket);
   private readonly sockets = new Set<Socket>();
-  private readonly server: Server = createServer((socket) => {
+  /** Half-open: each direction ends when `serve` says so. */
+  private readonly server: Server = createServer({ allowHalfOpen: true }, (socket) => {
     this.connections += 1;
     this.sockets.add(socket);
     socket.on('error', () => {}).on('close', () => this.sockets.delete(socket));
-    socket.pipe(socket);
+    this.serve(socket);
   });
 
   async start(): Promise<void> {
@@ -136,6 +139,7 @@ export class Bridge {
     readonly url: string,
     readonly tlsUrl: string,
     readonly adminAddr: string,
+    private readonly metricsUrl: string,
   ) {
     for (const stream of [process.stdout!, process.stderr!]) {
       stream.setEncoding('utf8').on('data', (text: string) => (this.log += text));
@@ -196,6 +200,7 @@ control_plane_vk_path = ${JSON.stringify(options.adminVk)}
     });
     const bridge = new Bridge(
       child, directory, `wss://localhost:${ws}`, `https://localhost:${tls}`, `127.0.0.1:${admin}`,
+      `http://127.0.0.1:${metrics}/metrics`,
     );
 
     // A process ended by a signal has no exit code.
@@ -229,6 +234,18 @@ control_plane_vk_path = ${JSON.stringify(options.adminVk)}
       10_000, `bridge log line with ${JSON.stringify(parts)}`,
       () => this.lines(...parts).length > 0,
       () => this.log,
+    );
+  }
+
+  /** The counters of sessions that did not end well, those above zero. */
+  async counted(): Promise<Record<string, number>> {
+    const page = await (await fetch(this.metricsUrl)).text();
+    const counters = page.matchAll(
+      /^latticeshield_((?:truncated|stalled)_sessions|channel_errors)_total(?:\{.*\})? (\d+)$/gm,
+    );
+    return Object.fromEntries(
+      [...counters].map(([, name, value]) => [name!, Number(value)] as const)
+        .filter(([, value]) => value > 0),
     );
   }
 

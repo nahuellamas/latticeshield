@@ -53,14 +53,13 @@ session.on('message', (data) => {
   console.log('received:', new TextDecoder().decode(data));
 });
 session.on('error', (err) => console.error('session failed:', err.code, err.message));
-session.on('close', () => console.log('session closed'));
+session.on('close', ({ clean }) => console.log('session closed', clean ? 'complete' : 'cut'));
 
 const { suite, fingerprint } = await session.connect();   // rejects if it fails
 console.log(suite, fingerprint);   // 'p384-mlkem1024', 'SHA-384:…'
 
 await session.send(new TextEncoder().encode('hello'));
-
-session.close();
+await session.end();   // nothing more to send; the answer still arrives, then 'close'
 ```
 
 ### React hook
@@ -103,9 +102,10 @@ does not start with `wss://`.
 | `new PQCSession(options)` | Constructs a session — does not connect yet |
 | `connect(): Promise<PQCConnectionInfo>` | Opens the WebSocket and performs the PQC handshake. Resolves to `{ suite, fingerprint }`; rejects if it fails |
 | `send(data: Uint8Array): Promise<void>` | Encrypts and sends data. Overlapping calls are sent in call order. Anything but a `Uint8Array` (a `Buffer` is one, and so is a `Uint8Array` created in an iframe), and a `Uint8Array` whose buffer is detached, is refused with `invalid_option`, and the session goes on |
-| `recv(): Promise<Uint8Array>` | Awaits the next decrypted message (sequential reads); rejects if the session ends |
-| `close(): void` | Closes the WebSocket, releases the keys and terminates the Worker |
-| `on(event, handler)` | Subscribe: `'message'`, `'error'`, `'close'` |
+| `end(): Promise<void>` | Finishes sending, after everything given to `send()`, and keeps receiving (a half-close). Resolves once the bytes are handed to the socket; calling it again gives the same result. A later `send()` is refused with `send_finished`. See [How a session ends](#how-a-session-ends) |
+| `recv(): Promise<Uint8Array>` | Awaits the next decrypted message (sequential reads); rejects if the session ends. After the `'end'` event no message comes, so it waits until the session ends |
+| `close(): void` | Ends the session at once for the page. What was given to `send()` is still sent, then END; the keys are released and the WebSocket closes |
+| `on(event, handler)` | Subscribe: `'message'`, `'end'`, `'error'`, `'close'` |
 | `off(event, handler)` | Unsubscribe |
 | `once(event, handler)` | One-shot subscription |
 
@@ -131,13 +131,15 @@ no meaning.
 | Event | Argument | When |
 |---|---|---|
 | `'message'` | `Uint8Array` | Decrypted data arrived |
+| `'end'` | — | The bridge finished sending: all its data was delivered. The session can still send |
 | `'error'` | `PQCSessionError` | The connection or the session failed |
-| `'close'` | — | The session ended without a failure: `close()` was called, or the socket closed after the session was established |
+| `'close'` | `{ clean: boolean }` | `close()` was called, or the socket closed after the session was established. `clean` says whether both sides had finished |
 
-Each connection ends with exactly one `'error'` or one `'close'`. After it nothing
-more is sent or delivered, and `send()` and `recv()` reject. To connect again, call
-`close()` first if the session failed, then `connect()`. Key rotation is answered
-inside the worker and has no event.
+Each connection ends with exactly one `'error'` or one `'close'`, with one exception: a
+connection that was cut gives the `'error'` `tunnel_truncated` and then `'close'`. After
+that nothing more is delivered, and `send()`, `end()` and `recv()` reject. To connect
+again, call `connect()` after `'close'`; after any other `'error'`, call `close()` first.
+Key rotation is answered inside the worker and has no event.
 
 What happens to data that arrived before the end depends on how the session ended:
 
@@ -147,6 +149,36 @@ What happens to data that arrived before the end depends on how the session ende
   timeout, a message that is not binary, a crashed worker): data still being
   processed is discarded.
 
+#### How a session ends
+
+Each side says that it finished sending with an END record, authenticated like the data.
+The close of the WebSocket proves nothing by itself, whatever its code: anyone on the way
+can cause it.
+
+| What happens | Events | `clean` |
+|---|---|---|
+| Both sides finish, in any order, and the bridge closes the connection | `'end'`, `'close'` | `true` |
+| The connection closes before the bridge finished | `'error'` (`tunnel_truncated`), `'close'` | `false` |
+| The bridge had finished, but the page had not called `end()`, its END was not written yet, or the connection broke | `'end'`, `'close'` | `false` |
+| The page calls `close()` after the `'end'` event | `'end'`, `'close'` | `true` |
+| The page calls `close()` before the bridge finished | `'close'` | `false` |
+
+With `clean: false`, something may be missing: what you received, if there was no `'end'`
+event, or else what you sent. `clean: true` does not prove that the backend processed what
+it received; only an answer of your application does.
+
+`close()` reports `'close'` at once. The bridge then has five seconds to finish and close
+the connection in order. If the backend takes longer, the SDK closes the WebSocket, and the
+bridge logs and counts a truncated session. To receive a whole answer, call `end()` and wait
+for `'close'`.
+
+A tab that is closed, or a page that is left, sends no END: for the bridge that is a
+truncated session, and the backend's connection is reset.
+
+When one side has finished and no data moves for the bridge's
+`[server].half_close_idle_timeout_secs` (10 minutes by default), the bridge cuts the
+connection. If it had not finished, that is a `tunnel_truncated`.
+
 If the worker crashes, it is terminated at once, which discards the session's memory
 with the keys in it; the keys are not wiped first, as they are in every other case
 once the session has started.
@@ -155,7 +187,7 @@ once the session has started.
 
 Failures are `PQCSessionError` objects with a stable `code` and a `message` for
 people. Operations cut short by a close reject with `SessionClosedError` (code
-`SESSION_CLOSED`). The constructor throws a `PQCSessionError` with code
+`SESSION_CLOSED`); those under way when the connection is cut, with `tunnel_truncated`. The constructor throws a `PQCSessionError` with code
 `invalid_option` for a value it cannot use.
 
 | Code | What to do |
@@ -171,6 +203,7 @@ people. Operations cut short by a close reject with `SessionClosedError` (code
 | `connect_timeout` | The module did not load or the socket did not open in time: check the network, that the module can be fetched, and the bridge address, then retry or raise `connectTimeoutMs` |
 | `handshake_timeout` | Check that the URL is a LatticeShield bridge, then retry or raise `handshakeTimeoutMs` |
 | `socket_closed` | The socket closed before the session was established. Check the address, the TLS certificate and the bridge log, then retry |
+| `tunnel_truncated` | The connection closed, after the session was established, before the bridge said it had sent everything. What you received is genuine but may be incomplete: do not use it as a whole answer. Check the network and the bridge log, then connect again |
 | `server_auth_failed` | Do not retry blindly. The bridge does not hold the pinned key, or the handshake was changed on the way: verify the key with the operator |
 | `client_key_required`, `bridge_client_auth_required` | Set `[websocket].require_client_auth = false` on the bridge |
 | `bridge_no_acceptable_suite` | Allow the suite of the pinned key's algorithm in the bridge's `allowed_suites` |
@@ -178,7 +211,8 @@ people. Operations cut short by a close reject with `SessionClosedError` (code
 | `bridge_authentication_failed` | The bridge rejected the client's authentication: check its client authentication settings and its log |
 | `bridge_malformed_message`, `bridge_unknown_error` | Check the bridge log and that both sides are compatible versions |
 | `protocol_violation` | A damaged, replayed, missing or oversized record, or a message that is not binary, arrived. Check that `maxFrameSize` matches the bridge, then connect again |
-| `not_established` | Wait for `connect()` to resolve before `send()`. The session goes on |
+| `not_established` | Wait for `connect()` to resolve before `send()` or `end()`. The session goes on |
+| `send_finished` | `send()` was called after `end()`. The session goes on, but it can only receive |
 | `session_dead` | The session had already failed: connect again |
 | `internal_error` | Not expected: connect again, and report it |
 
@@ -192,20 +226,24 @@ Takes every `PQCSessionOptions` field plus:
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `autoConnect` | `boolean` | `true` | Connect on mount |
-| `maxReconnectAttempts` | `number` | `3` | 0 disables the automatic reconnect. Any positive value allows one reconnect each time an established session drops; how large it is makes no difference |
+| `maxReconnectAttempts` | `number` | `3` | 0 disables the automatic reconnect. Any positive value allows one reconnect each time an established session drops before both sides finished; how large it is makes no difference |
 
 | Field returned | Type | Description |
 |---|---|---|
 | `status` | `PQCSessionStatus` | `'idle'` \| `'connecting'` \| `'ready'` \| `'error'` \| `'closed'` |
 | `send` | `(data: Uint8Array) => Promise<void>` | Send encrypted data |
 | `lastMessage` | `Uint8Array \| null` | Most recent decrypted message |
-| `error` | `PQCSessionError \| null` | Last error, if any |
+| `error` | `PQCSessionError \| null` | Last error, if any; `connect()` and the automatic reconnect clear it |
+| `end` | `() => Promise<void>` | Finish sending and keep receiving |
+| `peerFinished` | `boolean` | The bridge finished sending on the current session |
+| `lastCloseClean` | `boolean \| null` | `clean` of the last `'close'` event, `null` before the first. It stays after a reconnect, so it still tells that something was cut |
 | `connect` | `() => void` | Manually trigger connect |
 | `disconnect` | `() => void` | Close, and cancel a pending automatic reconnect |
 
 **When the hook reconnects.** It opens a new session by itself in one case only: the
-socket of an established session closed. It does so once, one second later, unless
-`maxReconnectAttempts` is 0. It never reconnects after a failure, whatever its code,
+socket of an established session closed before both sides had finished. `status` is then
+`'closed'`, also when `error` is `tunnel_truncated`. It does so once, one second later, unless
+`maxReconnectAttempts` is 0. It never reconnects after any other failure, whatever its code,
 and that includes a failure of the reconnection itself: `status` is then `'error'` and
 your application decides whether to call `connect()`. An authentication or pinning
 failure must not be retried blindly. Your own `connect()` (which replaces an open
@@ -306,8 +344,9 @@ test:interop` runs this package's session and worker with the built WASM module 
 Node's own WebSocket against a real `latticeshield-bridge` process, with keys and
 certificate from the real `keygen` commands and a local echo server as the backend. It
 covers, for both suites: connection, echo, key rotation during a transfer, overlapping
-sends, every refusal (wrong key, wrong fingerprint, client key required, suite not
-allowed), a bridge killed during a transfer, and `fetchVK` with a one-time token. It also
+sends, a half-close in each direction, a connection cut in several ways, every refusal (wrong
+key, wrong fingerprint, client key required, suite not allowed), a bridge killed during a
+transfer, and `fetchVK` with a one-time token. It also
 covers the refusal of a page whose `Origin` the bridge does not allow.
 
 It needs Node 22.19 or later and builds nothing itself. From the root of the repository:
@@ -325,7 +364,8 @@ than its sources; a change to only a `Cargo.toml` or `Cargo.lock` is not noticed
 It does not cover a real browser: how a page or a bundler loads the worker and the module
 (in the tests the worker runs in a Node thread and the module is read from disk), the
 `Origin` a browser sends (the tests set it), Content Security Policy, the differences
-between Chrome, Firefox and Safari, or the React hook.
+between Chrome, Firefox and Safari, what a browser sends and reports when a tab is closed or
+a connection breaks, or the React hook.
 
 ---
 

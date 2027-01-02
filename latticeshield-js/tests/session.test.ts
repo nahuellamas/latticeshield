@@ -11,7 +11,7 @@ import { PQCSession } from '../src/session.js';
 import { PQCSessionError, SessionClosedError } from '../src/types.js';
 import {
   CLIENT_HELLO, FakeWebSocket, FakeWorker, KEY_FILE, KEY_HEX, SUITE,
-  answer, bad, confirmation, data, dial, establish, install, makeSession, record, rotate,
+  answer, bad, bridgeEnd, clientEnd, confirmation, data, dial, establish, install, makeSession, record, rotate,
   serverHello, settle, until, wasm, watch,
 } from './support/harness.js';
 import type { Run } from './support/harness.js';
@@ -132,7 +132,8 @@ describe('PQCSession event emitter', () => {
     session.on('close', () => calls.push(1));
     session.on('close', () => calls.push(2));
 
-    (session as unknown as { emit: (e: string) => void }).emit('close');
+    (session as unknown as { emit: (e: string, end: unknown) => void })
+      .emit('close', { clean: true });
     expect(calls).toEqual([1, 2]);
   });
 });
@@ -488,6 +489,18 @@ describe('session events', () => {
     await expectInert(run);
   });
 
+  it('tells the bridge why the handshake failed before it closes', async () => {
+    wasm.refusal = [4, 0, 0, 0, 1, 4];
+    wasm.failure = { code: 'server_auth_failed', message: 'server authentication failed' };
+    const run = await dial();
+    run.ws.open();
+    run.ws.receive(...bad);
+    expect(await run.result).toEqual(sessionError(wasm.failure.code, wasm.failure.message));
+    expect(run.ws.sent).toEqual([CLIENT_HELLO, wasm.refusal]);
+    expect(run.ws.closeCalls).toHaveLength(1);
+    await expectInert(run);
+  });
+
   it('fails the connection with the code and message of the bridge', async () => {
     wasm.failure = {
       code: 'bridge_client_auth_required',
@@ -508,8 +521,9 @@ describe('session events', () => {
     run.session.on('message', () => run.session.close());
     run.ws.receive(...data(1), ...rotate, ...data(2));
     await settle();
-    expect(run.seen).toEqual([['message', [1]], ['close']]);
-    expect(run.ws.sent).toEqual([]);
+    expect(run.seen).toEqual([['message', [1]], ['close', false]]);
+    // The answer used a sequence number before the END, so it is still written.
+    expect(run.ws.sent).toEqual([answer(1), clientEnd(2)]);
     await expectInert(run);
   });
 
@@ -609,7 +623,8 @@ describe('send', () => {
     expect(run.worker.received.at(-1)).toMatchObject({ type: 'SEAL', id: 'op-0' });
 
     run.session.close();
-    expect(run.seen).toEqual([['close']]);
+    expect(run.seen).toEqual([['close', false]]);
+    await settle();
     await expectInert(run);
   });
 
@@ -637,7 +652,8 @@ describe('send', () => {
     const run = await establish();
     run.session.close();
     await expect(run.session.send(Uint8Array.of(1))).rejects.toBeInstanceOf(SessionClosedError);
-    expect(run.ws.sent).toEqual([]);
+    await settle();
+    expect(run.ws.sent).toEqual([clientEnd(1)]);
   });
 
   it('rejects only the refused send when the module says not_established', async () => {
@@ -828,32 +844,165 @@ describe('socket end', () => {
   });
 
   it.each([
-    ['close', (ws: FakeWebSocket) => ws.drop(1006)],
-    ['error and close', (ws: FakeWebSocket) => { ws.fail(); ws.drop(1006); }],
-  ])('ends an established session cleanly after delivering its data: %s', async (_name, end) => {
+    ['close', (ws: FakeWebSocket) => ws.drop(1006), 'closed', ' (code 1006)'],
+    ['error and close', (ws: FakeWebSocket) => { ws.fail(); ws.drop(1006); }, 'closed', ' (code 1006)'],
+    ['error alone', (ws: FakeWebSocket) => ws.fail(), 'failed', ''],
+    // An orderly close of the WebSocket proves nothing: only END does.
+    ['a normal closure', (ws: FakeWebSocket) => ws.finish(), 'closed', ' (code 1000)'],
+  ])('reports an established session without END as cut, after its data: %s', async (_name, end, how, why) => {
     const run = await establish();
     const read = run.session.recv();
     run.ws.receive(...data(1));
     run.ws.receive(...data(2));
     end(run.ws);
     await expect(run.session.send(Uint8Array.of(1))).rejects.toBeInstanceOf(SessionClosedError);
-    await until(() => run.seen.length === 3);
-    expect(run.seen).toEqual([['message', [1]], ['message', [2]], ['close']]);
+    await until(() => run.seen.length === 4);
+    const message = `the WebSocket ${how} before the bridge finished sending${why}`;
+    expect(run.seen).toEqual([
+      ['message', [1]], ['message', [2]], ['error', 'tunnel_truncated', message], ['close', false],
+    ]);
     expect([...(await read)]).toEqual([1]);
     expect(run.ws.sent).toEqual([]);
     await expectInert(run);
   });
 
-  it('rejects a send whose record was not written when the socket closed', async () => {
+  it('rejects what was under way when the connection is cut', async () => {
     const run = await establish();
     const send = run.session.send(Uint8Array.of(1));
+    const end = run.session.end();
     const read = run.session.recv();
     run.ws.drop(1006);
-    await expect(send).rejects.toBeInstanceOf(SessionClosedError);
-    await expect(read).rejects.toBeInstanceOf(SessionClosedError);
+    const cut = expect.objectContaining({ name: 'PQCSessionError', code: 'tunnel_truncated' });
+    await expect(send).rejects.toEqual(cut);
+    await expect(end).rejects.toEqual(cut);
+    await expect(read).rejects.toEqual(cut);
     expect(run.ws.sent).toEqual([]);
-    expect(run.seen).toEqual([['close']]);
+    expect(run.seen.map(([type]) => type)).toEqual(['error', 'close']);
+    await expect(run.session.end()).rejects.toBeInstanceOf(SessionClosedError);
     await expectInert(run);
+  });
+
+  it('can connect again in the close event of a cut connection, not before', async () => {
+    const run = await establish();
+    let early: unknown;
+    run.session.on('error', () => {
+      early = run.session.connect().catch((e: unknown) => e);
+    });
+    run.session.on('close', () => {
+      run.session.connect().catch(() => {});
+    });
+    run.ws.drop(1006);
+    await until(() => FakeWebSocket.all.length === 2);
+    expect(await early).toEqual(new Error('connect() called in state "error"'));
+  });
+});
+
+// ── Half-close ────────────────────────────────────────────────────────────────
+
+describe('end()', () => {
+  it('sends END after everything given to send() and keeps receiving', async () => {
+    const run = await establish();
+    const sends = [1, 2].map((n) => run.session.send(Uint8Array.of(n)));
+    await run.session.end();
+    await Promise.all(sends);
+    expect(run.ws.sent).toEqual([record(1, 1), record(2, 2), clientEnd(3)]);
+
+    run.ws.receive(...data(7), ...rotate, ...data(8));
+    await until(() => run.seen.length === 2);
+    expect(run.seen).toEqual([['message', [7]], ['message', [8]]]);
+    expect(run.ws.sent).toHaveLength(3);
+    expect(run.ws.closeCalls).toEqual([]);
+  });
+
+  it('refuses a later send() with send_finished, and the session goes on', async () => {
+    const run = await establish();
+    const ended = run.session.end();
+    const refused = sessionError('send_finished', 'END was sent');
+    await expect(run.session.send(Uint8Array.of(1))).rejects.toEqual(refused);
+    await ended;
+    await expect(run.session.send(new Uint8Array(0))).rejects.toEqual(refused);
+    run.ws.receive(...data(7));
+    await until(() => run.seen.length === 1);
+    expect(run.seen).toEqual([['message', [7]]]);
+    expect(run.ws.sent).toEqual([clientEnd(1)]);
+  });
+
+  it('sends one END however often it is called', async () => {
+    const run = await establish();
+    await Promise.all([run.session.end(), run.session.end()]);
+    await run.session.end();
+    expect(run.ws.sent).toEqual([clientEnd(1)]);
+  });
+
+  it('rejects before the session is established, and after it closed or failed', async () => {
+    const early = sessionError('not_established', 'the session is not established yet');
+    await expect(makeSession().end()).rejects.toEqual(early);
+    const run = await dial();
+    await expect(run.session.end()).rejects.toEqual(early);
+    run.ws.open();
+    run.ws.receive(...serverHello);
+    await run.result;
+    run.ws.receive(...bad);
+    await until(() => run.seen.length === 1);
+    await expect(run.session.end()).rejects.toMatchObject({ code: 'protocol_violation' });
+    run.session.close();
+    await expect(run.session.end()).rejects.toBeInstanceOf(SessionClosedError);
+    expect(run.ws.sent).toEqual([CLIENT_HELLO, confirmation]);
+  });
+});
+
+describe('end event', () => {
+  it('follows the data of the bridge, and the session can still send', async () => {
+    const run = await establish();
+    run.ws.receive(...data(1), ...bridgeEnd);
+    await until(() => run.seen.length === 2);
+    expect(run.seen).toEqual([['message', [1]], ['end']]);
+    await run.session.send(Uint8Array.of(5));
+    expect(run.ws.sent).toEqual([record(1, 5)]);
+    expect(run.ws.closeCalls).toEqual([]);
+  });
+
+  /** Who finishes first does not matter. */
+  it.each([true, false])('both directions finished is a clean close (bridge first: %s)', async (bridgeFirst) => {
+    const run = await establish();
+    if (bridgeFirst) {
+      run.ws.receive(...bridgeEnd);
+      await settle();
+    }
+    await run.session.end();
+    if (!bridgeFirst) run.ws.receive(...bridgeEnd);
+    const read = expect(run.session.recv()).rejects.toBeInstanceOf(SessionClosedError);
+    run.ws.finish();
+    await until(() => run.seen.length === 2);
+    expect(run.seen).toEqual([['end'], ['close', true]]);
+    await read;
+    expect(run.ws.sent).toEqual([clientEnd(1)]);
+    await expectInert(run);
+  });
+
+  it.each([
+    ['this side had not finished', false, (ws: FakeWebSocket) => ws.finish()],
+    ['the connection broke', true, (ws: FakeWebSocket) => ws.drop(1006)],
+    ['the connection failed', true, (ws: FakeWebSocket) => { ws.fail(); ws.drop(1006); }],
+  ])('a close after the bridge finished is not clean when %s', async (_name, finished, end) => {
+    const run = await establish();
+    if (finished) await run.session.end();
+    run.ws.receive(...bridgeEnd);
+    end(run.ws);
+    await until(() => run.seen.length === 2);
+    expect(run.seen).toEqual([['end'], ['close', false]]);
+    await expectInert(run);
+  });
+
+  it('is not clean when END was not written before the connection closed', async () => {
+    const run = await establish();
+    run.ws.receive(...bridgeEnd);
+    await until(() => run.seen.length === 1);
+    const ended = run.session.end();
+    run.ws.finish();
+    await expect(ended).rejects.toBeInstanceOf(SessionClosedError);
+    expect(run.seen).toEqual([['end'], ['close', false]]);
+    expect(run.ws.sent).toEqual([]);
   });
 });
 
@@ -861,15 +1010,77 @@ describe('socket end', () => {
 
 describe('close()', () => {
   it('closes the socket and releases the wasm session once', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const run = await establish();
     const send = run.session.send(Uint8Array.of(1));
     run.session.close();
     run.session.close();
-    await expect(send).rejects.toMatchObject({ code: 'SESSION_CLOSED' });
-    expect(run.seen).toEqual([['close']]);
+    expect(run.seen).toEqual([['close', false]]);
+    expect(run.ws.closeCalls).toEqual([]); // not before the END
+    await send; // given to send() before close(): it is delivered
+    await expectReleased(run);
+    expect(run.ws.sent).toEqual([record(1, 1), clientEnd(2)]);
+    // The bridge has five seconds to finish and close in order.
+    vi.advanceTimersByTime(4_999);
+    expect(run.ws.closeCalls).toEqual([]);
+    vi.advanceTimersByTime(1);
     expect(run.ws.closeCalls).toEqual([[1000, 'client requested']]);
-    expect(run.ws.sent).toEqual([]);
     await expectInert(run);
+  });
+
+  it('leaves the closing of the socket to a bridge that finishes in time', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const run = await establish();
+    run.session.close();
+    await settle();
+    expect(run.ws.sent).toEqual([clientEnd(1)]);
+    run.ws.receive(...data(1), ...bridgeEnd);
+    run.ws.finish();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(run.ws.closeCalls).toEqual([]);
+    expect(run.seen).toEqual([['close', false]]);
+    await expectInert(run);
+  });
+
+  it('sends END once after end(), and is clean only when the bridge had finished', async () => {
+    for (const [bridgeFinished, ended] of [[true, true], [true, false], [false, true]] as const) {
+      install();
+      const run = await establish();
+      if (bridgeFinished) run.ws.receive(...bridgeEnd);
+      await settle();
+      if (ended) void run.session.end();
+      run.session.close();
+      expect(run.seen.at(-1)).toEqual(['close', bridgeFinished]);
+      await settle();
+      expect(run.ws.sent).toEqual([clientEnd(1)]);
+      await expectInert(run);
+    }
+  });
+
+  it('delivers nothing that arrives after it', async () => {
+    const run = await establish();
+    run.ws.receive(...data(1), ...bridgeEnd);
+    run.session.close();
+    run.ws.receive(...data(2));
+    await settle();
+    expect(run.seen).toEqual([['close', false]]);
+    await expectInert(run);
+  });
+
+  it.each([
+    ['the connection breaks', (run: Run) => run.ws.drop(1006)],
+    ['the worker crashes', (run: Run) => run.worker.crash('gone')],
+    ['the module refuses', () => { wasm.sealError = 'internal_error: internal error'; }],
+  ])('rejects a send that cannot be written because %s', async (_name, breaks) => {
+    const run = await establish();
+    const send = run.session.send(Uint8Array.of(1));
+    run.session.close();
+    breaks(run);
+    await expect(send).rejects.toBeInstanceOf(SessionClosedError);
+    await settle();
+    expect(run.ws.sent).toEqual([]);
+    expect(run.ws.closeCalls).toEqual([[1000, 'client requested']]);
+    expect(run.seen).toEqual([['close', false]]);
   });
 
   it('during the handshake rejects connect() and releases everything', async () => {
@@ -877,7 +1088,7 @@ describe('close()', () => {
     run.ws.open();
     run.session.close();
     expect(await run.result).toBeInstanceOf(SessionClosedError);
-    expect(run.seen).toEqual([['close']]);
+    expect(run.seen).toEqual([['close', false]]);
     expect(run.ws.closeCalls).toEqual([[1000, 'client requested']]);
     await expectInert(run);
   });
@@ -896,7 +1107,7 @@ describe('close()', () => {
       await settle();
       expect(FakeWorker.all[0]!.terminated).toBe(1);
       expect(FakeWebSocket.all).toHaveLength(0);
-      expect(seen).toEqual([['close']]);
+      expect(seen).toEqual([['close', false]]);
     },
   );
 
@@ -924,7 +1135,7 @@ describe('close()', () => {
     expect([...wasm.sessions[1]!.pinnedKey]).toEqual([...KEY_FILE]);
     expect(wasm.sessions.map((s) => s.freed)).toEqual([1, 0]);
     expect(FakeWorker.all.map((w) => w.terminated)).toEqual([1, 0]);
-    expect(first.seen).toEqual([['close']]);
+    expect(first.seen).toEqual([['close', false]]);
   });
 });
 
@@ -949,6 +1160,7 @@ describe('worker boundary', () => {
     START: ['maxFrameSize', 'pinnedKey'],
     PUSH: ['bytes'],
     SEAL: ['data', 'id'],
+    END: ['id'],
     CLOSE: [],
   };
   const TO_PAGE: Record<string, string[]> = {
@@ -956,6 +1168,7 @@ describe('worker boundary', () => {
     SEND: ['bytes'],
     ESTABLISHED: ['fingerprint', 'suite'],
     DATA: ['bytes'],
+    ENDED: [],
     SEALED: ['id', 'record'],
     SEAL_ERR: ['code', 'id', 'message'],
     FAILED: ['code', 'message'],
@@ -971,7 +1184,9 @@ describe('worker boundary', () => {
     await run.session.send(Uint8Array.of(1));
     wasm.sealError = 'not_established: too early';
     await run.session.send(Uint8Array.of(1)).catch(() => {});
-    run.ws.receive(...data(2), ...rotate, ...bad);
+    wasm.sealError = null;
+    await run.session.end();
+    run.ws.receive(...data(2), ...rotate, ...bridgeEnd, ...bad);
     await until(() => run.worker.terminated === 1);
 
     // Every type is exercised, and each message is checked, not only the last of its type.

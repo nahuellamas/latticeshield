@@ -23,6 +23,7 @@ declare module 'latticeshield-wasm' {
     | { type: 'send'; bytes: Uint8Array }
     | { type: 'established'; suite: string; fingerprint: string }
     | { type: 'data'; bytes: Uint8Array }
+    | { type: 'end' }
     | { type: 'error'; code: string; message: string };
 
   /** Protocol v2 client session. Holds every key of the connection. */
@@ -42,15 +43,23 @@ declare module 'latticeshield-wasm' {
 
     /**
      * Processes bytes from the socket, in any fragmentation. Does not throw when the
-     * session fails: an `error` event is then the last one and the session is dead.
+     * session fails: an `error` event is then the last one and the session is dead. An
+     * `end` event says that the bridge finished sending.
      */
     push(bytes: Uint8Array): WasmSessionEvent[];
 
     /**
      * Encrypts application data into the bytes to send (none for empty data).
-     * @throws `Error("code: message")`; `not_established` leaves the session usable
+     * @throws `Error("code: message")`; `not_established` and `send_finished` leave the
+     *   session usable
      */
     seal(data: Uint8Array): Uint8Array;
+
+    /**
+     * Finishes sending: returns the END record to send. Receiving goes on.
+     * @throws as `seal`; `send_finished` when called again
+     */
+    end(): Uint8Array;
 
     /** Releases the session and wipes its keys. */
     free(): void;

@@ -53,7 +53,7 @@ fn make_ctx(identity: &ServerIdentity, config: &ValidConfig) -> SessionContext {
     SessionContext {
         handshake: Arc::new(session::server_config(config, identity, None).unwrap()),
         listener: "ws",
-        half_close: false,
+        half_close: true,
         drain_stall_limit: session::DRAIN_STALL_LIMIT,
         metrics_state: MetricsState::new(),
         rotate_tx: Arc::new(rotate_tx),

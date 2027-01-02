@@ -89,7 +89,10 @@ scope.addEventListener('message', ({ data: msg }) => {
       enqueue(() => handlePush(msg.bytes));
       break;
     case 'SEAL':
-      enqueue(() => handleSeal(msg.id, msg.data));
+      enqueue(() => handleSeal(msg.id, (wasm) => wasm.seal(msg.data)));
+      break;
+    case 'END':
+      enqueue(() => handleSeal(msg.id, (wasm) => wasm.end()));
       break;
     case 'CLOSE':
       enqueue(() => {
@@ -144,6 +147,9 @@ function handlePush(bytes: Uint8Array): void {
       case 'data':
         post({ type: 'DATA', bytes: event.bytes });
         break;
+      case 'end':
+        post({ type: 'ENDED' });
+        break;
       case 'error': // always the last event
         fail(event.code as PQCSessionErrorCode, event.message);
         break;
@@ -151,15 +157,16 @@ function handlePush(bytes: Uint8Array): void {
   }
 }
 
-function handleSeal(id: string, data: Uint8Array): void {
+/** Answers SEAL and END with the record that `seal` returns. */
+function handleSeal(id: string, seal: (wasm: WasmClientSession) => Uint8Array): void {
   if (session === null) return; // FAILED or CLOSED rejects every pending send
 
   let record: Uint8Array;
   try {
-    record = session.seal(data);
+    record = seal(session);
   } catch (e) {
     const { code, message } = parseWasmError(e);
-    if (code === 'not_established') {
+    if (code === 'not_established' || code === 'send_finished') {
       post({ type: 'SEAL_ERR', id, code, message });
     } else {
       fail(code, message); // the wasm session is dead

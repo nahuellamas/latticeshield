@@ -12,7 +12,7 @@ import { PQCSession } from '../src/session.js';
 import type { PQCSessionOptions } from '../src/types.js';
 import { fetchVK } from '../src/vk.js';
 import {
-  Bridge, BRIDGE_BIN, CLI_BIN, EchoBackend, keygen, run, temporaryDirectory, until, within,
+  Backend, Bridge, BRIDGE_BIN, CLI_BIN, keygen, run, temporaryDirectory, until, within,
   type BridgeOptions,
 } from './support/bridge.js';
 import { ThreadWorker } from './support/thread-worker.js';
@@ -33,9 +33,11 @@ const ORIGIN = 'https://app.example.com';
 class PageWebSocket extends WebSocket {
   static opened = 0;
   static origin = ORIGIN;
+  static last: PageWebSocket;
   constructor(url: string) {
     super(url, { headers: { Origin: PageWebSocket.origin } } as never);
     PageWebSocket.opened += 1;
+    PageWebSocket.last = this;
   }
 }
 
@@ -68,14 +70,14 @@ beforeAll(async () => {
 });
 afterAll(() => files.remove());
 
-let backend: EchoBackend;
+let backend: Backend;
 let bridges: Bridge[];
 let sessions: PQCSession[];
 
 beforeEach(async () => {
   [bridges, sessions] = [[], []];
   PageWebSocket.origin = ORIGIN;
-  backend = new EchoBackend();
+  backend = new Backend();
   await backend.start();
 });
 afterEach(() => {
@@ -88,8 +90,10 @@ afterEach(() => {
 /** What the application sees of one session. */
 class Client {
   readonly session: PQCSession;
-  /** 'close', or 'error' and the code, in order. */
+  /** 'close' and whether it was clean, or 'error' and the code, in order. */
   readonly ends: string[] = [];
+  /** How often the bridge said that it finished, and how much had arrived then. */
+  readonly finishedAt: number[] = [];
   private readonly chunks: Uint8Array[] = [];
   received = 0;
 
@@ -104,7 +108,8 @@ class Client {
       this.received += bytes.length;
     });
     this.session.on('error', (e) => this.ends.push(`error ${e.code}`));
-    this.session.on('close', () => this.ends.push('close'));
+    this.session.on('end', () => this.finishedAt.push(this.received));
+    this.session.on('close', ({ clean }) => this.ends.push(`close clean=${clean}`));
   }
 
   connect(): ReturnType<PQCSession['connect']> {
@@ -113,6 +118,36 @@ class Client {
 
   send(bytes: Uint8Array): Promise<void> {
     return this.settles(10_000, `send() of ${bytes.length} bytes`, this.session.send(bytes));
+  }
+
+  end(): Promise<void> {
+    return this.settles(10_000, 'end()', this.session.end());
+  }
+
+  async closed(): Promise<void> {
+    await until(
+      10_000, 'the close event',
+      () => this.ends.some((end) => end.startsWith('close')), () => this.bridge.log,
+    );
+  }
+
+  /**
+   * Requires that both directions finished: one 'end' event after `received` bytes, a clean
+   * close, the bridge's line about it and nothing counted.
+   */
+  async finishedCleanly(received: number): Promise<void> {
+    await this.closed();
+    expect(this.finishedAt).toEqual([received]);
+    expect(this.ends).toEqual(['close clean=true']);
+    await this.bridge.logged('los dos sentidos terminaron con END', 'INFO', 'listener=ws');
+    expect(await this.bridge.counted()).toEqual({});
+  }
+
+  /** Requires that the connection was reported as cut, once, and closed. */
+  async cut(): Promise<void> {
+    await this.closed();
+    expect(this.finishedAt).toEqual([]);
+    expect(this.ends).toEqual(['error tunnel_truncated', 'close clean=false']);
   }
 
   /** `within`, with the bridge log in the failure. */
@@ -142,9 +177,14 @@ class Client {
     // An array that send() detached is empty, and "nothing" would arrive at once.
     expect(expected.length).toBeGreaterThan(0);
     await this.receivedAtLeast(expected.length);
+    this.holds(expected);
+  }
+
+  /** Requires exactly `expected` as what was received until now. */
+  holds(expected: Uint8Array): void {
     expect(this.received).toBe(expected.length);
     // Not toEqual: its report of two different megabytes is of no use.
-    expect(Buffer.concat(this.chunks).equals(expected), 'the echo is what was sent').toBe(true);
+    expect(Buffer.concat(this.chunks).equals(expected), 'the bytes are what was sent').toBe(true);
   }
 }
 
@@ -246,7 +286,10 @@ describe.each(SUITES)('$suite', ({ suite, algorithm }) => {
   it('refuses a bridge that does not hold the pinned key', async () => {
     const bridge = await startBridge();
     await client(bridge, { serverVkFile: vkFile(algorithm, 'other') }).refused('server_auth_failed');
-    await bridge.logged('el peer cerro durante el handshake', 'listener=ws');
+    // The SDK says why it leaves, and the bridge logs it.
+    await bridge.logged(
+      'handshake PQC fallido: peer reported AuthenticationFailed', 'WARN', 'listener=ws',
+    );
     expect(bridge.lines('handshake PQC completado')).toEqual([]);
     expect(backend.connections).toBe(0);
   });
@@ -266,8 +309,9 @@ describe.each(SUITES)('$suite', ({ suite, algorithm }) => {
   it('fails when the WebSocket listener requires a client key', async () => {
     const bridge = await startBridge({ clientVk: join(keyDir(algorithm), 'client.vk') });
     await client(bridge).refused('client_key_required');
-    // The browser session leaves without saying why, so this is all the bridge can log.
-    await bridge.logged('el peer cerro durante el handshake', 'listener=ws');
+    await bridge.logged(
+      'handshake PQC fallido: peer reported ClientAuthRequired', 'WARN', 'listener=ws',
+    );
     expect(bridge.lines('handshake PQC completado')).toEqual([]);
     expect(backend.connections).toBe(0);
   });
@@ -292,13 +336,114 @@ describe.each(SUITES)('$suite', ({ suite, algorithm }) => {
     })().catch((e: unknown) => e);
     bridge.kill();
 
-    await until(10_000, 'the end of the session', () => c.ends.length > 0, () => bridge.log);
-    expect(c.ends).toEqual(['close']);
+    await c.cut();
     expect(c.received).toBeLessThan(64 * (64 << 10));
     await c.settles(1_000, 'the sends under way', settled);
-    const closed = { code: 'SESSION_CLOSED' };
-    expect(await c.settles(1_000, 'recv()', reader)).toMatchObject(closed);
-    await expect(c.send(Uint8Array.of(1))).rejects.toMatchObject(closed);
+    expect(await c.settles(1_000, 'recv()', reader)).toMatchObject({ code: 'tunnel_truncated' });
+    await expect(c.send(Uint8Array.of(1))).rejects.toMatchObject({ code: 'SESSION_CLOSED' });
+  });
+
+  it('half-closes and still receives a large reply', async () => {
+    const bridge = await startBridge({ rotateEveryBytes: 1 << 20 });
+    const reply = random(5_000_000);
+    const request: Buffer[] = [];
+    backend.serve = (socket) => {
+      // Answers only once it has seen the end of the request.
+      socket.on('data', (chunk) => request.push(chunk)).on('end', () => socket.end(reply));
+    };
+    const c = client(bridge);
+    await c.connect();
+    const sent = random(300_000);
+    void c.send(sent);
+    await c.end();
+    await expect(c.send(Uint8Array.of(1))).rejects.toMatchObject({ code: 'send_finished' });
+    await c.finishedCleanly(reply.length);
+    c.holds(reply);
+    expect(Buffer.concat(request).equals(sent), 'the request is what was sent').toBe(true);
+  });
+
+  it('goes on sending after the backend finished', async () => {
+    const bridge = await startBridge();
+    const upload: Buffer[] = [];
+    let uploaded = false;
+    backend.serve = (socket) => {
+      socket.end('reply');
+      socket.on('data', (chunk) => upload.push(chunk)).on('end', () => (uploaded = true));
+    };
+    const c = client(bridge);
+    await c.connect();
+    await until(10_000, "the 'end' event", () => c.finishedAt.length > 0, () => bridge.log);
+    c.holds(new TextEncoder().encode('reply'));
+    const sent = random(1_000_000);
+    await c.send(sent);
+    expect(c.ends).toEqual([]);
+    await c.end();
+    await c.finishedCleanly(5);
+    await until(10_000, 'the end of the upload', () => uploaded, () => bridge.log);
+    expect(Buffer.concat(upload).equals(sent), 'the upload is what was sent').toBe(true);
+  });
+
+  it('reports a bridge that is killed before the reply to a half-closed session', async () => {
+    const bridge = await startBridge();
+    backend.serve = (socket) => {
+      socket.write('partial');
+      socket.resume();
+    };
+    const c = client(bridge);
+    await c.connect();
+    await c.end();
+    await c.receivedAtLeast(7);
+    bridge.kill();
+    await c.cut();
+  });
+
+  it('reports a cut when the WebSocket closes in order but without END', async () => {
+    const bridge = await startBridge();
+    // The backend fails, so the bridge cannot say that the reply is complete.
+    backend.serve = (socket) => {
+      socket.write('partial', () => setTimeout(() => socket.resetAndDestroy(), 200));
+    };
+    const c = client(bridge);
+    await c.connect();
+    await c.cut();
+    expect(c.received).toBe(7);
+    expect(await bridge.counted()).toEqual({}); // a failed backend is no cut tunnel
+  });
+
+  it('reports a cut to both sides when the socket closes under the session', async () => {
+    const bridge = await startBridge();
+    const c = client(bridge);
+    await c.connect();
+    await c.send(Uint8Array.of(1));
+    await c.receivedAtLeast(1);
+    PageWebSocket.last.close(); // as a tab that goes away
+    await c.cut();
+    await bridge.logged('sesion truncada', 'WARN', 'listener=ws');
+    expect(await bridge.counted()).toEqual({ truncated_sessions: 1 });
+  });
+
+  it('close() is a clean end for a backend that then finishes', async () => {
+    const bridge = await startBridge();
+    let received = 0;
+    let failed: unknown;
+    let finished = false;
+    backend.serve = (socket) => {
+      socket.on('data', (chunk) => (received += chunk.length))
+        .on('error', (e) => (failed = e))
+        .on('end', () => {
+          finished = true;
+          socket.end('nobody reads this');
+        });
+    };
+    const c = client(bridge);
+    await c.connect();
+    void c.send(random(1_000_000));
+    c.session.close();
+    expect(c.ends).toEqual(['close clean=false']); // the bridge had not finished
+    await bridge.logged('los dos sentidos terminaron con END', 'INFO', 'listener=ws');
+    expect([received, finished, failed]).toEqual([1_000_000, true, undefined]);
+    expect(await bridge.counted()).toEqual({});
+    expect(c.received).toBe(0);
   });
 
   it('connects with the key file fetchVK downloads, once per token', async () => {

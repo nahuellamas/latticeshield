@@ -21,9 +21,9 @@
 //! Cierre: cuando un lado cierra, lo pendiente para el otro se entrega dentro de
 //! [`DRAIN_TIMEOUT`] y la sesion termina (con half-close, ver [`DRAIN_STALL_LIMIT`]).
 //!
-//! Half-close ([`SessionContext::half_close`], the TCP listener). The relay has the same
-//! shape as the native client's (`client_session::run_relay`); here the plain side is the
-//! backend. Each direction ends on its own:
+//! Half-close ([`SessionContext::half_close`], the TCP and WebSocket listeners). The relay
+//! has the same shape as the native client's (`client_session::run_relay`); here the plain
+//! side is the backend. Each direction ends on its own:
 //!   - backend EOF: every byte read, then one END for the client ("local finished");
 //!   - END from the client: every byte before it, then the write half of the backend
 //!     connection is shut ("peer finished"). Any later byte is a protocol error.
@@ -95,8 +95,8 @@ pub struct SessionContext {
     pub listener: &'static str,
     /// Whether this listener uses the END record: the end of each direction travels
     /// through the tunnel, and a tunnel that ends without the peer's END is a
-    /// truncation. `false`: the first close ends the session, no END is ever sent and
-    /// a received one is a protocol error.
+    /// truncation. `false`, which no listener uses: the first close ends the session, no
+    /// END is ever sent and a received one is a protocol error.
     pub half_close: bool,
     /// [`DRAIN_STALL_LIMIT`]; tests use a shorter one. Not used without `half_close`.
     pub drain_stall_limit: time::Duration,
@@ -481,7 +481,7 @@ where
             // records are still read (and dropped) until it closes: closing with unread
             // bytes would reset the connection and lose that data.
             st.client_shut = true;
-            let _ = client_w.shutdown().await;
+            let _ = time::timeout(DRAIN_TIMEOUT, client_w.shutdown()).await;
         }
         if let Some(ending) = ending(&st) {
             break 'relay ending;
@@ -665,7 +665,9 @@ where
     let mut result = Ok(());
     match ending {
         Ending::Clean => {
-            info!(%peer, %listener, "sesion finalizada: los dos sentidos terminaron con END")
+            info!(%peer, %listener, "sesion finalizada: los dos sentidos terminaron con END");
+            // A WebSocket says goodbye with a close frame, which needs room in the tunnel.
+            let _ = time::timeout(DRAIN_TIMEOUT, client_w.shutdown()).await;
         }
         Ending::Truncated(why) => {
             count_truncated_session(&ctx.metrics_state);

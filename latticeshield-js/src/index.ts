@@ -11,6 +11,7 @@ export type { UsePQCSessionOptions, UsePQCSessionResult } from './hooks/usePQCSe
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 export type {
+  PQCCloseInfo,
   PQCConnectionInfo,
   PQCSessionErrorCode,
   PQCSessionOptions,

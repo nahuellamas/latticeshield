@@ -7,11 +7,12 @@
 //! `cargo test --release -p latticeshield-wasm --test session_v2 -- --ignored`.
 #![cfg(not(target_arch = "wasm32"))]
 
-use latticeshield_crypto::channel::{complete_frame_len, KEY_ROTATE_FRAME_LEN};
-use latticeshield_crypto::handshake_v2::{server_respond, ServerConfig, ServerNext};
+use latticeshield_crypto::channel::{complete_frame_len, END_FRAME_LEN, KEY_ROTATE_FRAME_LEN};
+use latticeshield_crypto::handshake_v2::{server_respond, ClientConfig, ServerConfig, ServerNext};
 use latticeshield_crypto::keyfile::{encode_signing_key, encode_verifying_key, fingerprint};
 use latticeshield_crypto::sig::SigningKey;
 use latticeshield_crypto::suite::SuiteId;
+use latticeshield_crypto::transport::{client_handshake, Established, TransportError};
 use latticeshield_crypto::wire::{
     server_hello_signed_len, ClientHello, ErrorFrame, ErrorReason, MessageType, HEADER_LEN,
 };
@@ -155,6 +156,31 @@ fn assert_fails(s: &mut ClientSession, bytes: &[u8], code: &str) -> String {
     assert_fails_after(s, bytes, &[], code)
 }
 
+/// What the session sends before it fails the handshake with `reason`.
+fn refusal(reason: ErrorReason) -> SessionEvent {
+    SessionEvent::Send(ErrorFrame { reason }.encode().unwrap())
+}
+
+/// [`assert_fails`] during the handshake: the bridge is told `reason` first.
+#[track_caller]
+fn assert_refuses(s: &mut ClientSession, bytes: &[u8], code: &str, reason: ErrorReason) {
+    assert_fails_after(s, bytes, &[refusal(reason)], code);
+}
+
+fn run<F: std::future::Future>(f: F) -> F::Output {
+    let rt = tokio::runtime::Builder::new_current_thread().build();
+    rt.unwrap().block_on(f)
+}
+
+/// The handshake of the native client against a bridge that answers `reply`, with the key
+/// and the random bytes of [`begin`], and everything it wrote.
+fn native(suite: SuiteId, reply: &[u8]) -> (Result<Established, TransportError>, Vec<u8>) {
+    let config = ClientConfig::new(vec![suite], key(suite, 7).verifying_key(), None).unwrap();
+    let mut stream = tokio::io::join(reply, Vec::new());
+    let result = run(client_handshake(&mut stream, &config, &mut rng(1), MAX));
+    (result, stream.into_inner().1)
+}
+
 /// Nothing is sealed, opened or answered any more: one error event, or a failed `seal`.
 #[track_caller]
 fn assert_dead(s: &mut ClientSession) {
@@ -165,6 +191,7 @@ fn assert_dead(s: &mut ClientSession) {
         };
         assert_eq!(e.code(), "session_dead");
         assert_eq!(s.seal(b"x").unwrap_err().code(), "session_dead");
+        assert_eq!(s.end().unwrap_err().code(), "session_dead");
     }
 }
 
@@ -495,7 +522,8 @@ fn server_hello_signed_with_another_key_is_refused() {
     for suite in [S1, S2] {
         let (mut s, m1) = begin(suite);
         let (m2, _) = respond(suite, 8, &m1);
-        assert_fails(&mut s, &m2, "server_auth_failed");
+        let reason = ErrorReason::AuthenticationFailed;
+        assert_refuses(&mut s, &m2, "server_auth_failed", reason);
     }
 }
 
@@ -505,10 +533,12 @@ fn genuine_server_hello_of_another_session_is_refused() {
         // Same bridge key and suite, answering another ClientHello.
         let (_, m1) = ClientSession::start(&pinned(suite), MAX, &mut rng(9)).unwrap();
         let (m2, _) = respond(suite, 7, &m1);
-        assert_fails(&mut begin(suite).0, &m2, "server_auth_failed");
+        let reason = ErrorReason::AuthenticationFailed;
+        assert_refuses(&mut begin(suite).0, &m2, "server_auth_failed", reason);
         // A suite this build knows but this session did not offer.
         let (m2, _) = respond(other, 7, &begin(other).1);
-        assert_fails(&mut begin(suite).0, &m2, "protocol_violation");
+        let reason = ErrorReason::NoAcceptableSuite;
+        assert_refuses(&mut begin(suite).0, &m2, "protocol_violation", reason);
     }
 }
 
@@ -546,10 +576,14 @@ fn tampered_server_hello_sweep(every_byte: bool) {
             bad[i] ^= 1;
             let (mut s, _) = begin(suite);
             let events = push(&mut s, &bad);
-            let [SessionEvent::Error(e)] = &events[..] else {
+            let [SessionEvent::Send(frame), SessionEvent::Error(e)] = &events[..] else {
                 panic!("byte {i}: {events:?}");
             };
             assert_eq!(e.code(), code, "byte {i}: {e}");
+            // The bridge is told what the native client tells it.
+            let (result, written) = native(suite, &bad);
+            assert!(result.is_err(), "byte {i}");
+            assert_eq!(written, [&m1[..], frame].concat(), "byte {i}");
             assert_dead(&mut s);
         });
     }
@@ -680,14 +714,17 @@ fn bridge_error_frame_gives_the_code_of_its_reason() {
 fn bridge_that_requires_a_client_key_is_refused() {
     for suite in [S1, S2] {
         // The demand counts only from the bridge that holds the pinned key.
-        for (tag, code) in [(7, "client_key_required"), (8, "server_auth_failed")] {
+        for (tag, code, reason) in [
+            (7, "client_key_required", ErrorReason::ClientAuthRequired),
+            (8, "server_auth_failed", ErrorReason::AuthenticationFailed),
+        ] {
             let (mut s, m1) = begin(suite);
             let accepted = Some(vec![key(suite, 20).verifying_key()]);
             let config = ServerConfig::new(vec![suite], key(suite, tag), accepted).unwrap();
             let m2 = server_respond(&config, &m1, &mut rng(2))
                 .unwrap()
                 .server_hello;
-            assert_fails(&mut s, &m2, code);
+            assert_refuses(&mut s, &m2, code, reason);
         }
     }
 }
@@ -698,7 +735,8 @@ fn unexpected_frame_type_is_a_protocol_violation() {
         // Our own hello sent back, a DATA record and an unknown type in the handshake.
         let (_, m1) = begin(suite);
         for bytes in [&m1[..], &[3, 0, 0, 0, 0], &[7, 0, 0, 0, 0]] {
-            assert_fails(&mut begin(suite).0, bytes, "protocol_violation");
+            let reason = ErrorReason::MalformedMessage;
+            assert_refuses(&mut begin(suite).0, bytes, "protocol_violation", reason);
         }
         // Unknown record types, and a second server hello.
         for t in [0x00, 0x05, 0x99] {
@@ -714,27 +752,158 @@ fn unexpected_frame_type_is_a_protocol_violation() {
     }
 }
 
-/// The session gives END no meaning yet: it ends as an unknown record type does.
+// ── END ──────────────────────────────────────────────────────────────────────
+
+fn end(ch: &mut EncryptedChannel) -> Vec<u8> {
+    let mut out = Vec::new();
+    ch.seal_end(&mut out).unwrap();
+    out
+}
+
+/// The bridge's END gives one `end` event after the data before it, and the session goes
+/// on sending.
 #[test]
-fn end_record_is_a_protocol_violation() {
-    let end = |bridge: &mut EncryptedChannel| {
-        let mut out = Vec::new();
-        bridge.seal_end(&mut out).unwrap();
-        out
-    };
+fn bridge_end_gives_an_end_event_and_the_session_goes_on_sending() {
     for suite in [S1, S2] {
-        // As the first record, whole and in two calls.
+        for (before, cut) in [(&b""[..], 0), (b"", 28), (b"one", 0)] {
+            let (mut s, mut bridge) = established(suite);
+            let mut wire = Vec::new();
+            let mut want = Vec::new();
+            if !before.is_empty() {
+                wire = record(&mut bridge, before);
+                want.push(data(before));
+            }
+            wire.extend(end(&mut bridge));
+            want.push(SessionEvent::End);
+            assert_eq!(push(&mut s, &wire[..cut]), []);
+            assert_eq!(push(&mut s, &wire[cut..]), want);
+            assert_eq!(push(&mut s, b""), []);
+
+            let up = s.seal(b"up").unwrap();
+            assert_eq!(open(&mut bridge, &up), [b"up".to_vec()]);
+            let up = s.end().unwrap();
+            assert!(matches!(bridge.open_frame(&up), Ok(FrameResult::End)));
+        }
+    }
+}
+
+/// Nothing may follow the bridge's END, not even one byte of a record.
+#[test]
+fn anything_after_the_bridge_end_is_a_protocol_violation() {
+    for suite in [S1, S2] {
+        // The bridge's own channel refuses to seal after its END, so the records come from
+        // a second bridge of the same session that has not finished.
+        let later = |sealed: fn(&mut EncryptedChannel) -> Vec<u8>| {
+            let mut other = established(suite).1;
+            record(&mut other, b"in place of the END");
+            sealed(&mut other)
+        };
+        for (what, tail) in [
+            ("DATA", later(|ch| record(ch, b"late"))),
+            ("KEY_ROTATE", later(|ch| rotate(ch, 1))),
+            ("END", later(end)),
+            ("one byte", vec![1]),
+            ("an error frame", vec![4, 0, 0, 0, 1, 4]),
+        ] {
+            // In the same call, where the END is still reported, and in the next one.
+            let (mut s, mut bridge) = established(suite);
+            let wire = [end(&mut bridge), tail.clone()].concat();
+            let message =
+                assert_fails_after(&mut s, &wire, &[SessionEvent::End], "protocol_violation");
+            assert!(
+                message.contains("already sent its END"),
+                "{what}: {message}"
+            );
+            let (mut s, mut bridge) = established(suite);
+            assert_eq!(push(&mut s, &end(&mut bridge)), [SessionEvent::End]);
+            assert_fails(&mut s, &tail, "protocol_violation");
+        }
+    }
+}
+
+/// An END that does not authenticate finishes nothing.
+#[test]
+fn forged_bridge_end_is_a_protocol_violation() {
+    for suite in [S1, S2] {
+        for i in 0..END_FRAME_LEN {
+            let (mut s, mut bridge) = established(suite);
+            let mut wire = end(&mut bridge);
+            wire[i] ^= 0x80;
+            assert_fails(&mut s, &wire, "protocol_violation");
+        }
+    }
+}
+
+/// `end` returns one END record; the session seals nothing more and goes on receiving,
+/// without answering rotations.
+#[test]
+fn end_finishes_sending_and_the_session_goes_on_receiving() {
+    for suite in [S1, S2] {
         let (mut s, mut bridge) = established(suite);
-        let message = assert_fails(&mut s, &end(&mut bridge), "protocol_violation");
-        assert!(message.contains("unexpected END record"), "{message}");
-        let (mut s, mut bridge) = established(suite);
-        let wire = end(&mut bridge);
-        assert_eq!(push(&mut s, &wire[..28]), []);
-        assert_fails(&mut s, &wire[28..], "protocol_violation");
-        // After data, which is still delivered.
-        let (mut s, mut bridge) = established(suite);
-        let wire = [record(&mut bridge, b"one"), end(&mut bridge)].concat();
-        assert_fails_after(&mut s, &wire, &[data(b"one")], "protocol_violation");
+        let wire = [s.seal(b"last").unwrap(), s.end().unwrap()].concat();
+        assert_eq!(wire.len(), 25 + 4 + 16 + END_FRAME_LEN);
+        let (last, ended) = wire.split_at(wire.len() - END_FRAME_LEN);
+        assert_eq!(open(&mut bridge, last), [b"last".to_vec()]);
+        assert!(matches!(bridge.open_frame(ended), Ok(FrameResult::End)));
+
+        for result in [s.seal(b"late"), s.seal(b""), s.end()] {
+            let e = result.unwrap_err();
+            assert_eq!(e.code(), "send_finished");
+            assert_eq!(
+                e.to_string(),
+                "send_finished: this side already sent its END record; nothing may follow it"
+            );
+        }
+
+        let down = record(&mut bridge, b"one");
+        assert_eq!(push(&mut s, &down), [data(b"one")]);
+        let rotation = rotate(&mut bridge, 1);
+        assert_eq!(push(&mut s, &rotation), [], "no answer is owed");
+        let down = [record(&mut bridge, b"two"), end(&mut bridge)].concat();
+        assert_eq!(push(&mut s, &down), [data(b"two"), SessionEvent::End]);
+    }
+}
+
+#[test]
+fn end_before_established_fails_and_the_session_stays_usable() {
+    for suite in [S1, S2] {
+        let (mut s, m1) = begin(suite);
+        let (m2, mut bridge) = respond(suite, 7, &m1);
+        assert_eq!(s.end().unwrap_err().code(), "not_established");
+        let events = push(&mut s, &m2);
+        let [SessionEvent::Send(confirmation), SessionEvent::Established { .. }] = &events[..]
+        else {
+            panic!("{events:?}");
+        };
+        assert_eq!(open(&mut bridge, confirmation), [Vec::<u8>::new()]);
+        let up = s.end().unwrap();
+        assert!(matches!(bridge.open_frame(&up), Ok(FrameResult::End)));
+    }
+}
+
+/// With the same key, random bytes, bridge bytes and data, the session writes the bytes
+/// that the native client's handshake and record channel write.
+#[test]
+fn the_session_writes_the_bytes_of_the_native_client() {
+    for suite in [S1, S2] {
+        let r = &mut rng(1);
+        let (mut s, mut written) = ClientSession::start(&pinned(suite), MAX, r).unwrap();
+        let (m2, _) = respond(suite, 7, &written);
+        for event in s.push(&m2, r) {
+            if let SessionEvent::Send(bytes) = event {
+                written.extend(bytes);
+            }
+        }
+        written.extend(s.seal(b"data").unwrap());
+        written.extend(s.end().unwrap());
+
+        let (result, mut wire) = native(suite, &m2);
+        let mut channel = result.unwrap().channel;
+        run(async {
+            channel.write_frame(&mut wire, b"data").await.unwrap();
+            channel.send_end(&mut wire).await.unwrap();
+        });
+        assert!(written == wire, "{suite}");
     }
 }
 
@@ -744,7 +913,8 @@ fn oversized_length_is_refused_from_the_header_alone() {
     for suite in [S1, S2] {
         let hello = MessageType::ServerHello.max_body_len();
         for len in [hello + 1, u32::MAX as usize] {
-            assert_fails(&mut begin(suite).0, &header(2, len), "protocol_violation");
+            let (mut s, reason) = (begin(suite).0, ErrorReason::MalformedMessage);
+            assert_refuses(&mut s, &header(2, len), "protocol_violation", reason);
         }
         assert_eq!(push(&mut begin(suite).0, &header(2, hello)), []);
         for len in [15, MAX + 17, u32::MAX as usize] {

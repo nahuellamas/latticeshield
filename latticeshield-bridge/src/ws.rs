@@ -18,6 +18,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{
     Callback, ErrorResponse, Request, Response,
 };
 use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::warn;
 
@@ -129,11 +130,20 @@ pub type IpCounterMap = Arc<Mutex<HashMap<IpAddr, usize>>>;
 ///
 /// Read side: buffers binary message payloads and drains them chunk by chunk.
 /// Write side: accumulates bytes and sends them as a single binary `Message` on each `poll_flush`.
+///
+/// A WebSocket has no half-close, so its end is the end of both directions. A close frame
+/// is an EOF, like a stream that ended in order; a connection that ended without one is an
+/// error. Neither says that the peer had finished: only the session's END record does. An
+/// empty message carries no byte and ends nothing. Pings are answered while the session
+/// reads, and are not visible to it. `poll_shutdown` sends a close frame with code 1000;
+/// dropping the stream sends none.
 pub struct WsStream<S> {
     inner: tokio_tungstenite::WebSocketStream<S>,
     read_buf: Vec<u8>,
     read_pos: usize,
     write_buf: Vec<u8>,
+    /// Our close frame was queued.
+    closing: bool,
 }
 
 impl<S> WsStream<S> {
@@ -143,6 +153,7 @@ impl<S> WsStream<S> {
             read_buf: Vec::new(),
             read_pos: 0,
             write_buf: Vec::new(),
+            closing: false,
         }
     }
 }
@@ -185,19 +196,12 @@ where
                 }
                 Poll::Ready(Some(Ok(msg))) => match msg {
                     Message::Binary(data) => {
-                        if data.is_empty() {
-                            return Poll::Ready(Ok(()));
-                        }
                         me.read_buf = data.into();
                         me.read_pos = 0;
                         // Loop back to drain into `buf`.
                     }
                     Message::Text(text) => {
-                        let data: Vec<u8> = text.as_bytes().to_vec();
-                        if data.is_empty() {
-                            return Poll::Ready(Ok(()));
-                        }
-                        me.read_buf = data;
+                        me.read_buf = text.as_bytes().to_vec();
                         me.read_pos = 0;
                     }
                     Message::Close(_) => {
@@ -257,7 +261,16 @@ where
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let me = self.get_mut();
         use futures_sink::Sink as _;
-        match Pin::new(&mut me.inner).poll_close(cx) {
+        if !me.closing {
+            me.closing = true;
+            let normal = CloseFrame {
+                code: CloseCode::Normal,
+                reason: "".into(),
+            };
+            // Refused if the peer closed first: the flush then sends the answer to it.
+            let _ = Pin::new(&mut me.inner).start_send(Message::Close(Some(normal)));
+        }
+        match Pin::new(&mut me.inner).poll_flush(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
             Poll::Ready(Err(e)) => Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e))),

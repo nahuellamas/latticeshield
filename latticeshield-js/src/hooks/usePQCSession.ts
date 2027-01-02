@@ -2,8 +2,9 @@
  * usePQCSession.ts — React hook for PQCSession.
  *
  * Manages the PQCSession lifecycle (connect on mount, close on unmount).
- * Opens a new session by itself only when the socket of an established one closed: not
- * after a failure, and not after the application's own connect() or disconnect().
+ * Opens a new session by itself only when the socket of an established one closed before
+ * both sides had finished: not after any other failure, and not after the application's
+ * own connect() or disconnect().
  *
  * NOTE: This file uses React. It must be imported only in React applications.
  * The react peer dependency is optional — non-React callers use PQCSession directly.
@@ -37,6 +38,15 @@ export interface UsePQCSessionResult {
   send: (data: Uint8Array) => Promise<void>;
   lastMessage: Uint8Array | null;
   error: PQCSessionError | null;
+  /** Finish sending and keep receiving (a half-close) */
+  end: () => Promise<void>;
+  /** The bridge finished sending on the current session: no message follows */
+  peerFinished: boolean;
+  /**
+   * Whether both sides had finished when the last session closed; null until one closes.
+   * False means that something may be missing. A new connection does not change it.
+   */
+  lastCloseClean: boolean | null;
   connect: () => void;
   disconnect: () => void;
 }
@@ -56,6 +66,8 @@ export function usePQCSession(options: UsePQCSessionOptions): UsePQCSessionResul
   const [status, setStatus] = useState<PQCSessionStatus>('idle');
   const [lastMessage, setLastMessage] = useState<Uint8Array | null>(null);
   const [error, setError] = useState<PQCSessionError | null>(null);
+  const [peerFinished, setPeerFinished] = useState(false);
+  const [lastCloseClean, setLastCloseClean] = useState<boolean | null>(null);
 
   const sessionRef = useRef<PQCSession | null>(null);
   const isMounted = useRef(true);
@@ -86,6 +98,7 @@ export function usePQCSession(options: UsePQCSessionOptions): UsePQCSessionResul
 
     setStatus('connecting');
     setError(null);
+    setPeerFinished(false);
 
     let session: PQCSession;
     try {
@@ -102,21 +115,29 @@ export function usePQCSession(options: UsePQCSessionOptions): UsePQCSessionResul
       if (sessionRef.current === session) setLastMessage(data);
     });
 
-    session.on('close', () => {
+    session.on('end', () => {
+      if (sessionRef.current === session) setPeerFinished(true);
+    });
+
+    session.on('close', ({ clean }) => {
+      // Also of a session dropped on purpose.
+      if (isMounted.current) setLastCloseClean(clean);
       if (sessionRef.current !== session) return;
       setStatus('closed');
 
-      if (maxReconnectAttempts > 0) {
+      // A clean close is the end the application asked for with end().
+      if (maxReconnectAttempts > 0 && !clean) {
         reconnectTimerRef.current = setTimeout(doConnect, RECONNECT_DELAY_MS);
       }
     });
 
     // A failure is never followed by an automatic reconnect: most need a person, and
-    // retrying after an authentication or pinning failure would hide an attack.
+    // retrying after an authentication or pinning failure would hide an attack. The one
+    // exception is a connection that was cut: 'close' follows at once and sets the status.
     session.on('error', (err: PQCSessionError) => {
       if (sessionRef.current !== session) return;
       setError(err);
-      setStatus('error');
+      if (err.code !== 'tunnel_truncated') setStatus('error');
     });
 
     session.connect().then(() => {
@@ -150,6 +171,13 @@ export function usePQCSession(options: UsePQCSessionOptions): UsePQCSessionResul
     return sessionRef.current.send(data);
   }, []);
 
+  const end = useCallback(async (): Promise<void> => {
+    if (!sessionRef.current) {
+      throw new Error('PQCSession not connected');
+    }
+    return sessionRef.current.end();
+  }, []);
+
   // Mount/unmount lifecycle
   useEffect(() => {
     isMounted.current = true;
@@ -170,6 +198,9 @@ export function usePQCSession(options: UsePQCSessionOptions): UsePQCSessionResul
     send,
     lastMessage,
     error,
+    end,
+    peerFinished,
+    lastCloseClean,
     connect: doConnect,
     disconnect,
   };

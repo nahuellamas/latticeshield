@@ -935,8 +935,8 @@ async fn an_empty_record_does_not_end_the_session() {
     s.assert_clean().await;
 }
 
-/// A listener without half-close (WebSocket) keeps its behaviour: the first close ends
-/// the session, no END is sent, the backend sees an ordinary EOF, nothing is counted.
+/// A session without half-close, which no listener uses: the first close ends the session,
+/// no END is sent, the backend sees an ordinary EOF, nothing is counted.
 #[tokio::test]
 async fn without_half_close_the_first_close_ends_the_session() {
     for backend_first in [true, false] {
@@ -959,8 +959,8 @@ async fn without_half_close_the_first_close_ends_the_session() {
     }
 }
 
-/// A listener without half-close (WebSocket): an END from the client ends the session as
-/// a protocol error and counts a channel error, as an unknown frame type does.
+/// A session without half-close: an END from the client ends the session as a protocol
+/// error and counts a channel error, as an unknown frame type does.
 #[tokio::test]
 async fn without_half_close_an_end_closes_the_session_like_an_unknown_frame_type() {
     for end in [true, false] {

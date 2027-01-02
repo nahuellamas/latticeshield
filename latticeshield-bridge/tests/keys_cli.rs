@@ -1189,23 +1189,23 @@ async fn assert_listener_rules(auth: &str, switch: &str, tcp_requires: bool, ws_
                 let rotated = session.read(name).await;
                 assert!(matches!(rotated, FrameResult::KeyRotate(_)), "{name}");
                 session.echo(name).await;
-                // Only the TCP listener carries a half-close: the backend sees the END as
-                // an EOF, closes, and its own end comes back as an END.
+                // Both listeners carry a half-close: the backend sees the END as an EOF,
+                // closes, and its own end comes back as an END.
                 let end = session.est.channel.send_end(&mut session.stream);
                 within(name, end).await.unwrap();
                 let read = session.est.channel.read_frame(&mut session.stream);
                 let last = within(name, read).await;
-                let ended = matches!(last, Ok(FrameResult::End));
-                assert_eq!(ended, name == "tcp", "{name}: {last:?}");
+                assert!(matches!(last, Ok(FrameResult::End)), "{name}: {last:?}");
                 close(session.stream, name).await;
             }
         }
     }
 
-    // The clients served on TCP in the two rounds closed without END; WebSocket has none.
-    let served = if tcp_requires { 1 } else { 3 };
+    // The clients served in the two rounds closed without END.
+    let served = |requires| if requires { 1 } else { 3 };
     let truncated = total(metrics, "latticeshield_truncated_sessions_total").await;
-    assert_eq!(truncated, 2 * served, "{extra}");
+    let want = 2 * (served(tcp_requires) + served(ws_requires));
+    assert_eq!(truncated, want, "{extra}");
 
     let mut child = bridge.0.take().unwrap();
     child.kill().unwrap();
@@ -1223,9 +1223,8 @@ async fn assert_listener_rules(auth: &str, switch: &str, tcp_requires: bool, ws_
         let count = |message: &str| lines(&[message, &field]);
         let label = format!("{name}: {extra}\n{log}");
         let expect = |on: usize, off: usize| if requires { on } else { off };
-        let tcp = usize::from(name == "tcp");
-        assert_eq!(count("los dos sentidos terminaron con END"), tcp, "{label}");
-        let truncated = tcp * 2 * expect(1, 3);
+        assert_eq!(count("los dos sentidos terminaron con END"), 1, "{label}");
+        let truncated = 2 * expect(1, 3);
         assert_eq!(count("sesion truncada"), truncated, "{label}");
         assert_eq!(
             lines(&[

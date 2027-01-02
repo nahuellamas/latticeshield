@@ -13,8 +13,13 @@ connects when the component mounts and reconnects when an established connection
 - Connects your browser page to a LatticeShield bridge with post-quantum encryption
 - Keeps all encryption keys isolated in a background worker, away from your page's code
 - Sends and receives binary or text data through the secure tunnel with a simple API
+- Lets a page finish sending and still receive the answer (`end()`, a half-close), and tells it
+  when the bridge has sent everything (the `end` event)
+- Tells a connection that finished from one that was cut: without the bridge's authenticated
+  END the session reports the error `tunnel_truncated`, and `close` says whether both sides had
+  finished (`clean`)
 - Lets the React hook reconnect by itself when an established connection drops, and only then:
-  never after a failure
+  never after any other failure, and not when both sides had finished
 - Tells you which suite was negotiated and the fingerprint of the bridge key when it connects
 - Fails with a stable error code when something is wrong (`insecure_context` when the page is
   not served over HTTPS or from `localhost`), and gives up when the connection does
@@ -47,8 +52,36 @@ included: handshake, encryption, and key rotation. This package runs it inside a
 worker and handles everything else: the socket, the connection lifecycle, error handling,
 and the React integration layer.
 
+## How a Session Ends
+
+Each side says that it finished sending with an END record, encrypted and authenticated like the
+data. The close of the WebSocket proves nothing, because anyone on the way can cause it.
+
+- `session.end()` sends END after everything given to `send()`. The backend sees the end of the
+  input and can still answer. When the bridge has finished too, it closes the connection, and the
+  page gets `close` with `clean: true`.
+- If the connection closes before the bridge's END, in whatever way, the page first gets what
+  arrived, then the error `tunnel_truncated`, then `close` with `clean: false`. If only the page
+  had not finished, or the connection broke after both did, there is no error but `clean` is
+  false: the bridge may not have received everything.
+- `session.close()` ends the session for the page at once. What was given to `send()` is still
+  sent, followed by END. The bridge then has five seconds to finish and close in order; after
+  that the SDK closes the WebSocket, and the bridge counts a truncated session.
+- A tab that is closed, or a page that is left, sends no END: the bridge logs and counts a
+  truncated session, and the backend's connection is reset. Call `end()` or `close()` before,
+  and leave it the time to be sent, when that matters.
+
+`clean: true` means that both sides said they had finished and that the bridge closed the
+connection in order. It does not prove that the backend processed what it received: only an
+answer of your application does.
+
 ## What Changed in This Release
 
+- Half-close and truncation: `end()`, the `end` event, `close` with `{ clean }` and the error
+  `tunnel_truncated`; the React hook returns `end`, `peerFinished` and `lastCloseClean`. Needs a
+  bridge of this version, and a bridge of this version needs this SDK
+- `close()` delivers what was given to `send()` before it; those calls used to be rejected
+- When the handshake fails in the page, the bridge is told why and logs it
 - The session speaks protocol v2 with both suites; the pinned key decides which one is offered
 - `serverVkFile` (the `LSK2` verifying-key file) replaces the raw-key option `serverVkBytes`
 - New options `expectedFingerprint`, `maxFrameSize`, `connectTimeoutMs` and `handshakeTimeoutMs`

@@ -11,9 +11,14 @@
  * Ordering invariant: every byte is written to the socket from the Worker's message
  * handler, in the order the Worker produced it. The bridge refuses a session whose
  * records arrive out of order.
+ *
+ * End of a session: each side says that it finished sending with an authenticated END
+ * record. The close of the WebSocket says nothing by itself, because whoever is on the
+ * path can cause it: without the bridge's END it is an error (`tunnel_truncated`).
  */
 
 import type {
+  PQCCloseInfo,
   PQCConnectionInfo,
   PQCSessionErrorCode,
   PQCSessionOptions,
@@ -34,13 +39,17 @@ const MAX_FRAME_SIZE = 16 * 1024 * 1024;
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
+/** How long close() leaves the bridge to finish and close the connection in order. */
+const CLOSE_WAIT_MS = 5_000;
 /** A longer delay does not fit the browser's timer, which then fires at once. */
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 
 export type EventMap = {
   message: (data: Uint8Array) => void;
+  /** The bridge finished sending. The session can still send. */
+  end: () => void;
   error: (err: PQCSessionError) => void;
-  close: () => void;
+  close: (info: PQCCloseInfo) => void;
 };
 
 type PendingSend = {
@@ -56,17 +65,28 @@ type PendingSend = {
 interface Connection {
   worker: Worker | null;
   ws: WebSocket | null;
-  /** Connect timer until the socket opens, then handshake timer until established. */
+  /**
+   * Connect timer until the socket opens, then handshake timer until established; after
+   * close(), the limit for the bridge to close the socket.
+   */
   timer: ReturnType<typeof setTimeout> | undefined;
   /** Fingerprint of the pinned key file, computed here. */
   fingerprint: string;
   /** The Worker answered START: it is not loading the module any more. */
   started: boolean;
-  /** How the socket ended, once it did. */
-  socketEnd: string | null;
+  /** Once the socket ended: says how, given what it came before. */
+  socketEnd: ((before: string) => string) | null;
+  /** The socket ended with a WebSocket closing handshake. */
+  socketClean: boolean;
+  /** The bridge's END arrived, after all its data. */
+  bridgeEnded: boolean;
+  /** Our END, once asked for: settles when it is written. */
+  end: Promise<void> | null;
+  /** close() was called: no longer current, but what was to be sent still is. */
+  closing: boolean;
   /** The Worker was told to release the session. */
   released: boolean;
-  /** Sends waiting for their record, by correlation ID. */
+  /** Sends and our END waiting for their record, by correlation ID. */
   sends: Map<string, PendingSend>;
   /** Settle connect(). */
   resolve: (info: PQCConnectionInfo) => void;
@@ -167,6 +187,10 @@ export class PQCSession {
         fingerprint: '',
         started: false,
         socketEnd: null,
+        socketClean: false,
+        bridgeEnded: false,
+        end: null,
+        closing: false,
         released: false,
         sends: new Map(),
         resolve,
@@ -185,18 +209,13 @@ export class PQCSession {
    * Encrypts `data` and writes it to the socket. Overlapping calls reach the bridge in
    * the order they were made. Resolves once the bytes are handed to the socket.
    *
-   * Rejects with code 'not_established' before connect() resolved and with code
-   * 'invalid_option' when `data` is not a `Uint8Array` or its buffer is detached (the
-   * session goes on in both cases), with the failure after the session failed, and with a
-   * `SessionClosedError` after it was closed.
+   * Rejects with code 'not_established' before connect() resolved, with code
+   * 'send_finished' after end() and with code 'invalid_option' when `data` is not a
+   * `Uint8Array` or its buffer is detached (the session goes on in these cases), with the
+   * failure after the session failed, and with a `SessionClosedError` after it was closed.
    */
   async send(data: Uint8Array): Promise<void> {
-    const conn = this.conn;
-    if (this.state === 'error') throw this.failure;
-    if (this.state === 'closed' || conn?.socketEnd != null) throw new SessionClosedError();
-    if (this.state !== 'ready' || conn === null) {
-      throw new PQCSessionError('not_established', 'the session is not established yet');
-    }
+    const conn = this.established();
     // Untyped callers: the copy below would turn a string or a number into other bytes.
     if (!isUint8Array(data)) {
       throw new PQCSessionError('invalid_option', 'send() takes a Uint8Array');
@@ -210,16 +229,53 @@ export class PQCSession {
     // returns a view on the caller's memory. Before the entry below: it may throw.
     const copy = new Uint8Array(data);
 
-    return new Promise((resolve, reject) => {
-      const id = `op-${this.opIdCounter++}`;
-      conn.sends.set(id, { resolve, reject });
+    return this.sealed(conn, (id) => {
       this.postToWorker(conn, { type: 'SEAL', id, data: copy }, [copy.buffer]);
     });
   }
 
   /**
+   * Finishes sending, after everything given to send() before, and keeps receiving (a
+   * half-close): the backend sees the end of the input and can still answer. Resolves
+   * once the bytes are handed to the socket; calling it again returns the same result.
+   * When the bridge finished too, it closes the connection.
+   *
+   * Rejects as send() does.
+   */
+  async end(): Promise<void> {
+    const conn = this.established();
+    return this.finishSending(conn);
+  }
+
+  private finishSending(conn: Connection): Promise<void> {
+    conn.end ??= this.sealed(conn, (id) => this.postToWorker(conn, { type: 'END', id }));
+    return conn.end;
+  }
+
+  /** The connection, if it can send. */
+  private established(): Connection {
+    const conn = this.conn;
+    if (this.state === 'error') throw this.failure;
+    if (this.state === 'closed' || conn?.socketEnd != null) throw new SessionClosedError();
+    if (this.state !== 'ready' || conn === null) {
+      throw new PQCSessionError('not_established', 'the session is not established yet');
+    }
+    return conn;
+  }
+
+  /** Settles when the record that `post` asks the Worker for, by its ID, is written. */
+  private sealed(conn: Connection, post: (id: string) => void): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const id = `op-${this.opIdCounter++}`;
+      conn.sends.set(id, { resolve, reject });
+      post(id);
+    });
+  }
+
+  /**
    * Returns the next decrypted message from the bridge. Rejects when the session fails
-   * or closes. This is an alternative to the 'message' event for sequential reads.
+   * or closes. This is an alternative to the 'message' event for sequential reads. After
+   * the 'end' event there is no next message, so it settles only when the session ends.
    */
   async recv(): Promise<Uint8Array> {
     if (this.state === 'error') throw this.failure;
@@ -247,19 +303,30 @@ export class PQCSession {
   }
 
   /**
-   * Closes the WebSocket and releases the session in the Worker, which is then
-   * terminated. Idempotent. Emits 'close' unless the session had already failed.
+   * Ends the session: nothing more is delivered. What was given to send() is still
+   * written, followed by END if end() was not called, and then the session in the Worker
+   * is released. The WebSocket closes when the bridge has finished too, or after five
+   * seconds. Idempotent. Emits 'close' at once unless the session had already failed; it
+   * is clean only if the bridge had finished (the 'end' event), because otherwise the rest
+   * of what it was sending is given up.
    */
   close(): void {
     if (this.state === 'closed') return;
-    const failed = this.state === 'error';
+    const { conn, state } = this;
     this.state = 'closed';
-    const conn = this.conn;
-    if (conn) {
+    let clean = false;
+    if (conn !== null && state === 'ready' && conn.socketEnd === null) {
+      clean = conn.bridgeEnded;
+      this.conn = null;
+      conn.closing = true;
+      this.finishSending(conn).catch(() => {}); // nobody waits for it here
+      this.release(conn); // answered after the END: see hangUp
+    } else if (conn !== null) {
+      clean = this.bothFinished(conn);
       this.detach(conn, new SessionClosedError());
       conn.ws?.close(1000, 'client requested');
     }
-    if (!failed) this.emit('close');
+    if (state !== 'error') this.emit('close', { clean });
   }
 
   // ── Event emitter helpers ──────────────────────────────────────────────────
@@ -359,6 +426,7 @@ export class PQCSession {
       // It may never answer CLOSE, so do not ask: terminating discards its memory.
       worker.terminate();
       conn.released = true;
+      if (conn.closing) this.hangUp(conn);
       this.fail(conn, new PQCSessionError('worker_error', `crypto worker: ${e.message}`));
     });
 
@@ -395,13 +463,14 @@ export class PQCSession {
     });
 
     ws.addEventListener('error', () => {
-      this.onSocketEnd(conn, 'the WebSocket failed before the session was established');
+      this.onSocketEnd(conn, (before) => `the WebSocket failed before ${before}`);
     });
 
     // After an 'error' a browser always fires 'close', which knows more: it replaces the text.
     ws.addEventListener('close', (e: CloseEvent) => {
       const why = e.reason ? `code ${e.code}: ${e.reason}` : `code ${e.code}`;
-      this.onSocketEnd(conn, `the WebSocket closed before the session was established (${why})`);
+      conn.socketClean = e.wasClean;
+      this.onSocketEnd(conn, (before) => `the WebSocket closed before ${before} (${why})`);
     });
   }
 
@@ -417,7 +486,7 @@ export class PQCSession {
 
   private onWorkerMessage(conn: Connection, msg: WorkerOutMessage): void {
     if (msg.type === 'CLOSED') conn.worker?.terminate();
-    if (conn !== this.conn) return;
+    if (conn !== this.conn && !conn.closing) return;
 
     switch (msg.type) {
       case 'STARTED':
@@ -450,7 +519,13 @@ export class PQCSession {
       }
 
       case 'DATA':
-        this.emit('message', msg.bytes);
+        if (!conn.closing) this.emit('message', msg.bytes);
+        break;
+
+      case 'ENDED':
+        if (conn.closing) break;
+        conn.bridgeEnded = true;
+        this.emit('end');
         break;
 
       case 'SEALED': {
@@ -473,7 +548,8 @@ export class PQCSession {
         break;
 
       case 'CLOSED':
-        this.onDrained(conn);
+        if (conn.closing) this.hangUp(conn);
+        else this.onDrained(conn);
         break;
     }
   }
@@ -485,20 +561,53 @@ export class PQCSession {
    * to deliver, or the bridge's reason for refusing. Releasing the session goes through
    * the same queue, so its answer (`CLOSED`) comes after all of that.
    */
-  private onSocketEnd(conn: Connection, reason: string): void {
-    if (conn !== this.conn) return;
-    conn.socketEnd = reason;
+  private onSocketEnd(conn: Connection, how: (before: string) => string): void {
+    if (conn !== this.conn && !conn.closing) return;
+    conn.socketEnd = how;
+    if (conn.closing) clearTimeout(conn.timer);
     this.release(conn);
   }
 
   private onDrained(conn: Connection): void {
+    const how = conn.socketEnd ?? ((before: string) => `the WebSocket closed before ${before}`);
     if (this.state !== 'ready') {
-      this.fail(conn, new PQCSessionError('socket_closed', conn.socketEnd ?? 'socket closed'));
+      this.fail(conn, new PQCSessionError('socket_closed', how('the session was established')));
       return;
     }
+    const clean = this.bothFinished(conn);
+    if (conn.bridgeEnded) {
+      this.detach(conn, new SessionClosedError());
+    } else {
+      const message = how('the bridge finished sending');
+      this.fail(conn, new PQCSessionError('tunnel_truncated', message));
+      // A handler may have called close(), and then connect().
+      if (this.conn !== null) return;
+    }
     this.state = 'closed';
-    this.detach(conn, new SessionClosedError());
-    this.emit('close');
+    this.emit('close', { clean });
+  }
+
+  /**
+   * Both sides said that they finished, and the bridge then closed the WebSocket in an
+   * orderly way. A connection that broke may have taken what the bridge had not read yet.
+   */
+  private bothFinished(conn: Connection): boolean {
+    return conn.bridgeEnded && conn.end !== null && conn.sends.size === 0 && conn.socketClean;
+  }
+
+  /**
+   * The Worker is done with what close() left for it. Once our END is written the bridge
+   * closes the socket as soon as the backend has finished too. Closing it here at once
+   * would cut a reply that nobody waits for, and the backend would see its connection
+   * break although it received everything.
+   */
+  private hangUp(conn: Connection): void {
+    const written = conn.sends.size === 0;
+    for (const send of conn.sends.values()) send.reject(new SessionClosedError());
+    conn.sends.clear();
+    const close = (): void => conn.ws?.close(1000, 'client requested');
+    if (written && conn.socketEnd === null) conn.timer = setTimeout(close, CLOSE_WAIT_MS);
+    else close();
   }
 
   private fail(conn: Connection, err: PQCSessionError): void {

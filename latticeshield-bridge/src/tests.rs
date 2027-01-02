@@ -2029,3 +2029,4 @@ async fn peer_closing_without_data_is_logged_once_below_warning() {
 }
 
 mod half_close;
+mod ws_half_close;

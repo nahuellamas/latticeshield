@@ -7,7 +7,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { WorkerInMessage } from '../src/types.js';
 import {
-  CLIENT_HELLO, FakeWorker, KEY_FILE, data, install, record, serverHello, settle, wasm,
+  CLIENT_HELLO, FakeWorker, KEY_FILE, bridgeEnd, clientEnd, data, install, record, serverHello, settle, wasm,
 } from './support/harness.js';
 
 vi.mock('latticeshield-wasm', async () => (await import('./support/harness.js')).wasmModule);
@@ -61,6 +61,22 @@ describe('worker message queue', () => {
       { type: 'SEAL_ERR', id: 'a', code: 'not_established', message: 'too early' },
       ...established.slice(1),
       { type: 'SEALED', id: 'b', record: Uint8Array.from(record(1, 2)) },
+    ]);
+    expect(wasm.sessions[0]!.freed).toBe(0);
+  });
+
+  it('seals END in its turn, refuses what follows it and goes on receiving', async () => {
+    const worker = await run(
+      START, push(...serverHello), seal('a', 1), { type: 'END', id: 'e' }, seal('b', 2),
+      push(...data(9), ...bridgeEnd),
+    );
+    expect(worker.posted).toEqual([
+      ...established,
+      { type: 'SEALED', id: 'a', record: Uint8Array.from(record(1, 1)) },
+      { type: 'SEALED', id: 'e', record: Uint8Array.from(clientEnd(2)) },
+      { type: 'SEAL_ERR', id: 'b', code: 'send_finished', message: 'END was sent' },
+      { type: 'DATA', bytes: Uint8Array.of(9) },
+      { type: 'ENDED' },
     ]);
     expect(wasm.sessions[0]!.freed).toBe(0);
   });

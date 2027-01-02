@@ -3,20 +3,27 @@
 //! [`ClientSession`] is plain Rust, so it is tested natively; `lib.rs` wraps it for
 //! JavaScript as `WasmClientSession`. It drives `latticeshield-crypto` and makes the
 //! same decisions, in the same order, as the native client (`transport::client_handshake`
-//! and the relay of `latticeshield-client`), with two differences: it has no client key,
-//! so a bridge that requires one fails the session, and it never sends an error frame,
-//! because a failed session sends nothing more.
+//! and the relay of `latticeshield-client`), with one difference: it has no client key, so
+//! a bridge that requires one fails the session. A handshake that fails here tells the
+//! bridge why with the error frame the native client sends; once the session is
+//! established no error frame is ever sent.
 //!
 //! The caller sends the ClientHello from [`ClientSession::start`], hands every byte that
 //! arrives, however it is fragmented, to [`ClientSession::push`], and sends what `push`
 //! and [`ClientSession::seal`] return, in the order they returned it: each record
 //! consumes a sequence number, so a record left out makes the bridge refuse the next.
 //!
+//! Each direction ends on its own with an authenticated END record:
+//! [`ClientSession::end`] returns ours, and the bridge's gives [`SessionEvent::End`]. The
+//! other direction goes on. A connection that closes before the bridge's END was cut; only
+//! the caller sees the connection, so only the caller can tell.
+//!
 //! A failure ends the session: its keys are dropped (the crypto types wipe them) and
 //! every later call fails with `session_dead`. `push` reports it as the last event of its
 //! list, so what was verified before the failure is still delivered, as the native client
-//! does; nothing after it is processed. Calling `seal` before the session is established
-//! is a caller mistake, not a failure: it is refused and the session goes on.
+//! does; nothing after it is processed. Calling `seal` or `end` before the session is
+//! established, or after `end`, is a caller mistake, not a failure: it is refused and the
+//! session goes on.
 
 use latticeshield_crypto::channel::complete_frame_len;
 use latticeshield_crypto::handshake_v2::{ClientConfig, ClientHandshake, HandshakeError};
@@ -60,6 +67,9 @@ pub enum SessionEvent {
     },
     /// Decrypted application data, never empty.
     Data(Vec<u8>),
+    /// The bridge finished sending (its authenticated END arrived): every byte it sent was
+    /// delivered before this, and nothing more follows. The session can still send.
+    End,
     /// The session failed here and is dead. Always the last event of a list.
     Error(SessionError),
 }
@@ -94,6 +104,13 @@ impl SessionError {
     /// The channel refused to seal a record; the channel's error is the cause.
     fn sealing(e: FrameError) -> Self {
         Self::new("internal_error", format!("sealing a record failed: {e}"))
+    }
+
+    fn send_finished() -> Self {
+        Self::new(
+            "send_finished",
+            "this side already sent its END record; nothing may follow it",
+        )
     }
 
     fn dead() -> Self {
@@ -227,24 +244,44 @@ impl ClientSession {
 
     /// Encrypts application bytes and returns the records to send. Input longer than
     /// `max_frame_size` is split into several records; no input gives no bytes. Calling
-    /// it before the session is established fails and leaves the session as it was.
+    /// it before the session is established or after [`Self::end`] fails and leaves the
+    /// session as it was.
     pub fn seal(&mut self, data: &[u8]) -> Result<Vec<u8>, SessionError> {
+        let max_frame_size = self.max_frame_size;
+        self.sealed(|channel, out| {
+            data.chunks(max_frame_size)
+                .try_for_each(|chunk| channel.seal_frame(chunk, out))
+        })
+    }
+
+    /// Finishes sending: returns the END record, to be sent after everything else. The
+    /// session goes on receiving. Fails as [`Self::seal`] does.
+    pub fn end(&mut self) -> Result<Vec<u8>, SessionError> {
+        self.sealed(EncryptedChannel::seal_end)
+    }
+
+    /// What `seal` appends to its second argument, if this side can still send.
+    fn sealed(
+        &mut self,
+        seal: impl FnOnce(&mut EncryptedChannel, &mut Vec<u8>) -> Result<(), FrameError>,
+    ) -> Result<Vec<u8>, SessionError> {
         let channel = match &mut self.state {
             State::Established { channel, .. } => channel,
             State::AwaitingServerHello(_) => {
                 return Err(SessionError::new(
                     "not_established",
-                    "application data cannot be sent before the session is established",
+                    "nothing can be sent before the session is established",
                 ))
             }
             State::Dead => return Err(SessionError::dead()),
         };
+        if channel.send_finished() {
+            return Err(SessionError::send_finished());
+        }
         let mut out = Vec::new();
-        for chunk in data.chunks(self.max_frame_size) {
-            if let Err(e) = channel.seal_frame(chunk, &mut out) {
-                self.fail();
-                return Err(SessionError::sealing(e));
-            }
+        if let Err(e) = seal(channel, &mut out) {
+            self.fail();
+            return Err(SessionError::sealing(e));
         }
         Ok(out)
     }
@@ -268,7 +305,9 @@ impl ClientSession {
             let rest = &buf[at..];
             at += match &mut self.state {
                 State::AwaitingServerHello(_) => {
-                    let Some(n) = handshake_frame_len(rest)? else {
+                    let Some(n) =
+                        handshake_frame_len(rest).map_err(|e| refusal(e.into(), events))?
+                    else {
                         break;
                     };
                     self.finish_handshake(&rest[..n], events, rng)?;
@@ -282,6 +321,13 @@ impl ClientSession {
                         break;
                     };
                     return Err(ErrorFrame::decode(&rest[..n])?.reason.into());
+                }
+                // Nothing may follow the bridge's END, not even a part of a record.
+                State::Established { channel, .. } if channel.recv_finished() => {
+                    if rest.is_empty() {
+                        break;
+                    }
+                    return Err(SessionError::violation(FrameError::RecvFinished));
                 }
                 State::Established {
                     channel,
@@ -309,9 +355,7 @@ impl ClientSession {
                                 events.push(SessionEvent::Send(answer));
                             }
                         }
-                        FrameResult::End => {
-                            return Err(SessionError::violation(FrameError::unexpected_end()))
-                        }
+                        FrameResult::End => events.push(SessionEvent::End),
                     }
                     *got_record = true;
                     n
@@ -336,7 +380,10 @@ impl ClientSession {
         else {
             return Err(SessionError::dead());
         };
-        let session = handshake.finish(frame, rng)?.session;
+        let session = handshake
+            .finish(frame, rng)
+            .map_err(|e| refusal(e, events))?
+            .session;
         let (suite, role) = (session.suite(), session.role());
         let fingerprint = session.peer_fingerprint().ok_or(HandshakeError::Internal)?;
         let (c2s, s2c) = session.into_traffic_keys();
@@ -361,9 +408,16 @@ impl ClientSession {
     }
 }
 
+/// The error of a handshake that fails with `e`, after the frame that tells the bridge
+/// why, when the protocol has a reason for it.
+fn refusal(e: HandshakeError, events: &mut Vec<SessionEvent>) -> SessionError {
+    events.extend(e.error_frame().map(SessionEvent::Send));
+    e.into()
+}
+
 /// Total length of the handshake frame at the start of `buf` once all of it is there. A
 /// header with an unknown type or a length over that type's limit is refused at once.
-fn handshake_frame_len(buf: &[u8]) -> Result<Option<usize>, SessionError> {
+fn handshake_frame_len(buf: &[u8]) -> Result<Option<usize>, WireError> {
     let Some(header) = buf.first_chunk::<HEADER_LEN>() else {
         return Ok(None);
     };

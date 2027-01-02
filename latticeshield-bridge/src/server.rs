@@ -736,8 +736,7 @@ fn spawn_ws_listener(
             let ctx = session::SessionContext {
                 handshake: Arc::clone(&handshake),
                 listener: "ws",
-                // The browser SDK neither sends nor accepts END yet.
-                half_close: false,
+                half_close: true,
                 drain_stall_limit: session::DRAIN_STALL_LIMIT,
                 metrics_state: Arc::clone(&metrics_state),
                 rotate_tx: Arc::clone(&rotate_tx),

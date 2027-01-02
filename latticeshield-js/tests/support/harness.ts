@@ -31,10 +31,13 @@ const HELLO = 0x10;
 const DATA = 0x20;
 const ROTATE = 0x30;
 const BAD = 0x40;
+const END = 0x50;
 export const serverHello = [HELLO, 0];
 export const data = (...body: number[]): number[] => [DATA, body.length, ...body];
 export const rotate = [ROTATE, 0];
 export const bad = [BAD, 0];
+/** The bridge finished sending. */
+export const bridgeEnd = [END, 0];
 
 // ── Toy protocol, client side ─────────────────────────────────────────────────
 
@@ -42,6 +45,8 @@ export const CLIENT_HELLO = [0xc1, 0xc2, 0xc3];
 export const confirmation = [0xcf, 0];
 export const answer = (seq: number): number[] => [0xaa, seq];
 export const record = (seq: number, ...body: number[]): number[] => [0xee, seq, ...body];
+/** This side finished sending. */
+export const clientEnd = (seq: number): number[] => [0xed, seq];
 
 export class FakeWasmSession {
   readonly pushed: number[][] = [];
@@ -50,6 +55,7 @@ export class FakeWasmSession {
   private pending: number[] = [];
   private seq = 0;
   private state: 'handshake' | 'established' | 'dead' = 'handshake';
+  private finished = false;
 
   constructor(
     readonly pinnedKey: Uint8Array,
@@ -73,9 +79,16 @@ export class FakeWasmSession {
         events.push({ type: 'established', suite: SUITE, fingerprint: wasm.fingerprint });
       } else if (type === DATA) {
         events.push({ type: 'data', bytes: Uint8Array.from(body) });
+      } else if (type === END) {
+        events.push({ type: 'end' });
+      } else if (type === ROTATE && this.finished) {
+        // No answer is owed after our END.
       } else if (type === ROTATE) {
         events.push({ type: 'send', bytes: Uint8Array.from([0xaa, this.seq++]) });
       } else {
+        if (this.state === 'handshake' && wasm.refusal !== null) {
+          events.push({ type: 'send', bytes: Uint8Array.from(wasm.refusal) });
+        }
         this.state = 'dead';
         events.push({ type: 'error', ...wasm.failure });
         break;
@@ -85,18 +98,29 @@ export class FakeWasmSession {
   }
 
   seal(bytes: Uint8Array): Uint8Array {
-    this.assertUsable();
-    if (wasm.sealError !== null) throw new Error(wasm.sealError);
-    if (this.state === 'handshake') throw new Error('not_established: too early');
-    if (this.state === 'dead') throw new Error('session_dead: the session failed before');
+    this.assertCanSend();
     this.sealed.push([...bytes]);
     return bytes.length === 0
       ? new Uint8Array(0)
       : Uint8Array.from([0xee, this.seq++, ...bytes]);
   }
 
+  end(): Uint8Array {
+    this.assertCanSend();
+    this.finished = true;
+    return Uint8Array.from([0xed, this.seq++]);
+  }
+
   free(): void {
     this.freed += 1;
+  }
+
+  private assertCanSend(): void {
+    this.assertUsable();
+    if (wasm.sealError !== null) throw new Error(wasm.sealError);
+    if (this.state === 'handshake') throw new Error('not_established: too early');
+    if (this.state === 'dead') throw new Error('session_dead: the session failed before');
+    if (this.finished) throw new Error('send_finished: END was sent');
   }
 
   private assertUsable(): void {
@@ -116,6 +140,8 @@ export const wasm = {
   /** The bridge key the module says it pinned. */
   fingerprint: KEY_HEX,
   failure: { code: 'protocol_violation', message: 'replayed record' },
+  /** What a handshake that fails sends to the bridge before the failure. */
+  refusal: null as number[] | null,
 };
 
 export const wasmModule = {
@@ -167,6 +193,10 @@ export class FakeWebSocket extends EventTarget {
   }
   drop(code: number, reason = ''): void {
     this.dispatchEvent(Object.assign(new Event('close'), { code, reason, wasClean: false }));
+  }
+  /** The bridge closes the WebSocket with a closing handshake. */
+  finish(code = 1000): void {
+    this.dispatchEvent(Object.assign(new Event('close'), { code, reason: '', wasClean: true }));
   }
   fail(): void {
     this.dispatchEvent(new Event('error'));
@@ -256,6 +286,7 @@ export function install(): void {
     loadHangs: false,
     fingerprint: KEY_HEX,
     failure: { code: 'protocol_violation', message: 'replayed record' },
+    refusal: null,
   });
   FakeWebSocket.all = [];
   FakeWorker.all = [];
@@ -294,7 +325,8 @@ export function watch(session: PQCSession): unknown[][] {
   const seen: unknown[][] = [];
   session.on('message', (bytes) => seen.push(['message', [...bytes]]));
   session.on('error', (e) => seen.push(['error', (e as { code?: string }).code, e.message]));
-  session.on('close', () => seen.push(['close']));
+  session.on('end', () => seen.push(['end']));
+  session.on('close', ({ clean }) => seen.push(['close', clean]));
   return seen;
 }
 

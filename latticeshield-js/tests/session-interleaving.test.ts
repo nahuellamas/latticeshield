@@ -68,7 +68,7 @@ async function runOnce(seed: number, end: End): Promise<void> {
   await settle();
 
   const results = await Promise.all(outcomes);
-  // 0xaa: rotation answer, 0xee: record. Byte 1 is the sequence number; 0 confirmed the keys.
+  // 0xaa: rotation answer, 0xee: record, 0xed: END. Byte 1 is the sequence number; 0 confirmed the keys.
   expect(run.ws.sent.map((r) => r[1])).toEqual(run.ws.sent.map((_, i) => i + 1));
   const payloads = run.ws.sent.filter((r) => r[0] === 0xee).map((r) => r[2]);
   expect(payloads).toEqual(called.slice(0, payloads.length));
@@ -78,9 +78,14 @@ async function runOnce(seed: number, end: End): Promise<void> {
   const ends = run.seen.filter(([type]) => type !== 'message').map(([type]) => type);
   if (end === 'close') expect(messages).toEqual(received.slice(0, messages.length));
   else expect(messages).toEqual(received);
-  expect(ends).toEqual({ open: [], close: ['close'], drop: ['close'], bad: ['error'] }[end]);
-  if (ends.length > 0) expect(run.seen.at(-1)![0]).toBe(ends[0]);
-  if (end === 'open') expect(payloads).toEqual(called);
+  expect(ends).toEqual(
+    { open: [], close: ['close'], drop: ['error', 'close'], bad: ['error'] }[end],
+  );
+  if (ends.length > 0) expect(run.seen.at(-1)![0]).toBe(ends.at(-1));
+  // close() delivers what was given to send() before it, and then the END.
+  if (end === 'open' || end === 'close') expect(payloads).toEqual(called);
+  expect(run.ws.sent.filter((r) => r[0] === 0xed)).toHaveLength(end === 'close' ? 1 : 0);
+  if (end === 'close') expect(run.ws.sent.at(-1)![0]).toBe(0xed);
   expect(run.wasm.freed).toBe(end === 'open' ? 0 : 1);
   expect(run.worker.terminated).toBe(end === 'open' ? 0 : 1);
 }

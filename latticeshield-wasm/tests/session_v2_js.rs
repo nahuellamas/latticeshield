@@ -89,6 +89,21 @@ fn session_objects_and_errors_seen_from_javascript() {
         assert_eq!(text(&list[0], "type"), "data");
         assert_eq!(bytes(&list[0], "bytes"), b"down");
 
+        // END: a list with one object without fields, and one record to send.
+        let mut wire = Vec::new();
+        bridge.seal_frame(b"", &mut wire).unwrap();
+        assert_eq!(events(&session, &wire).len(), 0);
+        let end: Function = get(&session, "end").dyn_into().unwrap();
+        let ended: Uint8Array = end.call0(&session).unwrap().dyn_into().unwrap();
+        assert!(matches!(
+            bridge.open_frame(&ended.to_vec()).unwrap(),
+            FrameResult::End
+        ));
+        for refused in [call(&session, "seal", b"x"), end.call0(&session)] {
+            let message = thrown(refused);
+            assert!(message.starts_with("send_finished: "), "{message}");
+        }
+
         // A good record and then its replay: the data, then the error, nothing thrown.
         let mut good = Vec::new();
         bridge.seal_frame(b"good", &mut good).unwrap();
@@ -136,5 +151,44 @@ fn start_refuses_a_size_that_is_not_an_integer_in_range() {
     for size in [1024.0, 16777216.0] {
         let started = start(size).unwrap();
         assert!(!bytes(&started, "client_hello").is_empty(), "{size}");
+    }
+}
+
+/// The bridge finishes, and the error frame of a handshake that fails.
+#[wasm_bindgen_test]
+fn end_event_and_handshake_failure_seen_from_javascript() {
+    let suite = SuiteId::X25519MlKem768;
+    for (tag, types) in [
+        (7, &["send", "established", "data", "end"][..]),
+        (8, &["send", "error"][..]),
+    ] {
+        let key = |tag: u8| SigningKey::from_seed(suite.params().signature, &[tag; 32]).unwrap();
+        let pinned = encode_verifying_key(&key(7).verifying_key());
+        let started = WasmClientSession::start(&pinned, MAX as f64).unwrap();
+        let config = ServerConfig::new(vec![suite], key(tag), None).unwrap();
+        let reply = server_respond(&config, &bytes(&started, "client_hello"), &mut OsRng).unwrap();
+        let ServerNext::Done(keys) = reply.next else {
+            panic!("client authentication was not required");
+        };
+        let (c2s, s2c) = keys.into_traffic_keys();
+        let mut bridge =
+            EncryptedChannel::new_v2(suite, ChannelRole::Server, c2s, s2c, MAX).unwrap();
+        let mut wire = reply.server_hello;
+        bridge.seal_frame(b"down", &mut wire).unwrap();
+        bridge.seal_end(&mut wire).unwrap();
+
+        let list = events(&get(&started, "session"), &wire);
+        let seen: Vec<_> = list.iter().map(|e| text(e, "type")).collect();
+        assert_eq!(seen, types);
+        if tag == 7 {
+            assert_eq!(
+                js_sys::Object::keys(list[3].unchecked_ref::<js_sys::Object>()).length(),
+                1
+            );
+        } else {
+            // Error frame, reason 4: authentication failed.
+            assert_eq!(bytes(&list[0], "bytes"), [4, 0, 0, 0, 1, 4]);
+            assert_eq!(text(&list[1], "code"), "server_auth_failed");
+        }
     }
 }

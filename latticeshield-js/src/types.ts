@@ -44,6 +44,15 @@ export interface PQCConnectionInfo {
   fingerprint: string;
 }
 
+/** What the 'close' event carries. */
+export interface PQCCloseInfo {
+  /**
+   * Both directions finished: the bridge said it had sent everything, and so did this
+   * side. False means that something may be missing, in either direction.
+   */
+  clean: boolean;
+}
+
 /** Algorithm and fingerprint of an `LSK2` verifying-key file, computed from its bytes. */
 export interface VerifyingKeyInfo {
   algorithm: 'ML-DSA-65' | 'ML-DSA-87';
@@ -58,6 +67,8 @@ export type WorkerInMessage =
   /** Bytes from the socket, in any fragmentation */
   | { type: 'PUSH'; bytes: Uint8Array }
   | { type: 'SEAL'; id: string; data: Uint8Array }
+  /** Finish sending; answered as SEAL, with the END record */
+  | { type: 'END'; id: string }
   /** Release the wasm session; answered with CLOSED after everything before it */
   | { type: 'CLOSE' };
 
@@ -71,9 +82,11 @@ export type WorkerOutMessage =
   | { type: 'ESTABLISHED'; suite: string; fingerprint: string }
   /** Decrypted application data */
   | { type: 'DATA'; bytes: Uint8Array }
-  /** Answer to SEAL: ciphertext to write to the socket */
+  /** The bridge finished sending; no DATA follows */
+  | { type: 'ENDED' }
+  /** Answer to SEAL and END: what to write to the socket */
   | { type: 'SEALED'; id: string; record: Uint8Array }
-  /** Answer to SEAL: refused, the session goes on */
+  /** Answer to SEAL and END: refused, the session goes on */
   | { type: 'SEAL_ERR'; id: string; code: PQCSessionErrorCode; message: string }
   /** The session failed and has been released */
   | { type: 'FAILED'; code: PQCSessionErrorCode; message: string }
@@ -91,6 +104,7 @@ export type PQCSessionErrorCode =
   | 'connect_timeout'
   | 'handshake_timeout'
   | 'socket_closed'
+  | 'tunnel_truncated'
   | 'wasm_unavailable'
   | 'worker_error'
   // Raised by the wasm session
@@ -106,6 +120,7 @@ export type PQCSessionErrorCode =
   | 'bridge_unknown_error'
   | 'protocol_violation'
   | 'not_established'
+  | 'send_finished'
   | 'session_dead'
   | 'internal_error';
 
@@ -122,7 +137,7 @@ export class PQCSessionError extends Error {
 
 /**
  * Thrown / rejected when an operation is attempted on a closed PQCSession,
- * or when in-flight operations are drained on unexpected close.
+ * or when the session closes before an operation is done.
  * Use `err instanceof SessionClosedError` or `err.code === 'SESSION_CLOSED'` to discriminate.
  */
 export class SessionClosedError extends Error {
