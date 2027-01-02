@@ -1,6 +1,6 @@
 # Quickstart
 
-Get LatticeShield running between two servers in under 10 minutes.
+Get LatticeShield running between two servers in under 10 minutes, plus the time to compile it.
 
 LatticeShield protects any TCP connection between two machines. The typical setup is:
 
@@ -13,16 +13,31 @@ The two machines could be a frontend + backend, two microservices, two cloud VMs
 
 - Two Linux or macOS machines (or VMs) that can reach each other over the network
 - A service already running on the **backend machine** that listens on a local port (e.g. an API on `127.0.0.1:8080`)
+- On both machines, to build from source: Git, Rust 1.88 or later and a C toolchain (the [`Dockerfile`](Dockerfile) also installs CMake, Make and Perl)
 
 ---
 
 ## Step 1 — Install the bridge on the backend server
 
+**This guide describes `main`. To follow it as written, build from source:**
+
+```sh
+git clone https://github.com/nahuellamas/latticeshield.git
+cd latticeshield
+cargo build --release -p latticeshield-bridge -p latticeshield-cli
+export PATH="$PWD/target/release:$PATH"
+cd ..
+```
+
+This builds `latticeshield-bridge` and the `latticeshield` CLI. The `export` line lasts for the current shell only.
+
+**The installer gives you a different version.** It downloads the latest published release, v0.4.0, and installs `latticeshield-bridge`, `latticeshield-client`, and the `latticeshield` CLI to `/usr/local/bin`:
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/nahuellamas/latticeshield/main/install.sh | bash
 ```
 
-This installs `latticeshield-bridge`, `latticeshield-client`, and the `latticeshield` CLI to `/usr/local/bin`.
+Release v0.4.0 speaks the earlier protocol and does not interoperate with `main`, so use the same version on both servers. Its key files and its commands are different too: with those binaries follow [the v0.4.0 guide](https://github.com/nahuellamas/latticeshield/blob/v0.4.0/QUICKSTART.md) instead of the steps below. `--version` does not tell them apart: a build from `main` also prints 0.4.0 for now.
 
 ---
 
@@ -80,8 +95,14 @@ With `require_client_auth = false`, the bridge also logs a `WARN` at startup: `c
 
 ## Step 5 — Install the client on the frontend server
 
+Build it from the same code as the bridge (see [Step 1](#step-1--install-the-bridge-on-the-backend-server)):
+
 ```sh
-curl -fsSL https://raw.githubusercontent.com/nahuellamas/latticeshield/main/install.sh | bash
+git clone https://github.com/nahuellamas/latticeshield.git
+cd latticeshield
+cargo build --release -p latticeshield-client -p latticeshield-cli
+export PATH="$PWD/target/release:$PATH"
+cd ..
 ```
 
 ---
