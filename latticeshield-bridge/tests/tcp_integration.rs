@@ -154,6 +154,7 @@ async fn spawn_capped_listener(
                 handshake: Arc::clone(&handshake),
                 listener: "tcp",
                 half_close: true,
+                drain_stall_limit: session::DRAIN_STALL_LIMIT,
                 metrics_state: MetricsState::new(),
                 rotate_tx: Arc::clone(&rotate_tx),
             };

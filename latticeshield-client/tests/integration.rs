@@ -187,15 +187,26 @@ fn start_client_on(
     config: ValidClientConfig,
     handshake: ClientConfig,
 ) -> JoinHandle<anyhow::Result<()>> {
+    let limit = client_session::DRAIN_STALL_LIMIT;
+    start_client_with_stall_limit(user_server_side, config, handshake, limit)
+}
+
+fn start_client_with_stall_limit(
+    user_server_side: TcpStream,
+    config: ValidClientConfig,
+    handshake: ClientConfig,
+    drain_stall_limit: Duration,
+) -> JoinHandle<anyhow::Result<()>> {
     let peer: SocketAddr = "127.0.0.1:11111".parse().unwrap();
     let pool = make_pool(config.bridge_addr);
-    tokio::spawn(client_session::handle(
+    tokio::spawn(client_session::handle_with_drain_stall_limit(
         user_server_side,
         peer,
         config,
         Arc::new(handshake),
         pool,
         None,
+        drain_stall_limit,
     ))
 }
 

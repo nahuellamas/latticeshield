@@ -50,7 +50,14 @@ impl Session {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let user = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
         let (accepted, _) = l.accept().await.unwrap();
-        Self::start_on((user, accepted), max_retries, half_close_idle_timeout_secs).await
+        let limit = client_session::DRAIN_STALL_LIMIT;
+        Self::start_on(
+            (user, accepted),
+            max_retries,
+            half_close_idle_timeout_secs,
+            limit,
+        )
+        .await
     }
 
     /// `user`: the two ends of the user connection, the user's first.
@@ -58,6 +65,7 @@ impl Session {
         (user, accepted): (TcpStream, TcpStream),
         max_retries: u32,
         half_close_idle_timeout_secs: u64,
+        drain_stall_limit: Duration,
     ) -> Self {
         let logs = Logs::default();
         let writer = logs.clone();
@@ -75,7 +83,7 @@ impl Session {
         retries(&mut config, max_retries);
         config.half_close_idle_timeout_secs = half_close_idle_timeout_secs;
         let hs = identity::load_handshake_config(&suites, &vk_path, None).unwrap();
-        let task = start_client_on(accepted, config, hs);
+        let task = start_client_with_stall_limit(accepted, config, hs, drain_stall_limit);
         let (est, bridge) = accept(&listener, &server).await;
         Self {
             user,
@@ -524,10 +532,14 @@ async fn fixed_capacity() -> usize {
 /// A session without the idle limit whose user has a reply of which the kernel takes all
 /// but the end: that waits in the client, which has seen everything the bridge sends.
 /// `complete`: the user had finished and the reply ends with an END; otherwise the tunnel is
-/// cut.
-async fn session_with_unread_tail(complete: bool) -> (Session, Vec<u8>) {
+/// cut, and the client may try `max_retries` others.
+async fn session_with_unread_tail(
+    complete: bool,
+    max_retries: u32,
+    stall: Duration,
+) -> (Session, Vec<u8>) {
     let reply = random(fixed_capacity().await + 3 * CHUNK);
-    let mut s = Session::start_on(fixed_buffers().await, 0, 0).await;
+    let mut s = Session::start_on(fixed_buffers().await, max_retries, 0, stall).await;
     if complete {
         s.user.shutdown().await.unwrap();
         assert!(matches!(s.recv().await.1, Ok(FrameResult::End)));
@@ -550,37 +562,57 @@ async fn session_with_unread_tail(complete: bool) -> (Session, Vec<u8>) {
     (s, reply)
 }
 
-/// Without the idle limit: a user that stops reading when both directions have finished, or
-/// when the tunnel was cut, holds the session for the drain bound (5 s without progress)
-/// and no longer.
+/// The limit of these tests on a plain side that accepts nothing.
+const STALL: Duration = Duration::from_secs(2);
+
+/// Nobody sets the limit in production: this is the one that applies.
+#[test]
+fn the_production_stall_limit_is_ten_minutes() {
+    let limit = client_session::DRAIN_STALL_LIMIT;
+    assert_eq!(limit, Duration::from_secs(600));
+}
+
+/// Without the idle limit: a user that accepts nothing of what is left when both directions
+/// have finished, or when the tunnel was cut, holds the session for the stall limit and no
+/// longer, and no new tunnel is opened for it. The warning says how many bytes it lost.
 #[tokio::test]
 async fn a_user_that_stops_reading_does_not_hold_the_session() {
-    for complete in [true, false] {
-        let (mut s, reply) = session_with_unread_tail(complete).await;
+    for (complete, max_retries) in [(true, 0), (false, 0), (false, 3)] {
+        let tag = format!("{complete}, {max_retries}");
+        let (mut s, reply) = session_with_unread_tail(complete, max_retries, STALL).await;
         let started = Instant::now();
         s.finish().await;
         let took = started.elapsed();
         assert!(
-            took > Duration::from_secs(4) && took < Duration::from_secs(14),
-            "{complete}: {took:?}"
+            took > STALL / 2 && took < Duration::from_secs(15),
+            "{tag}: {took:?}"
         );
         assert_eq!(s.lines(TRUNCATED).len(), usize::from(!complete));
         assert!(s.lines(CLEAN).is_empty());
+        assert_not_reconnected(&s, &tag).await;
         let (got, end) = outcome(&mut s.user).await;
         assert!(reply.starts_with(&got) && got.len() < reply.len());
         assert_eq!(end, Some(ErrorKind::ConnectionReset), "never a clean end");
+
+        let lines = s.lines("the user accepted no data for 2s");
+        assert_eq!(lines.len(), 1, "{tag}: {:?}", s.lines(""));
+        assert!(lines[0].contains("WARN"));
+        let count = lines[0].split("undelivered=").nth(1).unwrap();
+        let count = count.split_whitespace().next().unwrap();
+        let undelivered: usize = count.parse().unwrap();
+        // The user may also lose what its kernel had not taken.
+        assert!(undelivered > 0 && got.len() + undelivered <= reply.len());
     }
 }
 
-/// A user that reads a complete reply slowly (20 KB/s) gets all of it and a clean end.
-/// Progress is what the kernel accepts, and it makes room in steps (some 60 KB on macOS), so
-/// a much slower user would run into the bound.
-#[tokio::test]
-async fn a_user_that_reads_slowly_gets_a_complete_reply_without_the_idle_limit() {
-    let (mut s, reply) = session_with_unread_tail(true).await;
+/// A user that reads `rate` bytes per second gets a complete reply and a clean end with the
+/// limit of production, although its kernel accepts nothing for a long time.
+async fn a_slow_user_gets_everything(rate: usize) {
+    let limit = client_session::DRAIN_STALL_LIMIT;
+    let (mut s, reply) = session_with_unread_tail(true, 0, limit).await;
     let mut read = 0;
     while !s.task.is_finished() {
-        let n = 2048.min(reply.len() - read);
+        let n = (rate / 10).min(reply.len() - read);
         assert!(s.at_user(n).await == reply[read..read + n]);
         read += n;
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -590,11 +622,22 @@ async fn a_user_that_reads_slowly_gets_a_complete_reply_without_the_idle_limit()
     s.assert_clean().await;
 }
 
+#[tokio::test]
+async fn a_user_that_reads_20_kb_per_second_gets_a_complete_reply() {
+    a_slow_user_gets_everything(20_000).await;
+}
+
+#[tokio::test]
+#[ignore = "takes about five minutes on macOS"]
+async fn a_user_that_reads_1_kb_per_second_gets_a_complete_reply() {
+    a_slow_user_gets_everything(1_000).await;
+}
+
 /// The bridge's idle limit is told from a cut by our own clock, which is behind by the time
 /// the last byte travelled. (With the real bridge: `latticeshield-integration-tests`.)
 #[tokio::test]
 async fn a_tunnel_that_closes_at_our_idle_limit_was_ended_by_the_bridge() {
-    const ENDED_BY_BRIDGE: &str = "the bridge ended the idle half-closed session";
+    const ENDED_BY_BRIDGE: &str = "assuming that the bridge ended the idle half-closed session";
     for (limit, silence, inside, idle) in [
         (2, 2100, false, true),
         (2, 1900, false, true),

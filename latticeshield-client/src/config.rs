@@ -102,7 +102,9 @@ pub struct ClientSection {
     /// after which a session with one finished direction is ended (END record; 0
     /// disables, at most 86400). The client waits 5 seconds more before it does so
     /// itself, so that a bridge with the same limit ends the session and reports it as
-    /// idle; a bridge with a limit higher than that counts a truncation.
+    /// idle; a bridge with a limit higher than that counts a truncation. Also with 0, a
+    /// session in which nothing new can come ends when the user accepts no data for 10
+    /// minutes (`client_session::DRAIN_STALL_LIMIT`).
     #[serde(default = "default_half_close_idle_timeout_secs")]
     pub half_close_idle_timeout_secs: u64,
     /// Protocol v2 suites offered to the bridge, in preference order.

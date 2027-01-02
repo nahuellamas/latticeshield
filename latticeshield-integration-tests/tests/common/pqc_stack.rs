@@ -159,6 +159,7 @@ fn spawn_bridge_listener(listener: TcpListener, parts: BridgeParts) -> JoinHandl
                 handshake: Arc::clone(&parts.handshake),
                 listener: "tcp",
                 half_close: true,
+                drain_stall_limit: session::DRAIN_STALL_LIMIT,
                 metrics_state: Arc::clone(&parts.metrics),
                 rotate_tx: Arc::clone(&rotate_tx),
             };

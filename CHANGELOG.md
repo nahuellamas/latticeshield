@@ -82,7 +82,19 @@ All notable changes to LatticeShield will be documented in this file.
   a reset. Key rotations do not count as data. The client waits 5 seconds more
   than its value, so with equal values the bridge ends the session and logs it as
   idle; if the bridge's value is higher than the client's plus 5 seconds, the
-  bridge counts it as truncated.
+  bridge counts it as truncated. The client only infers that the bridge ended an
+  idle session, and its log says so. A user whose reply was already complete
+  keeps its clean end.
+- A session in which nothing new can come (both directions have finished, or the
+  tunnel has ended) is ended with a reset when the backend, or the user of the
+  client, accepts no byte of what is left for it during 10 minutes. This limit is
+  fixed and does not depend on `half_close_idle_timeout_secs`, also when that is
+  `0`. The bridge logs these sessions and counts them in the new counter
+  `latticeshield_stalled_sessions_total`, not as truncated; the client logs how
+  many bytes were not delivered. With default kernel buffers the limit tolerates
+  a reader of about 1 KB/s (measured on macOS: at that rate about 268 seconds
+  pass between accepted bytes); a slower reader can still lose the tail, always
+  with an error.
 - `[websocket].require_client_auth` sets client authentication for the
   WebSocket listener only; the TCP and admin listeners are not affected.
   Unset, it follows `[auth].require_client_auth`. `false` accepts clients

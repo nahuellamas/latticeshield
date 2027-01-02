@@ -337,7 +337,7 @@ async fn the_bridge_rotates_after_the_client_finished() {
 
 const BRIDGE_IDLE: &str = "sesion medio cerrada sin actividad";
 const CLIENT_IDLE: &str = "half-closed session idle";
-const ENDED_BY_BRIDGE: &str = "the bridge ended the idle half-closed session";
+const ENDED_BY_BRIDGE: &str = "assuming that the bridge ended the idle half-closed session";
 
 /// A user that finished and a backend that keeps its connection open, after `reply` and
 /// then silence. Returns once the user's connection was reset.
@@ -380,6 +380,39 @@ async fn an_idle_session_is_ended_by_the_bridge_and_is_no_truncation() {
             assert_eq!(t.counters(), (0, 0), "{bridge} / {client}");
         }
     }
+}
+
+/// The backend finished first and then nobody sends: the bridge ends the idle session after
+/// its own END. The user keeps its clean end, and the client, which cannot tell why, warns
+/// that the bridge left.
+#[tokio::test]
+async fn an_idle_session_whose_backend_finished_first_keeps_the_clean_end() {
+    let opts = StackOptions {
+        bridge_idle_secs: Some(2),
+        client_idle_secs: Some(2),
+        ..StackOptions::default()
+    };
+    let mut t = Tunnel::open(opts, None).await;
+    within(t.backend.write_all(b"whole reply")).await.unwrap();
+    within(t.backend.shutdown()).await.unwrap();
+    let end = outcome(&mut t.user).await;
+    assert_eq!(end, (b"whole reply".to_vec(), None));
+
+    // The backend has no END of the user.
+    let end = outcome(&mut t.backend).await;
+    assert_eq!(end, (vec![], Some(ErrorKind::ConnectionReset)));
+    t.logged(&["WARN", BRIDGE_IDLE, "listener=tcp"]).await;
+    t.logged(&["WARN", "bridge left after its END"]).await;
+    t.logged(&["INFO", "session ended for"]).await;
+    assert_eq!(outcome(&mut t.user).await, (vec![], None), "still clean");
+    t.assert_not_logged(&[
+        BRIDGE_TRUNCATED,
+        CLIENT_TRUNCATED,
+        CLIENT_IDLE,
+        ENDED_BY_BRIDGE,
+        "discarded",
+    ]);
+    assert_eq!(t.counters(), (0, 0));
 }
 
 /// The documented exception: a bridge limit higher than the client's plus its margin. The

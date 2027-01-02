@@ -19,7 +19,7 @@
 //! del cliente (y con un registro completo esperando no se lee mas); con salida
 //! pendiente al cliente no se lee del backend. Memoria por sentido: ~un frame maximo.
 //! Cierre: cuando un lado cierra, lo pendiente para el otro se entrega dentro de
-//! [`DRAIN_TIMEOUT`] y la sesion termina.
+//! [`DRAIN_TIMEOUT`] y la sesion termina (con half-close, ver [`DRAIN_STALL_LIMIT`]).
 //!
 //! Half-close ([`SessionContext::half_close`], the TCP listener). The relay has the same
 //! shape as the native client's (`client_session::run_relay`); here the plain side is the
@@ -36,6 +36,9 @@
 //!   - protocol error: the backend connection is reset too;
 //!   - idle: one direction had finished and no plain byte moved in either for
 //!     `[server].half_close_idle_timeout_secs`: reset, logged, not a truncation;
+//!   - stalled: nothing new could come, and the backend accepted no byte of what was left
+//!     for [`DRAIN_STALL_LIMIT`]: reset, logged, counted on its own. A client that does not
+//!     take our END for that long is a truncation;
 //!   - the backend failed: what it had sent still goes to the client, then the tunnel is
 //!     closed without END, so the client sees a truncation; not counted here.
 //!
@@ -95,6 +98,8 @@ pub struct SessionContext {
     /// truncation. `false`: the first close ends the session, no END is ever sent and
     /// a received one is a protocol error.
     pub half_close: bool,
+    /// [`DRAIN_STALL_LIMIT`]; tests use a shorter one. Not used without `half_close`.
+    pub drain_stall_limit: time::Duration,
     pub metrics_state: Arc<MetricsState>,
     pub rotate_tx: Arc<watch::Sender<u64>>,
 }
@@ -359,7 +364,9 @@ where
     let mut rotate_pending = false;
     // `stop_records` = no procesar mas registros del cliente.
     let mut stop_records = false;
-    let mut drain_deadline: Option<time::Instant> = None;
+    // Since when a closing session waits without progress. A failed write starts it again:
+    // the limit is shorter then, and the other side has all of it.
+    let mut drain_since: Option<time::Instant> = None;
     let half_close = ctx.half_close;
     let mut st = RelayState {
         half_close,
@@ -480,33 +487,43 @@ where
             break 'relay ending;
         }
         // With both directions finished, or one side gone, nothing new can come: what is
-        // queued has a short limit without progress, whatever the idle limit is.
+        // queued has a limit without progress, whatever the idle limit is.
+        let client_finished = st.end_received || records.only_end_waits();
+        let both_finished = half_close && channel.send_finished() && client_finished;
         let closing = client_done
+            || both_finished
             || if half_close {
-                let client_finished = st.end_received || records.only_end_waits();
-                st.client_error.is_some()
-                    || st.backend_lost
-                    || (channel.send_finished() && client_finished)
+                st.client_error.is_some() || st.backend_lost
             } else {
                 st.backend_done
             };
-        if closing && drain_deadline.is_none() {
-            drain_deadline = Some(time::Instant::now() + DRAIN_TIMEOUT);
+        if closing && drain_since.is_none() {
+            drain_since = Some(time::Instant::now());
         }
+        // Long while a receiver that works may be slow to take what completes its stream;
+        // short after a failure, when only the end of the other side is waited for.
+        let backend_has_work = half_close && to_backend.pending();
+        let drain_limit = if backend_has_work
+            || (both_finished && !st.backend_lost && st.client_error.is_none())
+        {
+            ctx.drain_stall_limit
+        } else {
+            DRAIN_TIMEOUT
+        };
 
         // Cada rama es cancel-safe: un `read`, un `write` (que registra cuantos bytes
         // salieron), un `flush`, un tick o un `changed`. Los frames se cifran a memoria
         // fuera del `select!`, asi que ninguna rama perdedora corta un frame.
         let write_client =
             to_client.pending() && st.client_error.is_none() && !(half_close && client_done);
-        // A session that is already closing has the shorter limit of its drain.
+        // A session that is already closing has the limit of its drain.
         let one_finished = channel.send_finished() || channel.recv_finished();
         let idle = one_finished && !closing && !idle_limit.is_zero();
         tokio::select! {
             // ── Salida al cliente ───────────────────────────────────────────
             result = to_client.write_to(&mut client_w), if write_client => {
                 match result {
-                    Ok(()) if half_close => drain_deadline = None,
+                    Ok(()) if half_close => drain_since = None,
                     Ok(()) => {}
                     Err(e) => {
                         debug!(%peer, "error escribiendo al cliente: {e}");
@@ -515,6 +532,7 @@ where
                         }
                         // What the client sent before, its END included, may still be unread.
                         st.client_error = Some(format!("error escribiendo al cliente: {e}"));
+                        drain_since = None;
                     }
                 }
             }
@@ -523,7 +541,7 @@ where
             result = to_backend.write_to(&mut backend_w), if to_backend.pending() => {
                 match result {
                     Ok(()) if half_close => {
-                        drain_deadline = None;
+                        drain_since = None;
                         last_progress = time::Instant::now();
                     }
                     Ok(()) => {}
@@ -534,6 +552,7 @@ where
                         }
                         // What the backend sent before may still be unread.
                         st.backend_lost = true;
+                        drain_since = None;
                         to_backend = Outgoing::default();
                     }
                 }
@@ -623,16 +642,14 @@ where
             }
 
             // ── Limite para entregar lo pendiente despues de un cierre ──────
-            _ = time::sleep_until(drain_deadline.unwrap_or_else(time::Instant::now)),
-                if drain_deadline.is_some() =>
+            _ = time::sleep_until(drain_since.unwrap_or_else(time::Instant::now) + drain_limit),
+                if drain_since.is_some() =>
             {
                 debug!(%peer, "cierre: no se pudo entregar lo pendiente a tiempo");
                 st.expired = true;
-                let secs = DRAIN_TIMEOUT.as_secs();
-                if half_close && !client_done && to_backend.pending() {
-                    warn!(%peer, %listener, "el backend no acepta datos hace {secs}s, se corta");
-                    st.backend_lost = true;
-                } else if half_close && !client_done && st.client_error.is_none() {
+                st.backend_stalled = backend_has_work;
+                if half_close && !client_done && !backend_has_work && st.client_error.is_none() {
+                    let secs = drain_limit.as_secs();
                     st.client_error = Some(format!("el cliente no acepta datos hace {secs}s"));
                 }
             }
@@ -658,6 +675,11 @@ where
             let secs = idle_limit.as_secs();
             warn!(%peer, %listener, "sesion medio cerrada sin actividad: ningun dato en {secs}s, se corta");
         }
+        Ending::Stalled => {
+            count_stalled_session(&ctx.metrics_state);
+            let secs = ctx.drain_stall_limit.as_secs();
+            warn!(%peer, %listener, "sesion cortada: el backend no acepta datos hace {secs}s");
+        }
         Ending::Closed | Ending::Protocol => info!(%peer, "sesion finalizada"),
         Ending::Failed(e) => result = Err(e),
     }
@@ -665,7 +687,7 @@ where
         // The tunnel is over: only the backend's connection waits for its last bytes, unless
         // the backend already had its time to take them.
         drop((client_r, client_w));
-        let reset = if st.expired && to_backend.pending() {
+        let reset = if st.backend_stalled {
             abort::arm(&backend)
         } else {
             abort::reset(&backend).await
@@ -689,6 +711,9 @@ enum Ending {
     Protocol,
     /// One direction had finished and no plain byte moved for the idle limit.
     Idle,
+    /// Nothing new could come, and the backend accepted nothing of what was left for the
+    /// stall limit.
+    Stalled,
     /// A frame for the client could not be sealed.
     Failed(anyhow::Error),
     /// A listener without half-close, or a backend that failed.
@@ -716,8 +741,10 @@ struct RelayState {
     /// Nothing is waiting to be written to the client / to the backend.
     client_up_to_date: bool,
     backend_up_to_date: bool,
-    /// What was pending at a close could not be delivered in [`DRAIN_TIMEOUT`].
+    /// What was pending at a close could not be delivered in time.
     expired: bool,
+    /// It was for the backend.
+    backend_stalled: bool,
     /// The half-close idle limit passed.
     idle: bool,
 }
@@ -736,6 +763,10 @@ fn ending(st: &RelayState) -> Option<Ending> {
     if st.idle {
         return Some(Ending::Idle);
     }
+    if st.backend_stalled {
+        // Also when the tunnel was cut: the backend is why the session ends here and now.
+        return Some(Ending::Stalled);
+    }
     if st.backend_lost {
         // Never a truncation of the tunnel, whatever else happened to it.
         let over = st.tunnel_end.is_some() || (st.client_shut && st.end_received) || st.expired;
@@ -752,7 +783,17 @@ fn ending(st: &RelayState) -> Option<Ending> {
     None
 }
 
-/// Tiempo maximo para entregar lo pendiente a un peer despues de que el otro cerro.
+/// Once both directions have finished, or the tunnel ended with verified data still queued
+/// for the backend: how long the receiving side may accept no byte before the session is
+/// ended with a reset. The idle setting does not change it.
+///
+/// So long because a slow reader looks like a stalled one: its kernel makes room in large
+/// steps. On macOS with default buffers a program that reads 1 KB/s accepts nothing for
+/// about 268 s at a time.
+pub const DRAIN_STALL_LIMIT: time::Duration = time::Duration::from_secs(600);
+
+/// Tiempo maximo para entregar lo pendiente a un peer despues de que el otro cerro. With
+/// half-close, only after one side failed.
 const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn count_truncated_session(metrics_state: &MetricsState) {
@@ -760,6 +801,13 @@ fn count_truncated_session(metrics_state: &MetricsState) {
         .truncated_sessions_total
         .fetch_add(1, Ordering::Relaxed);
     metrics::counter!(crate::metrics::TRUNCATED_SESSIONS).increment(1);
+}
+
+fn count_stalled_session(metrics_state: &MetricsState) {
+    metrics_state
+        .stalled_sessions_total
+        .fetch_add(1, Ordering::Relaxed);
+    metrics::counter!(crate::metrics::STALLED_SESSIONS).increment(1);
 }
 
 fn count_channel_error(metrics_state: &MetricsState) {
@@ -910,11 +958,11 @@ mod tests {
             s.backend_up_to_date = false;
         };
         assert_eq!(decide(pending), None);
-        let expired = |s: &mut RelayState| {
+        let stalled = |s: &mut RelayState| {
             pending(s);
-            s.expired = true;
+            (s.expired, s.backend_stalled) = (true, true);
         };
-        assert_eq!(decide(expired), truncated);
+        assert_eq!(decide(stalled), is("Stalled"));
         // The client closes as soon as both ENDs are out.
         let closed_after = |s: &mut RelayState| {
             both(s);
