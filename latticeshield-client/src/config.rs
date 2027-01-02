@@ -32,6 +32,10 @@ fn default_max_frame_size() -> usize {
     65536
 }
 
+fn default_half_close_idle_timeout_secs() -> u64 {
+    600
+}
+
 fn default_log_level() -> String {
     "info".to_string()
 }
@@ -94,6 +98,15 @@ pub struct ClientSection {
     #[serde(default = "default_max_frame_size")]
     pub max_frame_size: usize,
     pub client_sk_path: Option<PathBuf>,
+    /// Seconds without a byte of data in either direction (key rotations do not count)
+    /// after which a session with one finished direction is ended (END record; 0
+    /// disables, at most 86400). The client waits 5 seconds more before it does so
+    /// itself, so that a bridge with the same limit ends the session and reports it as
+    /// idle; a bridge with a limit higher than that counts a truncation. Also with 0, a
+    /// session in which nothing new can come ends when the user accepts no data for 10
+    /// minutes (`client_session::DRAIN_STALL_LIMIT`).
+    #[serde(default = "default_half_close_idle_timeout_secs")]
+    pub half_close_idle_timeout_secs: u64,
     /// Protocol v2 suites offered to the bridge, in preference order.
     #[serde(default = "default_suites")]
     pub suites: Vec<String>,
@@ -108,6 +121,7 @@ impl Default for ClientSection {
             suites: default_suites(),
             max_frame_size: default_max_frame_size(),
             client_sk_path: None,
+            half_close_idle_timeout_secs: default_half_close_idle_timeout_secs(),
         }
     }
 }
@@ -175,6 +189,8 @@ pub struct ValidClientConfig {
     /// `[client].suites`, validated: non-empty, known, no duplicates.
     pub suites: Vec<SuiteId>,
     pub max_frame_size: usize,
+    /// `[client].half_close_idle_timeout_secs`; 0 disables the limit.
+    pub half_close_idle_timeout_secs: u64,
     pub log_level: String,
     pub pool: PoolConfig,
     pub reconnect: ReconnectConfig,
@@ -209,6 +225,13 @@ impl ClientConfig {
             anyhow::bail!(
                 "max_frame_size must be between 1024 and 16777216, got {}",
                 self.client.max_frame_size
+            );
+        }
+
+        if self.client.half_close_idle_timeout_secs > 86_400 {
+            anyhow::bail!(
+                "client.half_close_idle_timeout_secs must be 0 (disabled) or between 1 and 86400, got {}",
+                self.client.half_close_idle_timeout_secs
             );
         }
 
@@ -247,6 +270,7 @@ impl ClientConfig {
             client_sk_path: self.client.client_sk_path,
             suites,
             max_frame_size: self.client.max_frame_size,
+            half_close_idle_timeout_secs: self.client.half_close_idle_timeout_secs,
             log_level: self.logging.level,
             pool: self.pool,
             reconnect: self.reconnect,
@@ -380,6 +404,25 @@ bridge_addr = "10.0.0.1:8443"
         assert!(
             err.contains("max_frame_size"),
             "error should reference max_frame_size, got: {err}"
+        );
+    }
+
+    #[test]
+    fn half_close_idle_timeout_default_bounds_and_error() {
+        for (toml, want) in [
+            ("", 600),
+            ("half_close_idle_timeout_secs = 0\n", 0),
+            ("half_close_idle_timeout_secs = 1\n", 1),
+            ("half_close_idle_timeout_secs = 86400\n", 86400),
+        ] {
+            let f = write_toml(&format!("[client]\n{toml}"));
+            let cfg = ClientConfig::load(f.path()).unwrap();
+            assert_eq!(cfg.half_close_idle_timeout_secs, want, "{toml}");
+        }
+        let f = write_toml("[client]\nhalf_close_idle_timeout_secs = 86401\n");
+        assert_eq!(
+            ClientConfig::load(f.path()).unwrap_err().to_string(),
+            "client.half_close_idle_timeout_secs must be 0 (disabled) or between 1 and 86400, got 86401"
         );
     }
 

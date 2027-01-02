@@ -90,7 +90,7 @@ async fn serve(mut stream: TcpStream, cfg: &ServerConfig) -> Option<(Established
     Some((est, stream))
 }
 
-/// Echoes every DATA record; answers a client rotation as the reciprocity rule says.
+/// Echoes every DATA record up to the client's END and then finishes with its own.
 async fn echo_records(est: &mut Established, stream: &mut TcpStream) {
     loop {
         match est.channel.read_frame(stream).await {
@@ -100,7 +100,10 @@ async fn echo_records(est: &mut Established, stream: &mut TcpStream) {
                 }
             }
             Ok(FrameResult::KeyRotate(_)) => {}
-            Ok(FrameResult::End) => panic!("unexpected END"),
+            Ok(FrameResult::End) => {
+                let _ = est.channel.send_end(stream).await;
+                return;
+            }
             Err(_) => return,
         }
     }
@@ -136,6 +139,7 @@ fn client_config(
         client_sk_path: sk_path.map(Path::to_path_buf),
         suites: suites.to_vec(),
         max_frame_size: MAX_FRAME,
+        half_close_idle_timeout_secs: 600,
         log_level: "info".to_string(),
         pool: PoolConfig::default(),
         reconnect: ReconnectConfig::default(),
@@ -173,26 +177,48 @@ async fn start_client(
     let user_connect = tokio::spawn(async move { TcpStream::connect(user_addr).await.unwrap() });
     let (user_server_side, _) = user_listener.accept().await.unwrap();
     let user = user_connect.await.unwrap();
+    let task = start_client_on(user_server_side, config, handshake);
+    (user, task)
+}
+
+/// The same for a user connection that is already accepted.
+fn start_client_on(
+    user_server_side: TcpStream,
+    config: ValidClientConfig,
+    handshake: ClientConfig,
+) -> JoinHandle<anyhow::Result<()>> {
+    let limit = client_session::DRAIN_STALL_LIMIT;
+    start_client_with_stall_limit(user_server_side, config, handshake, limit)
+}
+
+fn start_client_with_stall_limit(
+    user_server_side: TcpStream,
+    config: ValidClientConfig,
+    handshake: ClientConfig,
+    drain_stall_limit: Duration,
+) -> JoinHandle<anyhow::Result<()>> {
     let peer: SocketAddr = "127.0.0.1:11111".parse().unwrap();
     let pool = make_pool(config.bridge_addr);
-    let task = tokio::spawn(client_session::handle(
+    tokio::spawn(client_session::handle_with_drain_stall_limit(
         user_server_side,
         peer,
         config,
         Arc::new(handshake),
         pool,
         None,
-    ));
-    (user, task)
+        drain_stall_limit,
+    ))
 }
 
-/// The session ended: handle returned Ok and the user side got EOF with no data.
-async fn assert_closed_without_data(mut user: TcpStream, task: JoinHandle<anyhow::Result<()>>) {
+/// The user connection ended without the bridge's END, before or after a tunnel was open:
+/// handle returned Ok and the user side got a reset with no data.
+async fn assert_reset_without_data(mut user: TcpStream, task: JoinHandle<anyhow::Result<()>>) {
     task.await
         .unwrap()
         .expect("handle returns Ok on a session error");
     let mut rest = Vec::new();
-    user.read_to_end(&mut rest).await.unwrap();
+    let end = user.read_to_end(&mut rest).await.unwrap_err();
+    assert_eq!(end.kind(), std::io::ErrorKind::ConnectionReset);
     assert!(rest.is_empty(), "no data may reach the user: {rest:?}");
 }
 
@@ -245,6 +271,9 @@ async fn full_bridge_client_relay() {
                 let mut echo = Vec::new();
                 backend.read_to_end(&mut echo).await.unwrap();
                 est.channel.write_frame(&mut stream, &echo).await.unwrap();
+                est.channel.send_end(&mut stream).await.unwrap();
+                let end = est.channel.read_frame(&mut stream).await;
+                assert!(matches!(end, Ok(FrameResult::End)), "{end:?}");
             }
         })
         .await;
@@ -438,7 +467,7 @@ async fn rejected_client_key_is_not_retried() {
         let mut config = client_config(bridge.addr, &suites, Some(&sk_path));
         retries(&mut config, 3);
         let (user, task) = start_client(config, hs).await;
-        assert_closed_without_data(user, task).await;
+        assert_reset_without_data(user, task).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(
             bridge.connections(),
@@ -470,7 +499,7 @@ async fn wrong_pinned_key_is_an_auth_error_not_retried() {
         let mut config = client_config(bridge.addr, &suites, None);
         retries(&mut config, 3);
         let (user, task) = start_client(config, hs).await;
-        assert_closed_without_data(user, task).await;
+        assert_reset_without_data(user, task).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(
             bridge.connections(),
@@ -502,7 +531,7 @@ async fn no_acceptable_suite_is_not_retried() {
         let mut config = client_config(bridge.addr, &suites, None);
         retries(&mut config, 3);
         let (user, task) = start_client(config, hs).await;
-        assert_closed_without_data(user, task).await;
+        assert_reset_without_data(user, task).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(bridge.connections(), 1, "negotiation failures never retry");
     })
@@ -527,7 +556,7 @@ async fn garbage_server_hello_is_a_retried_transport_error() {
         let mut config = client_config(bridge.addr, &suites, None);
         retries(&mut config, 2);
         let (user, task) = start_client(config, hs).await;
-        assert_closed_without_data(user, task).await;
+        assert_reset_without_data(user, task).await;
         assert_eq!(bridge.connections(), 3, "one attempt plus two retries");
     })
     .await;
@@ -550,7 +579,7 @@ async fn close_mid_handshake_is_a_retried_transport_error() {
         let mut config = client_config(bridge.addr, &suites, None);
         retries(&mut config, 2);
         let (user, task) = start_client(config, hs).await;
-        assert_closed_without_data(user, task).await;
+        assert_reset_without_data(user, task).await;
         assert_eq!(bridge.connections(), 3, "one attempt plus two retries");
     })
     .await;
@@ -572,7 +601,7 @@ async fn stalled_handshake_times_out() {
         let hs = identity::load_handshake_config(&suites, &vk_path, None).unwrap();
         let started = Instant::now();
         let (user, task) = start_client(client_config(bridge.addr, &suites, None), hs).await;
-        assert_closed_without_data(user, task).await;
+        assert_reset_without_data(user, task).await;
         let elapsed = started.elapsed();
         assert!(
             elapsed >= HANDSHAKE_TIMEOUT && elapsed < HANDSHAKE_TIMEOUT + Duration::from_secs(5),
@@ -614,7 +643,7 @@ async fn tampered_records_close_the_session(order: &'static [usize]) {
     let suites = [SuiteId::P384MlKem1024];
     let hs = identity::load_handshake_config(&suites, &vk_path, None).unwrap();
     let (user, task) = start_client(client_config(bridge.addr, &suites, None), hs).await;
-    assert_closed_without_data(user, task).await;
+    assert_reset_without_data(user, task).await;
     assert_eq!(bridge.connections(), 1);
 }
 
@@ -658,7 +687,10 @@ async fn echo_rotating(est: &mut Established, stream: &mut TcpStream, rotate_eve
                 }
             }
             Ok(FrameResult::KeyRotate(_)) => {}
-            Ok(FrameResult::End) => panic!("unexpected END"),
+            Ok(FrameResult::End) => {
+                let _ = est.channel.send_end(stream).await;
+                return;
+            }
             Err(_) => return,
         }
     }
@@ -685,6 +717,8 @@ async fn echo_decoupled(est: Established, stream: TcpStream) {
                 return;
             }
         }
+        // Everything was echoed: finish.
+        let _ = writer_channel.lock().await.send_end(&mut w).await;
     });
     let mut buf = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
@@ -699,8 +733,7 @@ async fn echo_decoupled(est: Established, stream: TcpStream) {
             match res {
                 Ok(FrameResult::Data(d)) => tx.send(d).unwrap(),
                 Ok(FrameResult::KeyRotate(_)) => {}
-                Ok(FrameResult::End) => panic!("unexpected END"),
-                Err(_) => break 'outer,
+                Ok(FrameResult::End) | Err(_) => break 'outer,
             }
         }
     }
@@ -909,7 +942,7 @@ async fn close_before_first_record_is_a_retried_transport_error() {
         retries(&mut config, 2);
         let ((), logs) = capture_logs(async {
             let (user, task) = start_client(config, hs).await;
-            assert_closed_without_data(user, task).await;
+            assert_reset_without_data(user, task).await;
         })
         .await;
         assert_eq!(bridge.connections(), 3, "one attempt plus two retries");
@@ -945,7 +978,7 @@ async fn garbage_after_handshake_is_a_protocol_error() {
         retries(&mut config, 3);
         let ((), logs) = capture_logs(async {
             let (user, task) = start_client(config, hs).await;
-            assert_closed_without_data(user, task).await;
+            assert_reset_without_data(user, task).await;
         })
         .await;
         assert_eq!(bridge.connections(), 1, "protocol errors never retry");
@@ -954,8 +987,8 @@ async fn garbage_after_handshake_is_a_protocol_error() {
     .await;
 }
 
-/// After the user's EOF the client shut its bridge write half; bridge rotations
-/// that follow are not answered, and the whole response reaches the user.
+/// After the user's EOF the client sent its END; bridge rotations that follow are not
+/// answered, and the whole response reaches the user.
 #[tokio::test]
 async fn rotations_after_half_close_keep_the_response() {
     within(async {
@@ -967,7 +1000,7 @@ async fn rotations_after_half_close_keep_the_response() {
                 let Some((mut est, mut stream)) = serve(stream, &server).await else {
                     return;
                 };
-                // Only after the client's end of stream: send and rotate.
+                // Only after the client's END: send and rotate.
                 while est.channel.read_frame(&mut stream).await.is_ok() {}
                 let mut salt = [0u8; 32];
                 for i in 0..5u8 {
@@ -982,6 +1015,7 @@ async fn rotations_after_half_close_keep_the_response() {
                         .unwrap();
                 }
                 est.channel.write_frame(&mut stream, b"end").await.unwrap();
+                est.channel.send_end(&mut stream).await.unwrap();
             }
         })
         .await;
@@ -1031,9 +1065,13 @@ async fn decoded_data_is_flushed_before_a_protocol_error() {
         let hs = identity::load_handshake_config(&suites, &vk_path, None).unwrap();
         let (mut user, task) = start_client(client_config(bridge.addr, &suites, None), hs).await;
         let mut got = Vec::new();
-        user.read_to_end(&mut got).await.unwrap();
+        let end = user.read_to_end(&mut got).await.unwrap_err();
+        assert_eq!(end.kind(), std::io::ErrorKind::ConnectionReset);
         assert_eq!(got, b"partial");
         task.await.unwrap().unwrap();
     })
     .await;
 }
+
+#[path = "integration/half_close.rs"]
+mod half_close;

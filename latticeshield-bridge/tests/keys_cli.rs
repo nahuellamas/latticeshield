@@ -1034,20 +1034,22 @@ async fn assert_other_key_refused(stream: Box<dyn Duplex>, cfg: &ClientConfig, l
     assert_eq!(Some(drain(&mut stream, label).await), expected, "{label}");
 }
 
-/// The totals of connections and channel errors in the metrics page.
-async fn totals(metrics: std::net::SocketAddr) -> (u64, u64) {
+/// The value of a counter in the metrics page (0 if absent).
+async fn total(metrics: std::net::SocketAddr, name: &str) -> u64 {
     let mut http = connect(metrics, None).await;
     let request = b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     within("metrics", http.write_all(request)).await.unwrap();
     let page = String::from_utf8(drain(&mut http, "metrics").await).unwrap();
-    let total = |name: &str| {
-        page.lines()
-            .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
-            .map_or(0, |v| v.parse().unwrap())
-    };
+    page.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
+        .map_or(0, |v| v.parse().unwrap())
+}
+
+/// The totals of connections and channel errors in the metrics page.
+async fn totals(metrics: std::net::SocketAddr) -> (u64, u64) {
     (
-        total("latticeshield_connections_total"),
-        total("latticeshield_channel_errors_total"),
+        total(metrics, "latticeshield_connections_total").await,
+        total(metrics, "latticeshield_channel_errors_total").await,
     )
 }
 
@@ -1187,10 +1189,23 @@ async fn assert_listener_rules(auth: &str, switch: &str, tcp_requires: bool, ws_
                 let rotated = session.read(name).await;
                 assert!(matches!(rotated, FrameResult::KeyRotate(_)), "{name}");
                 session.echo(name).await;
+                // Only the TCP listener carries a half-close: the backend sees the END as
+                // an EOF, closes, and its own end comes back as an END.
+                let end = session.est.channel.send_end(&mut session.stream);
+                within(name, end).await.unwrap();
+                let read = session.est.channel.read_frame(&mut session.stream);
+                let last = within(name, read).await;
+                let ended = matches!(last, Ok(FrameResult::End));
+                assert_eq!(ended, name == "tcp", "{name}: {last:?}");
                 close(session.stream, name).await;
             }
         }
     }
+
+    // The clients served on TCP in the two rounds closed without END; WebSocket has none.
+    let served = if tcp_requires { 1 } else { 3 };
+    let truncated = total(metrics, "latticeshield_truncated_sessions_total").await;
+    assert_eq!(truncated, 2 * served, "{extra}");
 
     let mut child = bridge.0.take().unwrap();
     child.kill().unwrap();
@@ -1208,6 +1223,10 @@ async fn assert_listener_rules(auth: &str, switch: &str, tcp_requires: bool, ws_
         let count = |message: &str| lines(&[message, &field]);
         let label = format!("{name}: {extra}\n{log}");
         let expect = |on: usize, off: usize| if requires { on } else { off };
+        let tcp = usize::from(name == "tcp");
+        assert_eq!(count("los dos sentidos terminaron con END"), tcp, "{label}");
+        let truncated = tcp * 2 * expect(1, 3);
+        assert_eq!(count("sesion truncada"), truncated, "{label}");
         assert_eq!(
             lines(&[
                 "handshake PQC completado — cliente autenticado, canal cifrado activo peer=",

@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand};
 use latticeshield_crypto::suite::SignatureAlgorithm;
 
+mod abort;
 mod admin;
 mod config;
 mod control_plane;

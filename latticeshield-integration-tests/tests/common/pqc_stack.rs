@@ -158,6 +158,8 @@ fn spawn_bridge_listener(listener: TcpListener, parts: BridgeParts) -> JoinHandl
             let ctx = SessionContext {
                 handshake: Arc::clone(&parts.handshake),
                 listener: "tcp",
+                half_close: true,
+                drain_stall_limit: session::DRAIN_STALL_LIMIT,
                 metrics_state: Arc::clone(&parts.metrics),
                 rotate_tx: Arc::clone(&rotate_tx),
             };
@@ -206,6 +208,11 @@ pub struct StackOptions {
     pub reconnect: ReconnectConfig,
     /// `Some(interval)`: bridge key rotation enabled at that interval.
     pub key_rotation_interval: Option<std::time::Duration>,
+    /// `Some(addr)`: the client connects there instead of to the bridge (a test proxy).
+    pub client_connects_to: Option<SocketAddr>,
+    /// `Some(secs)`: that side's `half_close_idle_timeout_secs`, instead of the default.
+    pub bridge_idle_secs: Option<u64>,
+    pub client_idle_secs: Option<u64>,
 }
 
 impl Default for StackOptions {
@@ -219,6 +226,9 @@ impl Default for StackOptions {
             client_auth: ClientAuth::Off,
             reconnect: ReconnectConfig::default(),
             key_rotation_interval: None,
+            client_connects_to: None,
+            bridge_idle_secs: None,
+            client_idle_secs: None,
         }
     }
 }
@@ -292,13 +302,20 @@ async fn spawn(
 
     // ── 3. v2 key files, written and loaded like a deployment ────────────────
     let mut bridge_config = ValidConfig::for_test(backend_addr.port());
-    let mut client_config = make_client_config(bridge_addr, client_addr, opts.reconnect.clone());
+    let tunnel_addr = opts.client_connects_to.unwrap_or(bridge_addr);
+    let mut client_config = make_client_config(tunnel_addr, client_addr, opts.reconnect.clone());
     let (server_handshake, client_handshake) =
         write_and_load_stack_keys(key_dir, opts, &mut bridge_config, &mut client_config)?;
 
     if let Some(interval) = opts.key_rotation_interval {
         bridge_config.key_rotation_enabled = true;
         bridge_config.key_rotation_interval = interval;
+    }
+    if let Some(secs) = opts.bridge_idle_secs {
+        bridge_config.half_close_idle_timeout_secs = secs;
+    }
+    if let Some(secs) = opts.client_idle_secs {
+        client_config.half_close_idle_timeout_secs = secs;
     }
 
     // ── 4. Bridge accept loop ────────────────────────────────────────────────
@@ -317,7 +334,7 @@ async fn spawn(
     let bridge_listener_task = spawn_bridge_listener(bridge_listener, bridge.clone());
 
     // ── 5. Client accept loop ────────────────────────────────────────────────
-    let pool = Arc::new(ConnectionPool::new(bridge_addr, client_config.pool.clone()));
+    let pool = Arc::new(ConnectionPool::new(tunnel_addr, client_config.pool.clone()));
 
     let pool_for_warmer = Arc::clone(&pool);
     let pool_warmer_task = tokio::spawn(async move { pool_for_warmer.warm_loop().await });
@@ -372,6 +389,7 @@ fn make_client_config(
         client_sk_path: None,
         suites: DEFAULT_ALLOWED_SUITES.to_vec(),
         max_frame_size: 65536,
+        half_close_idle_timeout_secs: 600,
         log_level: "error".to_string(),
         pool: PoolConfig {
             max_size: 4,

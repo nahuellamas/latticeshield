@@ -321,6 +321,7 @@ async fn reconnect_pqc_invariant() {
         client_sk_path: None,
         suites: latticeshield_crypto::suite::DEFAULT_ALLOWED_SUITES.to_vec(),
         max_frame_size: 65536,
+        half_close_idle_timeout_secs: 600,
         log_level: "error".to_string(),
         pool: latticeshield_client::config::PoolConfig {
             max_size: 1,

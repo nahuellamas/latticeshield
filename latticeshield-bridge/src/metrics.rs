@@ -1,11 +1,14 @@
 //! Subsistema de metricas Prometheus.
 //!
-//! Expone cinco familias de metricas via el facade `metrics`:
+//! Expone estas familias de metricas via el facade `metrics`:
 //!   - latticeshield_connections_total       (counter)
 //!   - latticeshield_connections_active      (gauge)
 //!   - latticeshield_handshake_duration_seconds (histogram)
 //!   - latticeshield_bytes_transmitted_total (counter)
 //!   - latticeshield_channel_errors_total    (counter)
+//!   - latticeshield_truncated_sessions_total (counter)
+//!   - latticeshield_stalled_sessions_total  (counter)
+//!   - latticeshield_key_rotations_total     (counter)
 //!
 //! Also provides `MetricsState` — parallel `AtomicU64` counters that can be
 //! read back for control-plane heartbeat reporting (the `metrics` crate facade
@@ -23,9 +26,11 @@ pub const CONNECTIONS_ACTIVE: &str = "latticeshield_connections_active";
 pub const HANDSHAKE_DURATION: &str = "latticeshield_handshake_duration_seconds";
 pub const BYTES_TRANSMITTED: &str = "latticeshield_bytes_transmitted_total";
 pub const CHANNEL_ERRORS: &str = "latticeshield_channel_errors_total";
+pub const TRUNCATED_SESSIONS: &str = "latticeshield_truncated_sessions_total";
+pub const STALLED_SESSIONS: &str = "latticeshield_stalled_sessions_total";
 pub const KEY_ROTATIONS_TOTAL: &str = "latticeshield_key_rotations_total";
 
-/// Inicializa el recorder Prometheus y registra los descriptores de las cinco metricas.
+/// Inicializa el recorder Prometheus y registra los descriptores de las metricas.
 ///
 /// Debe llamarse una sola vez al arrancar el proceso, antes de cualquier instruccion.
 pub fn init() -> anyhow::Result<PrometheusHandle> {
@@ -50,6 +55,14 @@ pub fn init() -> anyhow::Result<PrometheusHandle> {
         "Bytes de payload transmitidos desde el backend al cliente"
     );
     describe_counter!(CHANNEL_ERRORS, "Errores en el canal cifrado AES-256-GCM");
+    describe_counter!(
+        TRUNCATED_SESSIONS,
+        "Sesiones cuyo tunel termino antes del registro END del cliente"
+    );
+    describe_counter!(
+        STALLED_SESSIONS,
+        "Sesiones cortadas porque el backend no acepto durante 10 minutos los datos que faltaba entregarle"
+    );
     describe_counter!(
         KEY_ROTATIONS_TOTAL,
         "Total number of session key rotations performed"
@@ -103,6 +116,10 @@ pub struct MetricsState {
     pub connections_active: AtomicU64,
     pub bytes_transmitted_total: AtomicU64,
     pub channel_errors_total: AtomicU64,
+    /// Local only: not part of [`MetricsSnapshot`], whose fields the heartbeat reports.
+    pub truncated_sessions_total: AtomicU64,
+    /// Local only, like `truncated_sessions_total`.
+    pub stalled_sessions_total: AtomicU64,
     pub key_rotations_total: AtomicU64,
 }
 
@@ -113,6 +130,8 @@ impl MetricsState {
             connections_active: AtomicU64::new(0),
             bytes_transmitted_total: AtomicU64::new(0),
             channel_errors_total: AtomicU64::new(0),
+            truncated_sessions_total: AtomicU64::new(0),
+            stalled_sessions_total: AtomicU64::new(0),
             key_rotations_total: AtomicU64::new(0),
         })
     }

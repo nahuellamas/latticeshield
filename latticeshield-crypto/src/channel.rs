@@ -104,7 +104,7 @@ const ROTATION_INFO_S2C: &[u8] = b"latticeshield-v2 key rotation s2c";
 pub const KEY_ROTATE_FRAME_LEN: usize = 1 + NONCE_LEN + ROTATION_NONCE_LEN + TAG_LEN;
 
 /// Total wire size of an END frame: [0x03][12B GCM nonce][16B GCM tag] = 29 bytes
-const END_FRAME_LEN: usize = 1 + NONCE_LEN + TAG_LEN;
+pub const END_FRAME_LEN: usize = 1 + NONCE_LEN + TAG_LEN;
 
 /// First part of a DATA header, enough to know the frame's length: type 1 | len 4.
 const DATA_PREFIX_LEN: usize = 1 + 4;
@@ -234,6 +234,13 @@ pub enum FrameError {
     /// The peer already ended its direction with an END record; nothing may follow it.
     #[error("receive direction finished: the peer already sent its END record")]
     RecvFinished,
+}
+
+impl FrameError {
+    /// The protocol error of a caller for which an END record has no meaning.
+    pub fn unexpected_end() -> Self {
+        Self::Invalid("unexpected END record".into())
+    }
 }
 
 /// Result of reading one frame from the channel.
@@ -581,7 +588,7 @@ impl EncryptedChannel {
     ) -> anyhow::Result<()> {
         let frame = self
             .seal_control_record(FRAME_KEY_ROTATE, salt)
-            .context("KEY_ROTATE encrypt failed")?;
+            .context("seal KEY_ROTATE frame")?;
         let (header, sealed) = frame.split_at(1 + NONCE_LEN);
         let (sealed_salt, tag) = sealed.split_at(ROTATION_NONCE_LEN);
         for (part, what) in [

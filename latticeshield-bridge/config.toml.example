@@ -12,6 +12,16 @@ backend_addr = "127.0.0.1:8080"
 # Maximum encrypted frame payload in bytes (1 KiB – 16 MiB)
 max_frame_size = 65536
 
+# When one direction of a session has finished (a half-close) and no byte of data moves
+# in either direction for this many seconds, the session is ended (0 disables; at most
+# 86400). Key rotations do not count as data.
+# The client has the same setting and waits 5 seconds more, so with equal values this bridge
+# ends the session and logs it as idle. If this value is higher than the client's plus 5, the
+# client ends it first and this bridge counts a truncated session.
+# Another limit is fixed and applies also with 0: when nothing new can come and the backend
+# accepts no byte of what is left for it during 10 minutes, the session is ended.
+half_close_idle_timeout_secs = 600
+
 [crypto]
 # Path to the server signing key (v2 key file; refused if group or others can access it: use 0600)
 # Generate with: latticeshield-bridge keygen ./keys [--algorithm ml-dsa-87|ml-dsa-65] (default ml-dsa-87)

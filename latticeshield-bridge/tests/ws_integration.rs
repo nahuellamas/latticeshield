@@ -53,6 +53,8 @@ fn make_ctx(identity: &ServerIdentity, config: &ValidConfig) -> SessionContext {
     SessionContext {
         handshake: Arc::new(session::server_config(config, identity, None).unwrap()),
         listener: "ws",
+        half_close: false,
+        drain_stall_limit: session::DRAIN_STALL_LIMIT,
         metrics_state: MetricsState::new(),
         rotate_tx: Arc::new(rotate_tx),
     }
@@ -67,6 +69,7 @@ fn make_config(backend_port: u16) -> ValidConfig {
         metrics_addr: "127.0.0.1:9000".parse().unwrap(),
         max_frame_size: 65536,
         handshake_timeout_secs: 10,
+        half_close_idle_timeout_secs: 600,
         max_connections_per_ip: 50,
         signing_key_path: dummy_path.clone(),
         allowed_suites: DEFAULT_ALLOWED_SUITES.to_vec(),

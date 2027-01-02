@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use latticeshield_crypto::{channel::FrameResult, handshake_v2::ServerConfig, transport};
+use latticeshield_crypto::{handshake_v2::ServerConfig, transport, FrameError, FrameResult};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
@@ -167,7 +167,7 @@ async fn handle_admin_connection(
                 }
             }
             Ok(FrameResult::End) => {
-                warn!(%peer, "admin: error leyendo frame: invalid frame: unexpected END record");
+                warn!(%peer, "admin: error leyendo frame: {}", FrameError::unexpected_end());
                 return Ok(());
             }
             Err(e) => {

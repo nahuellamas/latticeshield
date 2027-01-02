@@ -4,7 +4,7 @@
 //!
 //! `tests/vectors/v2_record_end.json` comes from `tests/vectors/gen_v2_record_end.py`,
 //! independent of this crate.
-use latticeshield_crypto::channel::complete_frame_len;
+use latticeshield_crypto::channel::{complete_frame_len, END_FRAME_LEN};
 use latticeshield_crypto::schedule::{CombinerInput, KeySchedule};
 use latticeshield_crypto::suite::SuiteId;
 use latticeshield_crypto::ChannelRole::{self, Client, Server};
@@ -12,6 +12,7 @@ use latticeshield_crypto::{EncryptedChannel, FrameError, FrameResult};
 
 const MAX: usize = 64 * 1024;
 const END_LEN: usize = 29;
+const _: () = assert!(END_FRAME_LEN == END_LEN);
 const SALT: [u8; 32] = [0xA1; 32];
 const SCHEDULE: &str = include_str!("vectors/v2_key_schedule.json");
 const RECORDS: &str = include_str!("vectors/v2_record_end.json");
@@ -455,6 +456,59 @@ fn after_seal_end_every_send_is_refused_and_the_other_direction_still_receives()
     }
 }
 
+/// An END of the receiver's own direction, of an epoch it has not reached or under the
+/// key of the epoch it left: refused, nothing is finished, and the genuine records of
+/// both directions still open.
+#[test]
+fn end_records_of_another_direction_or_epoch_are_refused_without_changing_state() {
+    let mismatch =
+        |seq: u64, epoch: u32| invalid(format!("nonce mismatch for seq {seq} at epoch {epoch}"));
+    for suite in SuiteId::ALL {
+        for role in [Client, Server] {
+            let other = if role == Client { Server } else { Client };
+            // Reflected: `rx`'s own direction, with the seq and epoch it expects.
+            let (mut tx, mut rx) = (ch(suite, other), ch(suite, role));
+            let reflected = end(&mut ch(suite, role));
+            let genuine = end(&mut ch(suite, other));
+            assert_eq!(reflected[..13], genuine[..13], "same type and nonce");
+            let e = rx.open_frame(&reflected).unwrap_err();
+            assert_eq!(debug(e), debug(FrameError::AeadFailure));
+            assert_eq!(finished(&rx), (false, false));
+
+            // Next epoch, before `rx` saw the rotation.
+            let mut ahead = ch(suite, other);
+            rotate(&mut ahead, &SALT);
+            let e = rx.open_frame(&end(&mut ahead)).unwrap_err();
+            assert_eq!(debug(e), mismatch(0, 0));
+            assert_eq!(finished(&rx), (false, false));
+
+            // Previous epoch, after the rotation: as sent, and with the new epoch
+            // written into its nonce.
+            let mut old = end(&mut ch(suite, other));
+            assert_eq!(open_rotate(&mut rx, &rotate(&mut tx, &SALT)), SALT);
+            let e = rx.open_frame(&old).unwrap_err();
+            assert_eq!(debug(e), mismatch(0, 1));
+            old[9..13].copy_from_slice(&1u32.to_be_bytes());
+            let e = rx.open_frame(&old).unwrap_err();
+            assert_eq!(debug(e), debug(FrameError::AeadFailure));
+            assert_eq!(finished(&rx), (false, false));
+
+            assert_eq!(open_data(&mut rx, &seal(&mut tx, b"next")), b"next");
+            assert_eq!(open_data(&mut tx, &seal(&mut rx, b"reply")), b"reply");
+            open_end(&mut rx, &end(&mut tx));
+            open_end(&mut tx, &end(&mut rx));
+            assert_eq!((finished(&rx), finished(&tx)), ((true, true), (true, true)));
+        }
+    }
+}
+
+/// What a caller that gives END no meaning reports.
+#[test]
+fn unexpected_end_is_an_invalid_frame() {
+    let e = FrameError::unexpected_end();
+    assert_eq!(e.to_string(), "invalid frame: unexpected END record");
+}
+
 #[cfg(feature = "transport")]
 mod against_async {
     use super::*;
@@ -621,6 +675,71 @@ mod against_async {
             assert!(matches!(e, FrameError::SendFinished), "{e:?}");
             let reply = seal(&mut ch(suite, Server), b"reply");
             assert_eq!(open_data(&mut a, &reply), b"reply");
+        }
+    }
+
+    /// A `send_end` dropped after any number of bytes went out: the direction is
+    /// finished, nothing more is written, and receiving goes on through a rotation. A
+    /// future that was never polled sealed nothing.
+    #[tokio::test]
+    async fn a_cancelled_send_end_finishes_the_send_direction() {
+        for suite in SuiteId::ALL {
+            let want = end(&mut ch(suite, Client));
+            for sent in 1..END_LEN {
+                let tag = format!("{suite:?} {sent}");
+                let mut a = ch(suite, Client);
+                // The pipe holds `sent` bytes, so the write stops there.
+                let (mut near, mut far) = tokio::io::duplex(sent);
+                {
+                    let send = a.send_end(&mut near);
+                    tokio::pin!(send);
+                    let poll = std::future::poll_fn(|cx| {
+                        std::task::Poll::Ready(send.as_mut().poll(cx).is_pending())
+                    });
+                    assert!(poll.await, "{tag}: the write must be pending");
+                }
+                assert_eq!(finished(&a), (true, false), "{tag}");
+
+                let mut out = Vec::new();
+                let rotation = within(a.send_key_rotate(&mut out, &SALT)).await;
+                let rotation = rotation.unwrap_err();
+                assert_eq!(
+                    format!("{rotation:#}"),
+                    format!("seal KEY_ROTATE frame: {}", FrameError::SendFinished)
+                );
+                for e in [
+                    a.seal_frame(b"late", &mut out),
+                    a.seal_key_rotate(&SALT, &mut out),
+                    a.seal_end(&mut out),
+                    within(a.write_frame(&mut out, b"late")).await,
+                    within(a.send_end(&mut out)).await,
+                    Err(rotation.downcast().unwrap()),
+                ] {
+                    assert!(matches!(e, Err(FrameError::SendFinished)), "{tag}: {e:?}");
+                }
+                assert!(out.is_empty(), "{tag}");
+
+                drop(near);
+                let mut wire = Vec::new();
+                within(tokio::io::AsyncReadExt::read_to_end(&mut far, &mut wire))
+                    .await
+                    .unwrap();
+                assert_eq!(wire, want[..sent], "{tag}");
+
+                let mut b = ch(suite, Server);
+                assert_eq!(open_data(&mut a, &seal(&mut b, b"reply")), b"reply");
+                assert_eq!(open_rotate(&mut a, &rotate(&mut b, &SALT)), SALT);
+                assert!(!a.send_epoch_behind(), "{tag}");
+                assert_eq!(open_data(&mut a, &seal(&mut b, b"rekeyed")), b"rekeyed");
+                open_end(&mut a, &end(&mut b));
+            }
+
+            let mut a = ch(suite, Client);
+            let mut out = Vec::new();
+            drop(a.send_end(&mut out));
+            assert!(out.is_empty());
+            assert_eq!(finished(&a), (false, false), "{suite:?}");
+            assert_eq!(end(&mut a), want, "no sequence number was consumed");
         }
     }
 

@@ -57,6 +57,7 @@ fn make_config(backend_port: u16) -> ValidConfig {
         metrics_addr: "127.0.0.1:9000".parse().unwrap(),
         max_frame_size: 65536,
         handshake_timeout_secs: 10,
+        half_close_idle_timeout_secs: 600,
         max_connections_per_ip: 50,
         signing_key_path: dummy.clone(),
         allowed_suites: DEFAULT_ALLOWED_SUITES.to_vec(),
@@ -152,6 +153,8 @@ async fn spawn_capped_listener(
             let ctx = SessionContext {
                 handshake: Arc::clone(&handshake),
                 listener: "tcp",
+                half_close: true,
+                drain_stall_limit: session::DRAIN_STALL_LIMIT,
                 metrics_state: MetricsState::new(),
                 rotate_tx: Arc::clone(&rotate_tx),
             };

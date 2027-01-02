@@ -435,7 +435,7 @@ async fn run_admin_command(
             FrameResult::End => {
                 return Err(unexplained(
                     "reading response frame",
-                    "invalid frame: unexpected END record",
+                    FrameError::unexpected_end(),
                 ));
             }
         }
