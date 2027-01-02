@@ -52,7 +52,7 @@ The repository records no comparison with a pure Rust TLS provider; see Open que
 ## Findings
 
 - `CONTRIBUTING.md:46` calls the project "intentionally pure Rust with no OpenSSL, no oqs-rs, no C bindings", and `CONTRIBUTING.md:61` refuses dependencies that introduce FFI. The bridge already depends on `aws-lc-rs` (`Cargo.toml:43`, `latticeshield-bridge/src/main.rs:87`). `README.md:647` describes the exception correctly.
-- `CONTRIBUTING.md:45` says the codebase has zero `unsafe` blocks. There is one, a call to `libc::flock`, in `latticeshield-audit/src/log.rs:482`.
+- `CONTRIBUTING.md:45` says the codebase has zero `unsafe` blocks. There is one in shipped code, a call to `libc::flock`, in `latticeshield-audit/src/log.rs:482`; some tests have others.
 
 ## Open questions
 

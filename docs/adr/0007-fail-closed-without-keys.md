@@ -41,7 +41,7 @@ We will stop the bridge at startup, before any listener binds, when a key that i
 
 `server::run` loads and checks these keys before it starts a listener or a task (`latticeshield-bridge/src/server.rs:46-47`). At run time, a cloud response with a missing or invalid signature, or a timestamp outside the window, yields no commands (`latticeshield-bridge/src/control_plane.rs:335-417`).
 
-Running without client authentication must be written down: `require_client_auth = false`, for all data listeners or only for WebSocket. The bridge then logs a warning (`latticeshield-bridge/src/config.rs:756-770`, `latticeshield-bridge/src/config.rs:889-894`).
+Running without client authentication must be written down: `require_client_auth = false`, for the PQC TCP and WebSocket listeners or only for WebSocket. The bridge then logs a warning (`latticeshield-bridge/src/config.rs:756-770`, `latticeshield-bridge/src/config.rs:889-894`).
 
 ## Alternatives considered
 

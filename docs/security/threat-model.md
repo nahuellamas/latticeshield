@@ -156,7 +156,7 @@ Off by default. The control plane itself is outside this repository.
 | Threat | Example | Mitigation in place (code) | Gap / action |
 |---|---|---|---|
 | S | A fake control plane sends commands | Signature by a pinned key; the bridge does not start without it (`control_plane.rs:send_heartbeat`, `config.rs:Config::validate`) | None known while the cloud key is safe |
-| S | A fake bridge registers | `install_token`, checked by the control plane | The request is not signed, so it does not prove possession of `server.sk`. A missing token only logs a warning |
+| S | A fake bridge registers | `install_token`; whether the control plane checks it is not visible in this repository | The request is not signed, so it does not prove possession of `server.sk`. A missing token only logs a warning |
 | T | Replayed commands | 300 s freshness window (`control_plane.rs:SIGNED_RESPONSE_FRESHNESS_SECS`) | No nonce and no bridge identifier: inside the window a response can be replayed, also to another bridge with the same cloud key. The effect is an extra key rotation |
 | T | Altered registration response | HTTPS, if configured | The response is not signed. `endpoint` may be `http://`, which is accepted without a warning |
 | R | Who ordered a rotation | `BridgeCommand::Rotate executed` in the log (`server.rs:run`) | Ordinary log |

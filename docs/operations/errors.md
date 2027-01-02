@@ -104,8 +104,8 @@ The client tells the local application nothing: it closes the TCP connection and
 | QUIC | connection closed with reason `rate-limited` | Per-IP limit reached | yes, later | `latticeshield-bridge/src/server.rs:645` |
 | WebSocket | HTTP 403 | `Origin` missing or not allowed | no | `latticeshield-bridge/src/ws.rs:296`, `latticeshield-bridge/src/ws.rs:312` |
 | TLS | HTTP 400 | The request head is longer than 8 KiB | no | `latticeshield-bridge/src/server.rs:561` |
-| TLS, `GET /vk/<token>` | HTTP 404 `{"error":"token not found"}` | Unknown token. The bridge forgets every token when it restarts | no, ask for a new one | `latticeshield-bridge/src/vk_share.rs:114` |
-| TLS, `GET /vk/<token>` | HTTP 410 `{"error":"token expired"}` | Older than 600 s | no, ask for a new one | `latticeshield-bridge/src/vk_share.rs:120` |
+| TLS, `GET /vk/<token>` | HTTP 404 `{"error":"token not found"}` | Unknown token, or an expired one already removed (`latticeshield-bridge/src/vk_share.rs:84`). The bridge forgets every token when it restarts | no, ask for a new one | `latticeshield-bridge/src/vk_share.rs:114` |
+| TLS, `GET /vk/<token>` | HTTP 410 `{"error":"token expired"}` | First request for a token older than 600 s, if it was not removed before | no, ask for a new one | `latticeshield-bridge/src/vk_share.rs:120` |
 | TLS, `GET /vk/<token>` | HTTP 410 `{"error":"token already used"}` | Each token works once | no, ask for a new one | `latticeshield-bridge/src/vk_share.rs:124` |
 | Admin | `{"type":"Error","message":"vk share token store full"}` | `VkShareError::TooManyTokens`: the limit `LATTICE_VK_TOKEN_MAX` is reached | yes, once tokens expire | `latticeshield-bridge/src/admin.rs:244` |
 | Admin | connection closed, no answer | Rate limit or handshake timeout | yes, later | `latticeshield-bridge/src/admin.rs:297`, `latticeshield-bridge/src/admin.rs:131` |

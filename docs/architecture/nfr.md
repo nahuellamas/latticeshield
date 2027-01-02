@@ -94,13 +94,13 @@ The byte trigger counts only payload from backend to client (`latticeshield-brid
 | Handshake time | 10 s | fixed | `latticeshield-client/src/client_session.rs:45` |
 | Delivery to the application after the bridge closes | 5 s | fixed | `latticeshield-client/src/client_session.rs:51` |
 | Record payload | 65,536 bytes, 1,024 to 16,777,216 | `[client].max_frame_size` | `latticeshield-client/src/config.rs:32`, `latticeshield-client/src/config.rs:208` |
-| Idle connections kept | 4 at most, 2 opened in advance | `[pool].max_size`, `[pool].warm_size` | `latticeshield-client/src/config.rs:40`, `latticeshield-client/src/config.rs:46` |
+| Idle connections kept | 2 at most, all opened in advance | `[pool].warm_size` | `latticeshield-client/src/config.rs:46`, `latticeshield-client/src/pool.rs:105` |
 | Age at which an idle connection is discarded | 30 s | `[pool].idle_timeout_secs` | `latticeshield-client/src/config.rs:43` |
 | Interval between refills of the pool | 5 s | `[pool].warm_interval_secs` | `latticeshield-client/src/config.rs:49` |
 | Retries | 0 (reconnection off) | `[reconnect].max_retries` | `latticeshield-client/src/config.rs:53` |
 | Wait before a retry | 100 ms, doubling up to 30,000 ms, plus or minus 20 % | `[reconnect].base_delay_ms`, `[reconnect].max_delay_ms` | `latticeshield-client/src/config.rs:56`, `latticeshield-client/src/config.rs:59`, `latticeshield-client/src/client_session.rs:404` |
 
-`[pool].max_size` limits the idle connections, not the active ones: with an empty pool, every new local connection opens another one (`latticeshield-client/src/pool.rs:70`).
+`[pool].max_size` (4 by default) changes nothing in practice: only the warmer adds idle connections, up to `warm_size` (`latticeshield-client/src/pool.rs:105-109`), which cannot be above `max_size` (`latticeshield-client/src/config.rs:225`). Nothing limits the active connections: with an empty pool, every new local connection opens another one (`latticeshield-client/src/pool.rs:70`).
 
 ## Browser SDK, CLI and formats
 

@@ -158,7 +158,7 @@ Every line number in this section without a file name belongs to `latticeshield-
 | `[client].client_sk_path` | unset | Client signing key, with its `.vk` next to it. Same algorithm as the pinned key (`latticeshield-client/src/identity.rs:178`) | when the bridge requires client authentication | the file is | `:96`, `:110` |
 | `[client].suites` | `["p384-mlkem1024"]` | Suites offered, in preference order. Same list rules as `allowed_suites` | no | no | `:99`, `:24` |
 | `[logging].level` | `"info"` | Filter of the log output. `$RUST_LOG` replaces it (`latticeshield-client/src/main.rs:34`) | no | no | `:143`, `:36` |
-| `[pool].max_size` | `4` | Most idle TCP connections kept open to the bridge (`latticeshield-client/src/pool.rs:146`). It does not limit sessions. At least 1 (`:222`) | no | no | `:119`, `:40` |
+| `[pool].max_size` | `4` | Upper bound for idle TCP connections to the bridge (`latticeshield-client/src/pool.rs:146`). No effect of its own: the pool never holds more than `warm_size` (`latticeshield-client/src/pool.rs:105-109`). It does not limit sessions. At least 1 (`:222`) | no | no | `:119`, `:40` |
 | `[pool].idle_timeout_secs` | `30` s | Age at which an idle connection is discarded when the next one is taken (`latticeshield-client/src/pool.rs:55`). At least 1 (`:228`). See [Findings](#findings) | no | no | `:121`, `:43` |
 | `[pool].warm_size` | `2` | Idle connections opened in advance; `0` turns that off (`latticeshield-client/src/pool.rs:96`). Not above `max_size` (`:225`) | no | no | `:123`, `:46` |
 | `[pool].warm_interval_secs` | `5` s | Time between refills. At least 1 (`:231`) | no | no | `:125`, `:49` |
