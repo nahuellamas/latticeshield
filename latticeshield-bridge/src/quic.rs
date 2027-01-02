@@ -119,6 +119,8 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     fn make_self_signed_files() -> (NamedTempFile, NamedTempFile) {
+        // The workspace build enables both rustls providers, so none is chosen by itself.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
             .expect("rcgen failed");
         let mut cert_f = NamedTempFile::new().unwrap();
@@ -306,6 +308,7 @@ mod tests {
     /// Build a (client_endpoint, server_endpoint) pair using rcgen self-signed cert.
     /// Client uses a custom ServerCertVerifier that accepts self-signed certs (test only).
     async fn make_quic_pair() -> (quinn::Endpoint, quinn::Endpoint) {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
         use std::sync::Arc;
 

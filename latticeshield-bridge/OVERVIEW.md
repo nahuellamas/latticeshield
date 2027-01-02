@@ -10,17 +10,17 @@ This is the server-side gateway — like a security guard at the entrance of a b
 - Accepts connections from three types of clients: the LatticeShield agent, standard HTTPS web clients like browsers or curl, and QUIC (that means: a newer, faster connection protocol used by modern browsers) clients — all on separate ports.
 - Publishes live metrics (that means: a real-time count of connections, bytes, and errors) to a monitoring endpoint so you can watch what is happening.
 - Generates and manages its own signing keys so it can prove its identity to connecting clients.
-- Reports its status to a management server (that means: a central service that tracks all deployed gateways) periodically, and every report carries a digital signature so the management server can confirm it came from the real bridge.
+- Can report its status to a management server (that means: a central service that tracks all deployed gateways). This is off by default, and no such server exists yet: the bridge side is implemented and tested against a reference implementation. [CONTROL_PLANE.md](CONTROL_PLANE.md) is the specification for whoever builds the other side.
 - Issues one-time secure download links so new client operators can safely obtain the server's digital ID card without manual file transfers.
-- Accepts a one-time onboarding code (that means: a short secret issued by the management server) during first registration so only authorized bridges can join the fleet.
-- Communicates with the management server using quantum-resistant encryption (that means: even a future quantum computer cannot read the traffic between the bridge and the cloud).
+- Proves, the first time it registers, that it holds an install token (that means: a secret of at least 32 characters issued by the management server) without ever sending the token.
+- Signs every message to the management server with its own post-quantum key, and believes an answer only if the one pinned key of that server signed it for exactly this request. The connection itself is ordinary HTTPS: it protects the content against a future quantum computer only when the server also supports the hybrid key exchange X25519MLKEM768, which the bridge offers first.
 - Carries the end of each direction of a connection, not only its bytes. When a program finishes sending but still wants to read the answer (a "half-close"), the other side sees exactly that, and the answer arrives whole.
 - Tells a connection that finished from one that was cut. If the tunnel is broken before the client said it was done, your service gets an error instead of a normal end, the log says the session was truncated, and a counter goes up.
-- Executes operational commands from the management server, such as rotating encryption keys across all active client sessions.
+- Executes commands from the management server. Today there is one: rotate the encryption keys of all active sessions. Each command runs once per process, and its result is reported back.
 
 ## How It Fits Together
 
-latticeshield-bridge is the server half of the system. It depends on latticeshield-crypto for all security math and exposes a library interface (that means: a set of functions other programs can call) used by latticeshield-cli to generate keys without starting the full server. latticeshield-client connects to it from the user's machine to establish an encrypted tunnel (that means: a private channel through which data flows safely). The backend service sits behind the bridge and never sees raw internet traffic. The bridge also phones home (that means: sends periodic status updates) to a cloud management server to report its health and receive operational instructions — this connection is now protected with the same quantum-resistant math used between client and bridge.
+latticeshield-bridge is the server half of the system. It depends on latticeshield-crypto for all security math and exposes a library interface (that means: a set of functions other programs can call) used by latticeshield-cli to generate keys without starting the full server. latticeshield-client connects to it from the user's machine to establish an encrypted tunnel (that means: a private channel through which data flows safely). The backend service sits behind the bridge and never sees raw internet traffic. If the control plane is turned on, the bridge also sends periodic status updates to a management server and receives commands in the answers. Those messages are signed with ML-DSA, the same signature the handshake uses; they do not go through the encrypted tunnel used between client and bridge.
 
 ## How a Session Ends
 
@@ -41,8 +41,19 @@ A direction that finished starts no key rotation and answers none. When nothing 
 
 The WebSocket listener does not use END yet: there the first side that closes ends the session, and an END is a protocol error. The admin listener does not use it either.
 
+## The Control Plane
+
+Off unless `[control_plane].enabled = true`. The bridge registers, then sends a heartbeat every `heartbeat_interval_secs`. If registration fails it tries again after a random wait that grows from about 5 seconds to at most 300, for as long as it runs; the proxy is not affected. What the log says:
+
+- `registered with control plane`: with the agent id and the difference between the two clocks.
+- `control plane: registration failed: …; will register again`: the reason, and the wait in `retry_in_ms`. `HTTP 421` means that the server does not have the key in `cloud_vk_path`, `HTTP 403` that the install token is missing, wrong or spent, `HTTP 401` usually that the clock is off by more than 300 seconds.
+- `control plane: heartbeat failed (will retry): …`: no command of that answer ran; the next heartbeat goes out at the next interval.
+
+Every message, check and limit is in [CONTROL_PLANE.md](CONTROL_PLANE.md).
+
 ## What Changed in This Release
 
+- The control-plane client speaks protocol v2 and only that. Both sides sign every message, the registration included; the install token is no longer sent; a failed registration is retried instead of turning heartbeats off; redirects are not followed; answers over 64 KiB are refused. The settings are stricter: `endpoint` must be `https` (plain `http` only to this same machine), and an install token must have at least 32 characters.
 - The TCP listener carries half-closes and reports truncated sessions (see "How a Session Ends"). Bridge and agent must both be from this version: with an older agent every session is reported as truncated.
 
 - The bridge now checks that every WebSocket origin entry in the config is a real URL with a scheme. If any entry is malformed the bridge refuses to start and tells you exactly which entry is wrong — you find out immediately on restart, not during the first real connection.
@@ -53,4 +64,4 @@ The WebSocket listener does not use END yet: there the first side that closes en
 - The bridge now logs the protocol it speaks (`protocol = "v2"`) at startup alongside the version number, so operators can confirm which cryptographic protocol version is running.
 
 ---
-*Last updated: 2026-12-28 — pqc-hardening-v2 (T4.3g2)*
+*Last updated: 2026-12-30 — pqc-hardening-v2 (T5)*

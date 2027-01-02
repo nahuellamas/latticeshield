@@ -3,8 +3,9 @@
 use latticeshield_crypto::keyfile;
 use latticeshield_crypto::relsig::{self, ReleaseSigError};
 use latticeshield_crypto::sig::{
-    self, Signature, SigningKey, VerifyingKey, BRIDGE_HEARTBEAT_CONTEXT, CLIENT_AUTH_CONTEXT,
-    CLOUD_COMMAND_CONTEXT, RELEASE_CONTEXT, SERVER_HELLO_CONTEXT,
+    self, Signature, SigningKey, VerifyingKey, BRIDGE_HEARTBEAT_CONTEXT, BRIDGE_REGISTER_CONTEXT,
+    CLIENT_AUTH_CONTEXT, CLOUD_COMMAND_CONTEXT, CLOUD_REGISTER_CONTEXT, RELEASE_CONTEXT,
+    SERVER_HELLO_CONTEXT,
 };
 use latticeshield_crypto::suite::SignatureAlgorithm::{MlDsa65, MlDsa87};
 use rand_core::OsRng;
@@ -295,6 +296,8 @@ fn a_signature_of_another_role_in_a_release_file_is_refused() {
         CLIENT_AUTH_CONTEXT,
         CLOUD_COMMAND_CONTEXT,
         BRIDGE_HEARTBEAT_CONTEXT,
+        BRIDGE_REGISTER_CONTEXT,
+        CLOUD_REGISTER_CONTEXT,
         b"",
     ] {
         assert_eq!(

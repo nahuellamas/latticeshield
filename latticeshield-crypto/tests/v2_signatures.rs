@@ -2,8 +2,8 @@
 
 use latticeshield_crypto::sig::{
     generate, sign, verify, SigError, Signature, SigningKey, VerifyingKey,
-    BRIDGE_HEARTBEAT_CONTEXT, CLIENT_AUTH_CONTEXT, CLOUD_COMMAND_CONTEXT, MAX_CONTEXT_LEN,
-    RELEASE_CONTEXT, SEED_LEN, SERVER_HELLO_CONTEXT,
+    BRIDGE_HEARTBEAT_CONTEXT, BRIDGE_REGISTER_CONTEXT, CLIENT_AUTH_CONTEXT, CLOUD_COMMAND_CONTEXT,
+    CLOUD_REGISTER_CONTEXT, MAX_CONTEXT_LEN, RELEASE_CONTEXT, SEED_LEN, SERVER_HELLO_CONTEXT,
 };
 use latticeshield_crypto::suite::{SignatureAlgorithm, SuiteId};
 use rand_core::{CryptoRng, OsRng, RngCore};
@@ -80,6 +80,39 @@ fn context_strings_are_the_l21_values() {
     assert_eq!(CLIENT_AUTH_CONTEXT, b"latticeshield-v2-client-auth");
     assert_eq!(CLOUD_COMMAND_CONTEXT, b"latticeshield-v2-cloud-command");
     assert_eq!(MAX_CONTEXT_LEN, 255);
+}
+
+/// Every message type of the control plane has its own context: a signature made
+/// for one verifies under no other.
+#[test]
+fn control_plane_contexts_are_separate_from_each_other() {
+    let contexts = [
+        (
+            BRIDGE_REGISTER_CONTEXT,
+            &b"latticeshield-v2-bridge-register"[..],
+        ),
+        (CLOUD_REGISTER_CONTEXT, b"latticeshield-v2-cloud-register"),
+        (
+            BRIDGE_HEARTBEAT_CONTEXT,
+            b"latticeshield-v2-bridge-heartbeat",
+        ),
+        (CLOUD_COMMAND_CONTEXT, b"latticeshield-v2-cloud-command"),
+    ];
+    for alg in ALGS {
+        let (sk, vk) = generate(alg, &mut OsRng);
+        for (ctx, text) in contexts {
+            assert_eq!(ctx, text);
+            let sig = sign(&sk, MSG, ctx, &mut OsRng).unwrap();
+            for (other, _) in contexts {
+                let expected = if other == ctx {
+                    Ok(())
+                } else {
+                    Err(SigError::InvalidSignature)
+                };
+                assert_eq!(verify(&vk, MSG, other, &sig), expected, "{alg:?}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -166,6 +199,8 @@ fn release_context_is_separate_from_every_other_role() {
             CLIENT_AUTH_CONTEXT,
             CLOUD_COMMAND_CONTEXT,
             BRIDGE_HEARTBEAT_CONTEXT,
+            BRIDGE_REGISTER_CONTEXT,
+            CLOUD_REGISTER_CONTEXT,
             b"",
         ] {
             assert_eq!(verify(&vk, MSG, ctx, &release), bad, "{alg:?} {ctx:?}");

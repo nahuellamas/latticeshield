@@ -9,6 +9,9 @@ use std::process::{Command, Output};
 
 use latticeshield_crypto::keyfile;
 
+mod reference_cloud;
+use reference_cloud::Cloud;
+
 const BIN: &str = env!("CARGO_BIN_EXE_latticeshield-bridge");
 
 fn run(args: &[&str]) -> Output {
@@ -377,103 +380,237 @@ fn run_refuses_bad_verifying_key_files_and_binds_nothing() {
     }
 }
 
-/// The real binary with the control plane enabled registers and sends a signed
-/// heartbeat over plain `http://127.0.0.1` (the config only requires a valid URL).
-#[tokio::test(flavor = "multi_thread")]
-async fn run_with_control_plane_registers_and_sends_signed_heartbeat() {
-    use latticeshield_crypto::sig;
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+// ── T5: control-plane protocol v2 with the real binary ───────────────────────
 
-    let cloud = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/agents/register"))
-        .respond_with(
-            ResponseTemplate::new(201).set_body_json(serde_json::json!({ "agent_id": "a1" })),
-        )
-        .mount(&cloud)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/agents/a1/heartbeat"))
-        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
-        .mount(&cloud)
-        .await;
+const INSTALL_TOKEN: &str = "a token of at least 32 characters";
 
-    let dir = tempfile::tempdir().unwrap();
-    let cloud_keys = tempfile::tempdir().unwrap();
-    let out = run(&["admin-keygen", cloud_keys.path().to_str().unwrap()]);
+/// A reference cloud with a fresh ML-DSA-87 key and the path of its verifying key.
+fn reference_cloud_in(dir: &Path) -> (std::sync::Arc<Cloud>, std::path::PathBuf) {
+    let out = run(&["admin-keygen", dir.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(0));
-    let extra = format!(
-        "[auth]\nrequire_client_auth = false\n\n[control_plane]\nenabled = true\n\
-         endpoint = \"{}\"\nheartbeat_interval_secs = 5\ncloud_vk_path = \"{}\"\n",
-        cloud.uri(),
-        cloud_keys.path().join("admin.vk").display()
-    );
-    let (config, _, _) = write_config(dir.path(), &extra);
-    let mut bridge = spawn_bridge(&config);
+    let own = keyfile::load_signing_key(&dir.join("admin.sk")).unwrap();
+    let cloud = Cloud::new(vec![own], None);
+    cloud.add_token(INSTALL_TOKEN, true);
+    (cloud, dir.join("admin.vk"))
+}
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let reqs = loop {
-        let reqs = cloud.received_requests().await.unwrap();
-        if reqs.iter().any(|r| r.url.path().ends_with("/heartbeat")) {
-            break reqs;
-        }
-        let child = bridge.0.as_mut().unwrap();
-        if child.try_wait().unwrap().is_some() {
+fn control_plane_toml(endpoint: &str, cloud_vk: &Path) -> String {
+    format!(
+        "[auth]\nrequire_client_auth = false\n\n[control_plane]\nenabled = true\n\
+         endpoint = \"{endpoint}\"\nheartbeat_interval_secs = 5\ncloud_vk_path = \"{}\"\n",
+        cloud_vk.display()
+    )
+}
+
+/// Waits until `cloud` has received `n` requests, failing if the bridge exits first.
+async fn wait_for_requests(bridge: &mut Killer, cloud: &Cloud, n: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while cloud.exchanges().len() < n {
+        if bridge.0.as_mut().unwrap().try_wait().unwrap().is_some() {
             let out = bridge.0.take().unwrap().wait_with_output().unwrap();
             panic!("bridge exited: {out:?}");
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "no heartbeat within 30 s"
+            "{n} requests within 60 s: {:?}",
+            cloud.exchanges()
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    };
-    let child = bridge.0.as_mut().unwrap();
+    }
+}
+
+/// Kills the bridge, which must still run, and returns what it logged.
+fn log_of(mut bridge: Killer) -> String {
+    let mut child = bridge.0.take().unwrap();
     assert!(child.try_wait().unwrap().is_none(), "bridge must still run");
     child.kill().unwrap();
-    let out = bridge.0.take().unwrap().wait_with_output().unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(!stderr.contains("panicked"), "{stderr}");
-    assert!(!stdout.contains("panicked"), "{stdout}");
+    String::from_utf8(out.stdout).unwrap()
+}
 
+/// The real binary enrols with its token, sends heartbeats, runs a `Rotate` and acks it,
+/// over plain HTTP to loopback and past any proxy of the environment.
+#[tokio::test(flavor = "multi_thread")]
+async fn run_with_control_plane_registers_and_executes_a_signed_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let cloud_keys = tempfile::tempdir().unwrap();
+    let (cloud, cloud_vk) = reference_cloud_in(cloud_keys.path());
+    let endpoint = format!("http://{}", cloud.serve().await);
+    let (config, _, _) = write_config(dir.path(), &control_plane_toml(&endpoint, &cloud_vk));
+    let nowhere = format!("http://{}", free_addr());
+    let mut bridge = spawn_bridge_env(
+        &config,
+        &[
+            ("INSTALL_TOKEN", INSTALL_TOKEN),
+            ("http_proxy", &nowhere),
+            ("all_proxy", &nowhere),
+        ],
+    );
+    wait_for_requests(&mut bridge, &cloud, 1).await;
+    cloud.queue("agent-1", 1, "Rotate", serde_json::json!({}));
+    wait_for_requests(&mut bridge, &cloud, 3).await;
+    let log = log_of(bridge);
+    assert!(log.contains("registered with control plane"), "{log}");
+    assert_eq!(
+        log.matches("BridgeCommand::Rotate executed").count(),
+        1,
+        "{log}"
+    );
+    assert!(!log.contains(INSTALL_TOKEN), "{log}");
+    assert!(cloud.exchanges().iter().all(|e| e.verdict.is_ok()));
     let vk = keyfile::load_verifying_key(&dir.path().join("server.vk")).unwrap();
-    let reg = reqs
-        .iter()
-        .find(|r| r.url.path() == "/api/v1/agents/register")
-        .expect("registration");
-    let body: serde_json::Value = serde_json::from_slice(&reg.body).unwrap();
-    let hex = body["server_vk"].as_str().unwrap();
-    let raw: Vec<u8> = (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-        .collect();
-    assert_eq!(keyfile::decode_verifying_key(&raw).unwrap(), vk);
-    assert_eq!(body["algorithm"], "ML-DSA-87");
-    assert_eq!(body["fingerprint"], keyfile::fingerprint(&vk));
-
-    let hb = reqs
-        .iter()
-        .find(|r| r.url.path() == "/api/v1/agents/a1/heartbeat")
-        .unwrap();
-    let text = std::str::from_utf8(&hb.body).unwrap();
-    // The signed bytes are the body without its trailing `signature` field.
-    let at = text.rfind(",\"signature\":\"").expect("signature last");
-    let signed = format!("{}}}", &text[..at]);
-    let body: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(vk.algorithm().name(), "ML-DSA-87");
+    let agent = cloud.agent("agent-1");
     use base64::Engine as _;
-    let sig_bytes = base64::engine::general_purpose::STANDARD
-        .decode(body["signature"].as_str().unwrap())
+    let registered = base64::engine::general_purpose::STANDARD
+        .decode(&agent.registration.key_file)
         .unwrap();
-    let signature = sig::Signature::from_bytes(vk.algorithm(), &sig_bytes).unwrap();
-    sig::verify(
-        &vk,
-        signed.as_bytes(),
-        sig::BRIDGE_HEARTBEAT_CONTEXT,
-        &signature,
-    )
-    .expect("heartbeat signature verifies");
+    assert_eq!(keyfile::decode_verifying_key(&registered).unwrap(), vk);
+    assert_eq!(agent.registration.suites, ["p384-mlkem1024"]);
+    assert_eq!(
+        (agent.acked.len(), agent.acked[0].result.as_str()),
+        (1, "done")
+    );
+}
+
+/// A TLS 1.3 front that offers only the hybrid key exchange X25519MLKEM768 and passes
+/// the bytes on to `to`. Returns its port, its certificate (PEM) and the key exchange of
+/// each connection.
+async fn hybrid_tls_front(
+    to: std::net::SocketAddr,
+) -> (u16, String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use rustls::crypto::{aws_lc_rs, CryptoProvider};
+    use std::sync::{Arc, Mutex};
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let private = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
+    let provider = CryptoProvider {
+        kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+        ..aws_lc_rs::default_provider()
+    };
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.der().clone()], private)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let groups = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&groups);
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let (acceptor, seen) = (acceptor.clone(), Arc::clone(&seen));
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let group = tls.get_ref().1.negotiated_key_exchange_group().unwrap();
+                seen.lock().unwrap().push(format!("{:?}", group.name()));
+                let mut plain = tokio::net::TcpStream::connect(to).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut tls, &mut plain).await;
+            });
+        }
+    });
+    (port, cert.cert.pem(), groups)
+}
+
+/// The HTTPS client negotiates a post-quantum hybrid key exchange: it connects to a
+/// server that offers nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn control_plane_over_https_uses_a_hybrid_key_exchange() {
+    let dir = tempfile::tempdir().unwrap();
+    let cloud_keys = tempfile::tempdir().unwrap();
+    let (cloud, cloud_vk) = reference_cloud_in(cloud_keys.path());
+    let (port, pem, groups) = hybrid_tls_front(cloud.serve().await).await;
+    let roots = dir.path().join("front-cert");
+    std::fs::write(&roots, pem).unwrap();
+    let endpoint = format!("https://localhost:{port}");
+    let (config, _, _) = write_config(dir.path(), &control_plane_toml(&endpoint, &cloud_vk));
+    let mut bridge = spawn_bridge_env(
+        &config,
+        &[
+            ("INSTALL_TOKEN", INSTALL_TOKEN),
+            ("SSL_CERT_FILE", roots.to_str().unwrap()),
+            ("NO_PROXY", "localhost"),
+        ],
+    );
+    wait_for_requests(&mut bridge, &cloud, 2).await;
+    log_of(bridge);
+    assert!(cloud.exchanges().iter().all(|e| e.verdict.is_ok()));
+    let groups = groups.lock().unwrap();
+    assert!(!groups.is_empty());
+    assert!(groups.iter().all(|g| g == "X25519MLKEM768"), "{groups:?}");
+}
+
+/// A redirect from HTTPS to plain HTTP is not followed: the other host sees nothing, the
+/// bridge logs the status and tries the configured endpoint again.
+#[tokio::test(flavor = "multi_thread")]
+async fn control_plane_redirect_from_https_to_http_is_not_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let cloud_keys = tempfile::tempdir().unwrap();
+    let (cloud, cloud_vk) = reference_cloud_in(cloud_keys.path());
+    let plain = Cloud::new(Vec::new(), None);
+    let location = format!("http://{}/api/v2/agents/register", plain.serve().await);
+    cloud.tamper(move |_, r| {
+        r.status = 307;
+        r.location = Some(location.clone());
+    });
+    let (port, pem, _) = hybrid_tls_front(cloud.serve().await).await;
+    let roots = dir.path().join("front-cert");
+    std::fs::write(&roots, pem).unwrap();
+    let endpoint = format!("https://localhost:{port}");
+    let (config, _, _) = write_config(dir.path(), &control_plane_toml(&endpoint, &cloud_vk));
+    let mut bridge = spawn_bridge_env(
+        &config,
+        &[
+            ("INSTALL_TOKEN", INSTALL_TOKEN),
+            ("SSL_CERT_FILE", roots.to_str().unwrap()),
+            ("NO_PROXY", "localhost"),
+        ],
+    );
+    wait_for_requests(&mut bridge, &cloud, 2).await;
+    let log = log_of(bridge);
+    assert!(log.contains("answered HTTP 307"), "{log}");
+    assert!(!log.contains("registered with control plane"), "{log}");
+    assert!(plain.exchanges().is_empty());
+}
+
+/// Each refused setting stops the real binary before anything starts.
+#[test]
+fn run_refuses_an_unsafe_control_plane_configuration() {
+    let keys = tempfile::tempdir().unwrap();
+    let out = run(&["admin-keygen", keys.path().to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    let cloud_vk = keys.path().join("admin.vk");
+    for (endpoint, extra, message) in [
+        (
+            "http://localhost.evil.example",
+            "",
+            "Error: control_plane.endpoint must use https; plain http is accepted only to localhost, 127.0.0.0/8 or [::1]\n",
+        ),
+        (
+            "https://user:hunter2@cp.example.com",
+            "",
+            "Error: control_plane.endpoint must not contain a user name, a password, a query or a fragment\n",
+        ),
+        (
+            "https://cp.example.com",
+            "install_token = \"short\"\n",
+            "Error: the control-plane install token ([control_plane].install_token or $INSTALL_TOKEN) must have at least 32 characters\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = control_plane_toml(endpoint, &cloud_vk) + extra;
+        let (config, listen, metrics) = write_config(dir.path(), &toml);
+        let _held = hold(&[listen, metrics]);
+        let out = run_expect_exit(&config, endpoint);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), message);
+        assert_nothing_started(&out);
+    }
 }
 
 // ── T4.3f: the cloud verifying key is mandatory with the control plane ───────
@@ -659,13 +796,14 @@ fn auth_on_logs_only_the_warnings_the_configuration_asks_for() {
         cert.display(),
         key.display()
     );
-    let token_in_toml = format!("{control_plane}install_token = \"t0ken\"\n");
+    let token_in_toml =
+        format!("{control_plane}install_token = \"t0ken in the file, 32 characters\"\n");
     // (extra TOML, environment, expected warnings)
     type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
     let cases: [Case; 7] = [
         ("", &[], &[]),
         // The environment takes over a token left in the file: no warning.
-        (&token_in_toml, &[("INSTALL_TOKEN", "env-t0ken")], &[]),
+        (&token_in_toml, &[("INSTALL_TOKEN", "t0ken of the environment, 32 chars")], &[]),
         (
             &token_in_toml,
             &[],
@@ -674,7 +812,7 @@ fn auth_on_logs_only_the_warnings_the_configuration_asks_for() {
         (
             &control_plane,
             &[],
-            &["control_plane.install_token is not set — the cloud cannot authenticate this bridge on registration"],
+            &["control_plane.install_token is not set — the cloud accepts this bridge only if its key is already enrolled"],
         ),
         (
             &websocket,

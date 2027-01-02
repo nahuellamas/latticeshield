@@ -192,6 +192,7 @@ mod tests {
         use tokio_rustls::rustls::pki_types::ServerName;
         use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         // Generate self-signed cert
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let cert_der = certified.cert.der().clone();
@@ -462,6 +463,8 @@ pub mod tests_pub {
         ServerTlsStream<TcpStream>,
         SocketAddr,
     ) {
+        // The workspace build enables both rustls providers, so none is chosen by itself.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let cert_der = certified.cert.der().clone();
         let key_der = certified.key_pair.serialize_der();
