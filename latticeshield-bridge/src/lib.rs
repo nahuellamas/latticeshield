@@ -10,6 +10,7 @@ pub mod vk_share;
 // These modules are exposed for integration tests only. They are not part of the
 // stable public API and may change without notice.
 pub mod config;
+pub mod control_plane;
 pub mod metrics;
 pub mod session;
 pub mod ws;

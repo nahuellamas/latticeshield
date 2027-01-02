@@ -271,12 +271,16 @@ impl Default for AuthConfig {
 pub struct ControlPlaneConfig {
     #[serde(default = "default_cp_enabled")]
     pub enabled: bool,
+    /// Base URL: `https`, or `http` to a loopback host; no user name, query or fragment.
     #[serde(default = "default_cp_endpoint")]
     pub endpoint: String,
+    /// 1 to 255 bytes; `$HOSTNAME` when empty.
     #[serde(default = "default_cp_agent_name")]
     pub agent_name: String,
     #[serde(default = "default_cp_interval")]
     pub heartbeat_interval_secs: u64,
+    /// Key of the MAC that lets a new bridge key enrol; the token itself is never sent.
+    /// At least 32 characters; empty counts as absent.
     pub install_token: Option<String>,
     /// Path to the cloud's verifying key (v2 key file). Required when
     /// `enabled = true`: the bridge executes only cloud commands whose
@@ -471,8 +475,8 @@ pub struct ValidConfig {
     pub admin_rate_limit_per_second: u32,
     pub admin_handshake_timeout_secs: u64,
     pub control_plane_install_token: Option<String>,
-    /// Path to the cloud's ML-DSA-65 verifying key for HeartbeatResponse signature verification.
-    /// None means verification is skipped (a startup warning is emitted).
+    /// Path to the cloud's verifying key (ML-DSA-65 or ML-DSA-87). Always set when
+    /// `control_plane_enabled`: every answer of the cloud is verified with it.
     pub cloud_vk_path: Option<PathBuf>,
     /// Graceful shutdown drain timeout. Sessions still active after this duration are forced.
     pub shutdown_timeout: std::time::Duration,
@@ -568,6 +572,46 @@ impl std::fmt::Debug for ValidConfig {
     }
 }
 
+/// Checks `[control_plane].endpoint` and returns it without trailing slashes, ready
+/// for a path to be appended. The messages never repeat the URL: it may hold a password.
+fn control_plane_endpoint(raw: &str) -> anyhow::Result<String> {
+    let url = url::Url::parse(raw).context("control_plane.endpoint is not a valid URL")?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        anyhow::bail!(
+            "control_plane.endpoint must not contain a user name, a password, a query or a fragment"
+        );
+    }
+    // The parsed host, never the text: `localhost.evil.example` is not loopback.
+    let loopback = match url.host() {
+        Some(url::Host::Domain(name)) => name == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
+        anyhow::bail!(
+            "control_plane.endpoint must use https; plain http is accepted only to localhost, \
+             127.0.0.0/8 or [::1]"
+        );
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// The token is the key of the enrolment MAC: a short one could be guessed from one
+/// captured registration.
+fn check_install_token(token: Option<&str>) -> anyhow::Result<()> {
+    if token.is_some_and(|t| t.chars().count() < 32) {
+        anyhow::bail!(
+            "the control-plane install token ([control_plane].install_token or $INSTALL_TOKEN) must have at least 32 characters"
+        );
+    }
+    Ok(())
+}
+
 // ── Config::read + validate ────────────────────────────────────────────────────
 
 impl Config {
@@ -640,22 +684,30 @@ impl Config {
 
         // ── Control plane validation ────────────────────────────────────────
         let control_plane_enabled = self.control_plane.enabled;
-        let control_plane_endpoint = self.control_plane.endpoint.clone();
+        let mut control_plane_endpoint = self.control_plane.endpoint.clone();
 
         if control_plane_enabled && control_plane_endpoint.is_empty() {
             anyhow::bail!("control_plane.endpoint must be set when control_plane.enabled = true");
         }
 
-        if control_plane_enabled && !control_plane_endpoint.is_empty() {
-            url::Url::parse(&control_plane_endpoint)
-                .with_context(|| "control_plane.endpoint is not a valid URL")?;
+        if control_plane_enabled {
+            control_plane_endpoint = self::control_plane_endpoint(&control_plane_endpoint)?;
         }
 
         let control_plane_agent_name = if self.control_plane.agent_name.is_empty() {
-            std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string())
+            std::env::var("HOSTNAME")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "unknown".to_string())
         } else {
             self.control_plane.agent_name.clone()
         };
+        if control_plane_enabled && control_plane_agent_name.len() > 255 {
+            anyhow::bail!(
+                "control_plane.agent_name (or $HOSTNAME when it is empty) must be at most 255 bytes, got {}",
+                control_plane_agent_name.len()
+            );
+        }
 
         let heartbeat_interval =
             std::time::Duration::from_secs(self.control_plane.heartbeat_interval_secs.max(5));
@@ -664,16 +716,16 @@ impl Config {
         let env_install_token = std::env::var("INSTALL_TOKEN")
             .ok()
             .filter(|v| !v.is_empty());
-        let control_plane_install_token = env_install_token
-            .clone()
-            .or_else(|| self.control_plane.install_token.clone());
+        let toml_install_token = self.control_plane.install_token.filter(|v| !v.is_empty());
+        let token_from_toml = env_install_token.is_none() && toml_install_token.is_some();
+        let control_plane_install_token = env_install_token.or(toml_install_token);
+        if control_plane_enabled {
+            check_install_token(control_plane_install_token.as_deref())?;
+        }
 
         // H5: Warn if install_token is TOML-sourced rather than env-var-sourced.
         // In production, $INSTALL_TOKEN should be used to avoid credentials in config files.
-        if control_plane_enabled
-            && self.control_plane.install_token.is_some()
-            && env_install_token.is_none()
-        {
+        if control_plane_enabled && token_from_toml {
             tracing::warn!(
                 "install_token is set in TOML config — in production, use the $INSTALL_TOKEN env var instead to avoid credentials in config files"
             );
@@ -681,7 +733,7 @@ impl Config {
 
         if control_plane_enabled && control_plane_install_token.is_none() {
             tracing::warn!(
-                "control_plane.install_token is not set — the cloud cannot authenticate this bridge on registration"
+                "control_plane.install_token is not set — the cloud accepts this bridge only if its key is already enrolled"
             );
         }
 
@@ -1291,11 +1343,11 @@ listen_addr = "not_an_addr"
     #[test]
     fn control_plane_full_section_accepted() {
         let f = write_toml(
-            "[control_plane]\nenabled = true\nendpoint = \"http://cp.example.com:9000\"\nagent_name = \"edge-01\"\nheartbeat_interval_secs = 60\ncloud_vk_path = \"./keys/cloud.vk\"\n",
+            "[control_plane]\nenabled = true\nendpoint = \"https://cp.example.com:9000\"\nagent_name = \"edge-01\"\nheartbeat_interval_secs = 60\ncloud_vk_path = \"./keys/cloud.vk\"\n",
         );
         let cfg = Config::load(f.path()).unwrap();
         assert!(cfg.control_plane_enabled);
-        assert_eq!(cfg.control_plane_endpoint, "http://cp.example.com:9000");
+        assert_eq!(cfg.control_plane_endpoint, "https://cp.example.com:9000");
         assert_eq!(cfg.control_plane_agent_name, "edge-01");
         assert_eq!(cfg.heartbeat_interval, std::time::Duration::from_secs(60));
     }
@@ -1334,6 +1386,131 @@ listen_addr = "not_an_addr"
         );
         let cfg = Config::load(f.path()).unwrap();
         assert_eq!(cfg.heartbeat_interval, std::time::Duration::from_secs(5));
+    }
+
+    /// `[control_plane]` enabled with `extra` (the settings under test).
+    fn control_plane_with(extra: &str) -> anyhow::Result<ValidConfig> {
+        let f = write_toml(&format!(
+            "[control_plane]\nenabled = true\ncloud_vk_path = \"./keys/cloud.vk\"\n{extra}"
+        ));
+        Config::load(f.path())
+    }
+
+    #[test]
+    fn control_plane_endpoint_requires_https_except_for_loopback() {
+        for (endpoint, kept) in [
+            ("https://cp.example.com", "https://cp.example.com"),
+            ("https://cp.example.com/", "https://cp.example.com"),
+            (
+                "https://cp.example.com/base//",
+                "https://cp.example.com/base",
+            ),
+            ("http://localhost:9000/", "http://localhost:9000"),
+            ("http://LOCALHOST", "http://localhost"),
+            ("http://127.0.0.1:9000", "http://127.0.0.1:9000"),
+            ("http://127.255.3.4", "http://127.255.3.4"),
+            ("http://[::1]:9000", "http://[::1]:9000"),
+        ] {
+            let cfg = control_plane_with(&format!("endpoint = \"{endpoint}\"\n")).unwrap();
+            assert_eq!(cfg.control_plane_endpoint, kept, "{endpoint}");
+        }
+        for endpoint in [
+            "http://localhost.evil.example",
+            "http://localhost.",
+            "http://cp.example.com",
+            "http://10.0.0.1",
+            "http://128.0.0.1",
+            "http://0.0.0.0",
+            "http://[::2]",
+            "http://[::ffff:127.0.0.1]",
+            "http://127.0.0.1.evil.example",
+            "ftp://localhost",
+            "ws://localhost",
+        ] {
+            let err = control_plane_with(&format!("endpoint = \"{endpoint}\"\n")).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "control_plane.endpoint must use https; plain http is accepted only to \
+                 localhost, 127.0.0.0/8 or [::1]",
+                "{endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn control_plane_http_host_is_judged_after_url_parsing() {
+        for (endpoint, kept) in [
+            ("http://2130706433:9000", "http://127.0.0.1:9000"),
+            ("http://0x7f.1:9000", "http://127.0.0.1:9000"),
+            ("http://127.1:9000", "http://127.0.0.1:9000"),
+            ("http://2130706434:9000", "http://127.0.0.2:9000"),
+            (
+                "http://%6c%6f%63%61%6c%68%6f%73%74:9000",
+                "http://localhost:9000",
+            ),
+            ("http://[0:0:0:0:0:0:0:1]:9000", "http://[::1]:9000"),
+        ] {
+            let cfg = control_plane_with(&format!("endpoint = \"{endpoint}\"\n")).unwrap();
+            assert_eq!(cfg.control_plane_endpoint, kept, "{endpoint}");
+        }
+        for endpoint in [
+            "http://127.0.0.1.nip.io",
+            "http://2147483649",
+            "http://2130706432.evil.example",
+            "http://[::ffff:127.0.0.1]",
+            "http://evil.example\\\\@localhost",
+            "http://l\u{43e}calhost",
+        ] {
+            assert!(
+                control_plane_with(&format!("endpoint = \"{endpoint}\"\n")).is_err(),
+                "{endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn control_plane_endpoint_refuses_userinfo_query_and_fragment() {
+        for endpoint in [
+            "https://user@cp.example.com",
+            "https://user:hunter2@cp.example.com",
+            "https://:hunter2@cp.example.com",
+            "https://cp.example.com@evil.example",
+            "https://cp.example.com/?a=1",
+            "https://cp.example.com?",
+            "https://cp.example.com/#x",
+            "http://localhost#",
+        ] {
+            let err = control_plane_with(&format!("endpoint = \"{endpoint}\"\n")).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "control_plane.endpoint must not contain a user name, a password, a query \
+                 or a fragment",
+                "{endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn control_plane_agent_name_is_1_to_255_bytes() {
+        let with = |name: &str| {
+            control_plane_with(&format!(
+                "endpoint = \"https://cp.example.com\"\nagent_name = \"{name}\"\n"
+            ))
+        };
+        let longest = "ñ".repeat(127) + "x"; // 255 bytes
+        assert_eq!(with(&longest).unwrap().control_plane_agent_name, longest);
+        let err = with(&"ñ".repeat(128)).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "control_plane.agent_name (or $HOSTNAME when it is empty) must be at most 255 \
+             bytes, got 256"
+        );
+        // Like the rest of the section, not checked while the control plane is off.
+        let f = write_toml(&format!(
+            "[control_plane]\nagent_name = \"{}\"\n",
+            "x".repeat(300)
+        ));
+        Config::load(f.path()).unwrap();
     }
 
     // ── KeyRotation config tests ──────────────────────────────────────────────
@@ -1679,12 +1856,13 @@ handshake_timeout_secs = 30
         );
 
         // Case 2: env var takes precedence over TOML
-        std::env::set_var("INSTALL_TOKEN", "env-token");
+        // 32 characters: a test running at the same time may validate an enabled section.
+        std::env::set_var("INSTALL_TOKEN", "env-token-env-token-env-token-32");
         let f = write_toml("[control_plane]\ninstall_token = \"toml-token\"\n");
         let cfg = Config::load(f.path()).unwrap();
         assert_eq!(
             cfg.control_plane_install_token,
-            Some("env-token".to_string()),
+            Some("env-token-env-token-env-token-32".to_string()),
             "env var INSTALL_TOKEN must take precedence over TOML install_token"
         );
 
@@ -1716,6 +1894,11 @@ handshake_timeout_secs = 30
         assert!(cfg.control_plane_enabled);
         assert_eq!(cfg.control_plane_install_token, None);
 
+        // Case 5b: an empty TOML token is no token.
+        let f = write_toml("[control_plane]\ninstall_token = \"\"\n");
+        let cfg = Config::load(f.path()).unwrap();
+        assert_eq!(cfg.control_plane_install_token, None);
+
         // Case 6 (H5): TOML install_token is loaded when env var is absent (backward compat).
         // The warn path is exercised but cannot be asserted without tracing capture.
         std::env::remove_var("INSTALL_TOKEN");
@@ -1731,6 +1914,19 @@ handshake_timeout_secs = 30
 
         // Cleanup
         std::env::remove_var("INSTALL_TOKEN");
+    }
+
+    #[test]
+    fn install_token_has_at_least_32_characters() {
+        const TOO_SHORT: &str =
+            "the control-plane install token ([control_plane].install_token or \
+                                 $INSTALL_TOKEN) must have at least 32 characters";
+        check_install_token(None).unwrap();
+        check_install_token(Some(&"t".repeat(32))).unwrap();
+        for short in ["t".repeat(31), "ñ".repeat(31)] {
+            let err = check_install_token(Some(&short)).unwrap_err();
+            assert_eq!(err.to_string(), TOO_SHORT);
+        }
     }
 
     /// Slice 1: cloud_vk_path defaults to None when not specified.

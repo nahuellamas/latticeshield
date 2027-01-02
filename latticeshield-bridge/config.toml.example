@@ -80,3 +80,28 @@ level = "info"
 # Rotate after this many seconds (default: 86400 = 24 hours)
 # Minimum: 60
 # max_seconds_per_key = 86400
+
+[control_plane]
+# Registration and signed heartbeats to a control plane (default: false). No server for
+# it exists yet: CONTROL_PLANE.md is the specification. Every check is described there.
+# enabled = false
+
+# Base URL. https is required; plain http is accepted only to localhost, 127.0.0.0/8 or
+# [::1]. No user name, password, query or fragment.
+# An https server must support TLS 1.3 with a hybrid post-quantum key exchange
+# (X25519MLKEM768 or SecP256r1MLKEM768); one with only classical key exchanges is refused.
+# endpoint = "https://cp.example.com"
+
+# Verifying key of the control plane (v2 key file), required when enabled = true. Only
+# answers signed by this key count.
+# cloud_vk_path = "./keys/cloud.vk"
+
+# Name shown for this bridge, at most 255 bytes (default: $HOSTNAME)
+# agent_name = "edge-01"
+
+# Seconds between heartbeats (default: 30, minimum: 5)
+# heartbeat_interval_secs = 30
+
+# Lets a new bridge key enrol. At least 32 characters; never sent, only proved with a MAC.
+# Empty counts as not set. Prefer the INSTALL_TOKEN environment variable, which wins.
+# install_token = ""

@@ -285,21 +285,26 @@ pub async fn run(config: ValidConfig) -> anyhow::Result<()> {
                             "BridgeCommand::Rotate executed — key rotation triggered"
                         );
                     }
-                    BridgeCommand::Unknown => {
-                        tracing::warn!("unknown BridgeCommand received, skipping");
-                    }
                 }
             }
         });
     }
     let cp_handle = cloud_vk.map(|cloud_vk| {
-        let cfg = config.clone();
-        let ms = Arc::clone(&metrics_state);
-        let id = Arc::clone(&identity);
-        let cp_shutdown_rx = shutdown_rx.clone();
-        tokio::spawn(async move {
-            control_plane::start(cfg, ms, id, cloud_vk, cmd_tx, cp_shutdown_rx).await;
-        })
+        let control_plane = control_plane::ControlPlane {
+            config: config.clone(),
+            metrics: Arc::clone(&metrics_state),
+            identity: Arc::clone(&identity),
+            cloud_vk,
+            // No audit log in the bridge yet: heartbeats carry `"audit": null`.
+            audit: None,
+            commands: cmd_tx,
+        };
+        tokio::spawn(control_plane::run(
+            control_plane,
+            control_plane::SystemClock::start(),
+            rand_core::OsRng,
+            shutdown_rx.clone(),
+        ))
     });
 
     // ── 5.4: Main PQC accept loop with shutdown select ──────────────────────
@@ -1107,9 +1112,6 @@ mod tests {
                                 "BridgeCommand::Rotate executed — key rotation triggered"
                             );
                         }
-                        BridgeCommand::Unknown => {
-                            tracing::warn!("unknown BridgeCommand received, skipping");
-                        }
                     }
                 }
             });
@@ -1153,29 +1155,6 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             1,
             "key_rotations_total should be 1 after one Rotate"
-        );
-    }
-
-    #[tokio::test]
-    async fn bridge_command_unknown_does_not_touch_rotate_tx_or_metrics() {
-        let ms = MetricsState::new();
-        let (rotate_tx, _) = watch::channel(0u64);
-        let rotate_tx = Arc::new(rotate_tx);
-        let (cmd_tx, rotate_rx) = spawn_cmd_handler(Arc::clone(&ms), Arc::clone(&rotate_tx));
-
-        cmd_tx.send(BridgeCommand::Unknown).await.unwrap();
-        // Give the handler time to process
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        // rotate_rx should NOT have changed
-        assert!(
-            rotate_rx.has_changed().is_ok_and(|changed| !changed),
-            "rotate_tx should NOT change on Unknown command"
-        );
-        assert_eq!(
-            ms.key_rotations_total
-                .load(std::sync::atomic::Ordering::Relaxed),
-            0,
-            "key_rotations_total should remain 0 on Unknown command"
         );
     }
 

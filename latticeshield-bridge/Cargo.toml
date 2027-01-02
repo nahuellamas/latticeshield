@@ -31,8 +31,14 @@ clap                        = { version = "4", features = ["derive"] }
 serde                       = { workspace = true }
 reqwest                     = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots-no-provider"] }
 serde_json                  = { workspace = true }
+# Enrolment MAC and token id of the control plane: HMAC through `hkdf::hmac`, as in
+# latticeshield-crypto.
+hkdf                        = { workspace = true }
+sha2                        = { workspace = true }
 url                         = "2"
 tokio-rustls                = "0.26"
+# System root certificates of the control-plane client; reqwest loads them with it too.
+rustls-native-certs         = "0.8"
 rustls-pemfile              = "2"
 httparse                    = "1"
 quinn              = { workspace = true }
@@ -57,8 +63,6 @@ libc = { workspace = true }
 
 [dev-dependencies]
 tempfile   = "3"
-wiremock   = "0.6"
 rcgen      = "0.13"
 tokio-test = "0.4"
 tower      = "0.5"
-sha2       = { workspace = true }
