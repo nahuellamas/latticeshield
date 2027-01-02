@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/rust-1.75%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.75+">
+  <img src="https://img.shields.io/badge/rust-1.88%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.88+">
   <img src="https://img.shields.io/badge/tests-1070_passing-brightgreen?style=for-the-badge" alt="1070 tests passing">
   <img src="https://img.shields.io/badge/PQC_handshake-pure_Rust-blue?style=for-the-badge" alt="PQC handshake in pure Rust">
   <img src="https://img.shields.io/badge/PQC-ML--KEM--1024_%2B_ML--DSA--87-blueviolet?style=for-the-badge" alt="PQC: ML-KEM-1024 + ML-DSA-87">
@@ -14,9 +14,13 @@
 
 > A quantum-safe reverse proxy with its post-quantum handshake in **pure Rust** — no C FFI, no OpenSSL, no `oqs-rs` in that path.
 
-Add post-quantum encryption to any TCP service **without changing your application code**. LatticeShield runs as a sidecar: your clients connect to the bridge, traffic is encrypted in transit with a hybrid **P-384 + ML-KEM-1024 + AES-256-GCM** channel (default suite; **X25519 + ML-KEM-768** is available as a second suite), decrypted at the bridge, and forwarded to your backend over localhost. The bridge also authenticates itself to clients with **ML-DSA-87** signatures (ML-DSA-65 for the second suite) so clients can cryptographically verify they are talking to the real server. The default suite implements the CNSA 2.0 parameter sets.
+Add post-quantum encryption to any TCP service **without changing your application code**. LatticeShield runs as a sidecar: your clients connect to the bridge, traffic is encrypted in transit with a hybrid **P-384 + ML-KEM-1024 + AES-256-GCM** channel (default suite on `main`; **X25519 + ML-KEM-768** is available as a second suite), decrypted at the bridge, and forwarded to your backend over localhost. The bridge also authenticates itself to clients with **ML-DSA-87** signatures (ML-DSA-65 for the second suite) so clients can cryptographically verify they are talking to the real server. The default suite implements the CNSA 2.0 parameter sets.
 
-**[→ Get running in 10 minutes](QUICKSTART.md)**
+> **Published release**: both suites, and the protocol v2 they belong to, exist only on `main`. The published release, v0.4.0, speaks the earlier protocol with a single combination: X25519 + ML-KEM-768 with ML-DSA-65 signatures. See [CNSA 2.0 status](#cnsa-20-status).
+
+> **Status**: LatticeShield is a free, open-source product under active development. It is not finished and has not been run in real deployments yet.
+
+**[→ Get running in 10 minutes, plus compile time](QUICKSTART.md)**
 
 ---
 
@@ -64,7 +68,7 @@ WireGuard uses Curve25519, which is broken by Shor's algorithm on a quantum comp
 
 **Why not TLS 1.3 with post-quantum extensions?**
 
-You can — Cloudflare, Chrome, and some servers already negotiate X25519MLKEM768 in TLS 1.3. But that only protects the key exchange, not the server identity (still ECDSA or RSA). LatticeShield replaces both: key exchange (P-384 + ML-KEM-1024 by default, or X25519 + ML-KEM-768) and server authentication (ML-DSA-87, or ML-DSA-65). It also works for raw TCP, not just HTTPS.
+You can. The current major browsers [already negotiate a hybrid post-quantum key exchange by default](https://techcommunity.microsoft.com/blog/post-quantum-crypto-tech-blog/browsers-and-post-quantum-cryptography/4579454) when the server supports it, such as X25519MLKEM768 ([RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.txt)). TLS also protects any TCP protocol, not only HTTPS: a proxy such as [nginx](https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html) can put it in front of an existing service. Public web certificates still use [RSA or elliptic-curve signatures](https://raw.githubusercontent.com/cabforum/servercert/main/docs/BR.md), so there the server identity would not resist a large enough quantum computer. Hybrid key exchange alone already protects recorded traffic; post-quantum signatures matter once such a computer exists. With a private CA, TLS can already use ML-DSA signatures in some stacks: OpenSSL 3.5 supports them, and [AWS Private CA can issue ML-DSA certificates](https://aws.amazon.com/blogs/security/post-quantum-ml-dsa-code-signing-with-aws-private-ca-and-aws-kms/). If you control both ends, TLS 1.3 with hybrid key exchange and a private CA is the closest alternative to LatticeShield; the table below includes it.
 
 **Why not Cloudflare or a CDN that already does PQC?**
 
@@ -72,19 +76,24 @@ Because your traffic goes through their infrastructure and their keys. LatticeSh
 
 **How does LatticeShield compare to alternatives?**
 
-| | LatticeShield | WireGuard | Cloudflare WARP | Nginx + BoringSSL PQ TLS | Raw TLS 1.3 |
+The LatticeShield column describes `main`.
+
+| | LatticeShield | WireGuard | Nginx + BoringSSL PQ TLS, public certificate | TLS 1.3, public certificate | TLS 1.3 with hybrid key exchange and a private CA |
 |---|---|---|---|---|---|
-| **Key exchange** | P-384 + ML-KEM-1024 or X25519 + ML-KEM-768 (hybrid PQC) | Curve25519 | X25519 | X25519MLKEM768 | X25519 / ECDH |
-| **Server auth** | ML-DSA-87 or ML-DSA-65 (PQC signature) | Static public keys | ECDSA | ECDSA / RSA | ECDSA / RSA |
-| **Transport** | Any TCP service | IP-layer VPN | HTTPS proxy | HTTPS only | HTTPS only |
-| **Root required** | No | Yes (kernel / TUN) | No (client app) | No | No |
-| **PQC-safe today** | Yes — both KEM + sig | No | Partial — KEM only | Partial — KEM only | No |
-| **Self-hosted** | Yes | Yes | No (Cloudflare cloud) | Yes | Yes |
-| **Backend changes** | Zero | Zero | Zero | Zero | Zero |
+| **Key exchange** | P-384 + ML-KEM-1024 or X25519 + ML-KEM-768 (hybrid PQC) | Curve25519 | X25519MLKEM768 when the client supports it | Hybrid (X25519MLKEM768) when both ends support it, otherwise X25519 / ECDH | Hybrid, and [it can be made mandatory](https://docs.cloud.google.com/load-balancing/docs/ssl-policies-concepts); [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.txt) also defines P-384 + ML-KEM-1024 |
+| **Server auth** | ML-DSA-87 or ML-DSA-65 (PQC signature) | Static public keys | ECDSA / RSA | ECDSA / RSA | ML-DSA in some stacks, otherwise ECDSA / RSA |
+| **Transport** | Any TCP service | IP-layer VPN | Any TCP service | Any TCP service | Any TCP service |
+| **Root required** | No | Yes (kernel / TUN) | No | No | No |
+| **PQC-safe today** | Yes — both KEM + sig | No | Partial — KEM only, when hybrid is negotiated | Partial — KEM only, when hybrid is negotiated | Yes with hybrid key exchange and ML-DSA certificates; KEM only with ECDSA / RSA certificates |
+| **Self-hosted** | Yes | Yes | Yes | Yes | Yes |
+| **Backend changes** | Zero | Zero | Zero | Zero, with a TLS proxy in front | Zero, with a TLS proxy in front |
+| **What every client needs** | The client software (`latticeshield-client`) or the [SDK](#browser-sdk-latticeshieldjs), and the bridge's verifying key (`server.vk`) delivered beforehand. By default, also a client key pair whose `client.vk` is on the bridge (a browser cannot present one) | WireGuard, the peer's public key, and its own key registered on the peer | A TLS client; current browsers work as they are | A TLS client; current browsers work as they are | A TLS client that supports the chosen algorithms and trusts the private CA |
+
+Next to TLS 1.3 with hybrid key exchange and a private CA, LatticeShield offers post-quantum authentication of the bridge that is always on in its own protocol and needs no CA, and the level-5 suite (P-384 + ML-KEM-1024, ML-DSA-87) as the default on `main`. Like a TLS proxy, it sits in front of an existing TCP service. What it lacks: it is its own protocol, not a standard, and it has had no independent review, while TLS 1.3 is a standard with years of use, several implementations and published analyses. The optional TLS and QUIC listeners do not use the LatticeShield handshake: see [what this is not](#what-this-is-not).
 
 **Is this production-ready?**
 
-The cryptographic primitives come from upstream crates (`libcrux-ml-dsa`, `ml-kem`, `p384`, `x25519-dalek`). The protocol design and integration code are self-reviewed — the project holds no validation or certification and has had no third-party audit. Treat it as production-capable but deploy with that in mind: run it behind a firewall, monitor `/metrics`, and keep `server.sk` off the internet. For NSA CNSA 2.0, see [CNSA 2.0 status](#cnsa-20-status).
+Not yet: see the status note at the top of this page. The cryptographic primitives come from upstream crates (`libcrux-ml-dsa`, `ml-kem`, `p384`, `x25519-dalek`). The protocol design and integration code are self-reviewed — the project holds no validation or certification and has had no third-party audit. If you try it, run it behind a firewall, monitor `/metrics`, and keep `server.sk` off the internet. For NSA CNSA 2.0, see [CNSA 2.0 status](#cnsa-20-status).
 
 ---
 
@@ -123,11 +132,25 @@ The idea is simple: your app keeps running exactly as it is. The bridge sits in 
 
 ### 1. Install
 
+**This guide describes `main`. To follow it as written, build from source.** You need Git, Rust 1.88 or later and a C toolchain (`aws-lc-rs`, used by the TLS listeners, compiles C code; the [`Dockerfile`](Dockerfile) also installs CMake, Make and Perl for it):
+
+```sh
+git clone https://github.com/nahuellamas/latticeshield.git
+cd latticeshield
+cargo build --release -p latticeshield-bridge -p latticeshield-cli -p latticeshield-client
+export PATH="$PWD/target/release:$PATH"
+cd ..
+```
+
+The `export` line lasts for the current shell only. Build the bridge and every client from the same code.
+
+**The installer gives you a different version.** It downloads the pre-built binaries of the latest published release, v0.4.0, for your platform (Linux x86_64/arm64 or macOS Intel/Apple Silicon):
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/nahuellamas/latticeshield/main/install.sh | bash
 ```
 
-Downloads the pre-built binary for your platform (Linux x86_64/arm64 or macOS Intel/Apple Silicon).
+Release v0.4.0 speaks the earlier protocol and does not interoperate with `main`: a v0.4.0 client cannot connect to a bridge built from `main`, nor the other way round. Its key files have a different format and some commands and options differ, so with those binaries follow [the v0.4.0 guide](https://github.com/nahuellamas/latticeshield/blob/v0.4.0/README.md#quickstart) instead of the steps below. `--version` does not tell them apart: a build from `main` also prints 0.4.0 for now. If you used both the installer and the source build, check which binary your shell runs with `command -v latticeshield-bridge`.
 
 #### Verifying a release
 
@@ -795,7 +818,7 @@ latticeshield/
 ## Building from source
 
 ```sh
-# Requires Rust 1.75+
+# Requires Rust 1.88+
 cargo build --release -p latticeshield-bridge   # reverse proxy daemon
 cargo build --release -p latticeshield-cli      # key management CLI
 cargo build --release -p latticeshield-client   # server-side PQC client proxy
