@@ -2,6 +2,8 @@
 
 Get LatticeShield running between two servers in under 10 minutes, plus the time to compile it.
 
+> **Status**: LatticeShield is a free, open-source product under active development. It is not finished and has not been run in real deployments yet.
+
 LatticeShield protects any TCP connection between two machines. The typical setup is:
 
 - **Backend server** — runs `latticeshield-bridge` next to your API (e.g. a Node.js server, a Rust service, a database proxy)
@@ -37,7 +39,7 @@ This builds `latticeshield-bridge` and the `latticeshield` CLI. The `export` lin
 curl -fsSL https://raw.githubusercontent.com/nahuellamas/latticeshield/main/install.sh | bash
 ```
 
-Release v0.4.0 speaks the earlier protocol and does not interoperate with `main`, so use the same version on both servers. Its key files and its commands are different too: with those binaries follow [the v0.4.0 guide](https://github.com/nahuellamas/latticeshield/blob/v0.4.0/QUICKSTART.md) instead of the steps below. `--version` does not tell them apart: a build from `main` also prints 0.4.0 for now.
+Release v0.4.0 speaks the earlier protocol and does not interoperate with `main`, so use the same version on both servers. Its key files have a different format and some commands and options differ, so with those binaries follow [the v0.4.0 guide](https://github.com/nahuellamas/latticeshield/blob/v0.4.0/QUICKSTART.md) instead of the steps below. `--version` does not tell them apart: a build from `main` also prints 0.4.0 for now. If you used both the installer and the source build, check which binary your shell runs with `command -v latticeshield-bridge`.
 
 ---
 
@@ -110,6 +112,7 @@ cd ..
 ## Step 6 — Copy the server verifying key to the frontend server
 
 ```sh
+mkdir -p keys
 scp backend-server:./keys/server.vk ./keys/server.vk
 ```
 

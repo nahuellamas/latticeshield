@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/rust-1.75%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.75+">
+  <img src="https://img.shields.io/badge/rust-1.88%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.88+">
   <img src="https://img.shields.io/badge/tests-1070_pasando-brightgreen?style=for-the-badge" alt="1070 tests pasando">
   <img src="https://img.shields.io/badge/handshake_PQC-Rust_puro-blue?style=for-the-badge" alt="Handshake PQC en Rust puro">
   <img src="https://img.shields.io/badge/PQC-ML--KEM--1024_%2B_ML--DSA--87-blueviolet?style=for-the-badge" alt="PQC: ML-KEM-1024 + ML-DSA-87">
@@ -68,7 +68,7 @@ WireGuard usa Curve25519, que el algoritmo de Shor rompe en una computadora cuá
 
 **¿Por qué no TLS 1.3 con extensiones post-cuánticas?**
 
-Podés. Los principales navegadores actuales [ya negocian por defecto un intercambio de clave híbrido post-cuántico](https://techcommunity.microsoft.com/blog/post-quantum-crypto-tech-blog/browsers-and-post-quantum-cryptography/4579454) cuando el servidor lo admite, como X25519MLKEM768 ([RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.txt)). Además, TLS protege cualquier protocolo sobre TCP, no solo HTTPS: un proxy como [nginx](https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html) puede ponerlo delante de un servicio existente. Los certificados públicos de la web siguen usando [firmas RSA o de curvas elípticas](https://raw.githubusercontent.com/cabforum/servercert/main/docs/BR.md), así que ahí la identidad del servidor no es post-cuántica. Con una CA privada, TLS ya puede usar firmas ML-DSA en algunos stacks: OpenSSL 3.5 las soporta, y [AWS Private CA](https://aws.amazon.com/blogs/security/post-quantum-ml-dsa-code-signing-with-aws-private-ca-and-aws-kms/) también. Si controlás las dos puntas, TLS 1.3 con intercambio de clave híbrido y una CA privada es la alternativa más cercana a LatticeShield; la tabla de abajo la incluye.
+Podés. Los principales navegadores actuales [ya negocian por defecto un intercambio de clave híbrido post-cuántico](https://techcommunity.microsoft.com/blog/post-quantum-crypto-tech-blog/browsers-and-post-quantum-cryptography/4579454) cuando el servidor lo admite, como X25519MLKEM768 ([RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.txt)). Además, TLS protege cualquier protocolo sobre TCP, no solo HTTPS: un proxy como [nginx](https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html) puede ponerlo delante de un servicio existente. Los certificados públicos de la web siguen usando [firmas RSA o de curvas elípticas](https://raw.githubusercontent.com/cabforum/servercert/main/docs/BR.md), así que ahí la identidad del servidor no resistiría a una computadora cuántica suficientemente grande. El intercambio híbrido solo ya protege el tráfico grabado; las firmas post-cuánticas importan cuando exista esa computadora. Con una CA privada, TLS ya puede usar firmas ML-DSA en algunos stacks: OpenSSL 3.5 las soporta, y [AWS Private CA puede emitir certificados ML-DSA](https://aws.amazon.com/blogs/security/post-quantum-ml-dsa-code-signing-with-aws-private-ca-and-aws-kms/). Si controlás las dos puntas, TLS 1.3 con intercambio de clave híbrido y una CA privada es la alternativa más cercana a LatticeShield; la tabla de abajo la incluye.
 
 **¿Por qué no Cloudflare o un CDN que ya hace PQC?**
 
@@ -80,16 +80,16 @@ La columna de LatticeShield describe `main`.
 
 | | LatticeShield | WireGuard | Nginx + BoringSSL PQ TLS, certificado público | TLS 1.3, certificado público | TLS 1.3 con intercambio de clave híbrido y una CA privada |
 |---|---|---|---|---|---|
-| **Intercambio de clave** | P-384 + ML-KEM-1024 o X25519 + ML-KEM-768 (híbrido PQC) | Curve25519 | X25519MLKEM768 | Híbrido (X25519MLKEM768) cuando las dos puntas lo admiten; si no, X25519 / ECDH | Híbrido, y [se puede hacer obligatorio](https://docs.cloud.google.com/load-balancing/docs/ssl-policies-concepts); el [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.txt) también define P-384 + ML-KEM-1024 |
+| **Intercambio de clave** | P-384 + ML-KEM-1024 o X25519 + ML-KEM-768 (híbrido PQC) | Curve25519 | X25519MLKEM768 cuando el cliente lo admite | Híbrido (X25519MLKEM768) cuando las dos puntas lo admiten; si no, X25519 / ECDH | Híbrido, y [se puede hacer obligatorio](https://docs.cloud.google.com/load-balancing/docs/ssl-policies-concepts); el [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.txt) también define P-384 + ML-KEM-1024 |
 | **Autenticación servidor** | ML-DSA-87 o ML-DSA-65 (firma PQC) | Claves públicas estáticas | ECDSA / RSA | ECDSA / RSA | ML-DSA en algunos stacks; si no, ECDSA / RSA |
 | **Transporte** | Cualquier servicio TCP | VPN capa IP | Cualquier servicio TCP | Cualquier servicio TCP | Cualquier servicio TCP |
 | **Requiere root** | No | Sí (kernel / TUN) | No | No | No |
-| **Seguro PQC hoy** | Sí — KEM + firma | No | Parcial — solo KEM | Parcial — solo KEM, cuando se negocia el híbrido | Sí con intercambio híbrido y certificados ML-DSA; solo KEM con certificados ECDSA / RSA |
+| **Seguro PQC hoy** | Sí — KEM + firma | No | Parcial — solo KEM, cuando se negocia el híbrido | Parcial — solo KEM, cuando se negocia el híbrido | Sí con intercambio híbrido y certificados ML-DSA; solo KEM con certificados ECDSA / RSA |
 | **Self-hosted** | Sí | Sí | Sí | Sí | Sí |
 | **Cambios en backend** | Cero | Cero | Cero | Cero, con un proxy TLS adelante | Cero, con un proxy TLS adelante |
-| **Qué necesita cada cliente** | El software cliente (`latticeshield-client`) o el [SDK](#sdk-para-browsers-latticeshieldjs), y la clave pública del bridge (`server.vk`) entregada de antemano | WireGuard y la clave pública del peer | Un cliente TLS; los navegadores actuales funcionan como están | Un cliente TLS; los navegadores actuales funcionan como están | Un cliente TLS que soporte los algoritmos elegidos y confíe en la CA privada |
+| **Qué necesita cada cliente** | El software cliente (`latticeshield-client`) o el [SDK](#sdk-para-browsers-latticeshieldjs), y la clave pública del bridge (`server.vk`) entregada de antemano. Por defecto, también un par de claves de cliente cuyo `client.vk` esté en el bridge (un browser no puede presentar uno) | WireGuard, la clave pública del peer y su propia clave registrada en el peer | Un cliente TLS; los navegadores actuales funcionan como están | Un cliente TLS; los navegadores actuales funcionan como están | Un cliente TLS que soporte los algoritmos elegidos y confíe en la CA privada |
 
-Al lado de TLS 1.3 con intercambio de clave híbrido y una CA privada, LatticeShield ofrece autenticación post-cuántica del bridge siempre activa en su propio protocolo y sin necesidad de una CA, la suite de nivel 5 (P-384 + ML-KEM-1024, ML-DSA-87) por defecto en `main`, y un túnel delante de un servicio TCP existente. Lo que le falta: es un protocolo propio, no un estándar, y no tuvo ninguna revisión independiente, mientras que TLS 1.3 es un estándar con años de uso, varias implementaciones y análisis publicados. Los listeners opcionales TLS y QUIC no usan el handshake de LatticeShield: mirá [qué no es](#qué-no-es).
+Al lado de TLS 1.3 con intercambio de clave híbrido y una CA privada, LatticeShield ofrece autenticación post-cuántica del bridge siempre activa en su propio protocolo y sin necesidad de una CA, y la suite de nivel 5 (P-384 + ML-KEM-1024, ML-DSA-87) por defecto en `main`. Igual que un proxy TLS, se pone delante de un servicio TCP existente. Lo que le falta: es un protocolo propio, no un estándar, y no tuvo ninguna revisión independiente, mientras que TLS 1.3 es un estándar con años de uso, varias implementaciones y análisis publicados. Los listeners opcionales TLS y QUIC no usan el handshake de LatticeShield: mirá [qué no es](#qué-no-es).
 
 **¿Está listo para producción?**
 
@@ -150,7 +150,7 @@ La línea `export` vale solo para la shell actual. Compilá el bridge y todos lo
 curl -fsSL https://raw.githubusercontent.com/nahuellamas/latticeshield/main/install.sh | bash
 ```
 
-El release v0.4.0 habla el protocolo anterior y no interopera con `main`: un cliente v0.4.0 no puede conectarse a un bridge compilado desde `main`, ni al revés. Sus archivos de clave y sus comandos también son distintos, así que con esos binarios seguí [la guía de v0.4.0](https://github.com/nahuellamas/latticeshield/blob/v0.4.0/README.es.md#inicio-rápido) en lugar de los pasos de abajo. `--version` no los distingue: por ahora, un build de `main` también imprime 0.4.0.
+El release v0.4.0 habla el protocolo anterior y no interopera con `main`: un cliente v0.4.0 no puede conectarse a un bridge compilado desde `main`, ni al revés. Sus archivos de clave tienen otro formato y algunos comandos y opciones cambian, así que con esos binarios seguí [la guía de v0.4.0](https://github.com/nahuellamas/latticeshield/blob/v0.4.0/README.es.md#inicio-rápido) en lugar de los pasos de abajo. `--version` no los distingue: por ahora, un build de `main` también imprime 0.4.0. Si usaste el instalador y también compilaste desde el código fuente, fijate qué binario corre tu shell con `command -v latticeshield-bridge`.
 
 #### Verificar un release
 
