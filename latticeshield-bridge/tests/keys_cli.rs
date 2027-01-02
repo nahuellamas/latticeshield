@@ -534,8 +534,22 @@ async fn tls_front(
 }
 
 /// The real binary with `https://localhost:{port}` as its endpoint and `roots` (PEM) as
-/// the certificate store of the system.
+/// its only root certificates.
 fn spawn_https_bridge(dir: &Path, port: u16, cloud_vk: &Path, roots: &str) -> Killer {
+    let no_roots = dir.join("no-roots");
+    std::fs::create_dir(&no_roots).unwrap();
+    spawn_https_bridge_with(dir, port, cloud_vk, roots, &no_roots)
+}
+
+/// The same with the certificates of `roots_dir` too. Both variables are always set: the
+/// bridge adds up what the two name, and the test process may have inherited either.
+fn spawn_https_bridge_with(
+    dir: &Path,
+    port: u16,
+    cloud_vk: &Path,
+    roots: &str,
+    roots_dir: &Path,
+) -> Killer {
     let store = dir.join("system-roots");
     std::fs::write(&store, roots).unwrap();
     let endpoint = format!("https://localhost:{port}");
@@ -545,6 +559,7 @@ fn spawn_https_bridge(dir: &Path, port: u16, cloud_vk: &Path, roots: &str) -> Ki
         &[
             ("INSTALL_TOKEN", INSTALL_TOKEN),
             ("SSL_CERT_FILE", store.to_str().unwrap()),
+            ("SSL_CERT_DIR", roots_dir.to_str().unwrap()),
             ("NO_PROXY", "localhost"),
         ],
     )
@@ -699,6 +714,32 @@ fn control_plane_without_system_roots_does_not_start() {
     );
     server.set_nonblocking(true).unwrap();
     assert!(server.accept().is_err(), "nothing was sent");
+}
+
+/// A part of the certificate store that cannot be read is reported; the rest still counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn control_plane_reports_roots_it_could_not_load() {
+    use rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768;
+    let dir = tempfile::tempdir().unwrap();
+    let cloud_keys = tempfile::tempdir().unwrap();
+    let (cloud, cloud_vk) = reference_cloud_in(cloud_keys.path());
+    let front = tls_front(cloud.serve().await, &[X25519MLKEM768], "localhost").await;
+    let missing = dir.path().join("missing-roots");
+    let mut bridge =
+        spawn_https_bridge_with(dir.path(), front.port, &cloud_vk, &front.pem, &missing);
+    wait_for_requests(&mut bridge, &cloud, 1).await;
+    let log = log_of(bridge);
+    let warnings: Vec<&str> = log
+        .lines()
+        .filter(|l| {
+            l.contains(
+                "WARN latticeshield_bridge::control_plane: control plane: part of the \
+                 certificate store could not be loaded",
+            )
+        })
+        .collect();
+    assert_eq!(warnings.len(), 1, "{log}");
+    assert!(warnings[0].contains("missing-roots"), "{log}");
 }
 
 /// A redirect from HTTPS to plain HTTP is not followed: the other host sees nothing, the

@@ -159,6 +159,12 @@ fn tls_config() -> anyhow::Result<rustls::ClientConfig> {
         "no usable root certificate in the system's store {:?}",
         system.errors
     );
+    if !system.errors.is_empty() {
+        warn!(
+            errors = ?system.errors,
+            "control plane: part of the certificate store could not be loaded"
+        );
+    }
     let provider = CryptoProvider {
         kx_groups: HYBRID_GROUPS.to_vec(),
         ..aws_lc_rs::default_provider()
