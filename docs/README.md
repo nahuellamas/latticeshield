@@ -178,4 +178,4 @@ What the repository does not answer. Each line links to the document that gives 
 
 ## Keeping this current
 
-Every document lists the code it describes (`sources`) and the commit it was last checked at (`verified`). Run `/skill:architecture-docs check` to see what changed since, and `/skill:architecture-docs update` to bring it up to date. Change a document in the same pull request as its code.
+Every document lists the code it describes (`sources`) and the commit it was last checked at (`verified`). To see what changed since, run `git diff --stat <verified> HEAD -- <sources>` for a document, update it, and set `verified` to the new commit. The [architecture-docs](https://github.com/ismaelosuna7824/gentle-architecture-docs) agent skill, which created these documents, does the same for all of them with its `check` and `update` commands. Change a document in the same pull request as its code.
